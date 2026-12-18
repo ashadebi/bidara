@@ -258,29 +258,55 @@ html[data-theme="dark"] .u-legend,html[data-theme="dark"] .u-axis{color:var(--in
   .tab{padding:8px 13px}
 }
 
-/* Topology interactive */
+/* Topology — visual Space Topologi Router Turbo */
+:root{--topo-bg:#fbfcfb;--topo-grid:#e3eae6;--topo-ink:#16283c;--topo-muted:#5b7186}
+html[data-theme="dark"]{--topo-bg:#141b17;--topo-grid:#243029;--topo-ink:#e6eef8;--topo-muted:#9db4a8}
 .topo-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px}
 .topo-toolbar button{border:1px solid var(--line);background:var(--card);color:var(--ink);
   border-radius:999px;padding:7px 14px;min-height:36px;font-size:13px;font-weight:700;cursor:pointer}
 .topo-toolbar button:hover{border-color:var(--sky);background:var(--row-hover)}
 .topo-save-state{color:var(--leaf);font-weight:700;font-size:12.5px}
 .topo-hint{color:var(--ink-3);font-size:12.5px;margin-left:auto}
-.topo-wrap{position:relative;border:1px solid var(--line);border-radius:var(--r);
-  overflow:hidden;background:#16233a;box-shadow:var(--shadow)}
+.topo-wrap{position:relative;border:1px solid var(--line);border-radius:12px;
+  overflow:hidden;background:var(--topo-bg);box-shadow:var(--shadow)}
 #topo-svg{display:block;width:100%;height:min(72vh,760px);min-height:440px;touch-action:none;cursor:grab}
 #topo-svg.panning{cursor:grabbing}
+.topo-grid-line{stroke:var(--topo-grid);stroke-width:1}
 #topo-minimap{position:absolute;right:12px;bottom:12px;width:168px;height:118px;
-  background:rgba(10,22,38,.82);border:1px solid rgba(255,255,255,.25);border-radius:10px;cursor:pointer}
+  background:var(--topo-bg);border:1px solid var(--line);border-radius:10px;cursor:pointer;opacity:.94}
 .topo-tip{position:absolute;pointer-events:none;background:rgba(8,20,36,.94);color:#e6eef8;
   border:1px solid rgba(255,255,255,.25);border-radius:9px;padding:7px 10px;font-size:12.5px;z-index:5}
-.topo-link{stroke:#64748b;cursor:pointer}
-.topo-link-hit{stroke:transparent;stroke-width:16;cursor:pointer}
-.topo-link-group:hover .topo-link,.topo-link-group:focus .topo-link{stroke:#38bdf8;stroke-width:4}
+.topo-link{cursor:pointer;pointer-events:stroke}
+.topo-link-hit{stroke:transparent;stroke-width:16;cursor:pointer;pointer-events:stroke}
+.topo-link-group:hover .topo-link,.topo-link-group:focus .topo-link{stroke-width:4.5;stroke-opacity:1}
+.topo-pill-rect{fill:#ffffff;stroke-width:1.4}
+html[data-theme="dark"] .topo-pill-rect{fill:#1c2620}
+.topo-pill-text{fill:var(--topo-ink);font-size:10px;font-weight:800;pointer-events:none}
+.topo-link-pill{pointer-events:none}
 .toponode{cursor:pointer}
 .toponode.draggable{cursor:grab}
 .toponode.draggable:active{cursor:grabbing}
-.topo-node-label{fill:#e2e8f0;font-size:11px;font-weight:600;paint-order:stroke;
-  stroke:rgba(10,22,38,.85);stroke-width:3px;pointer-events:none}
+.topo-degree{fill:#ffffff;font-size:11px;font-weight:800;pointer-events:none}
+.topo-node-name{fill:var(--topo-ink);font-size:12.5px;font-weight:700;paint-order:stroke;
+  stroke:var(--topo-bg);stroke-width:3px;pointer-events:none}
+.topo-node-ip{fill:var(--topo-muted);font-family:var(--mono);font-size:10px;paint-order:stroke;
+  stroke:var(--topo-bg);stroke-width:3px;pointer-events:none}
+.topo-halo{pointer-events:none}
+.halo-down{stroke:#dc2626;stroke-width:3.5;animation:halodown 1s ease-in-out infinite}
+.halo-recovering{stroke:#f59e0b;stroke-width:3;stroke-dasharray:5,4;animation:halodown 2.2s ease-in-out infinite}
+@keyframes halodown{0%,100%{opacity:1}50%{opacity:.25}}
+.topo-select-halo{pointer-events:none}
+.topo-down-badge{pointer-events:none}
+.topo-down-badge rect{fill:#dc2626;stroke:#ffffff;stroke-width:1.6}
+.topo-down-badge text{fill:#ffffff;font-size:8.5px;font-weight:800;letter-spacing:.06em}
+.topo-legend{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;margin:10px 2px 0;
+  font-size:12.5px;color:var(--ink-2)}
+.topo-legend span{display:inline-flex;align-items:center;gap:6px}
+.topo-legend .dot{display:inline-block;width:13px;height:13px;border-radius:50%}
+.topo-legend .dot-down{box-shadow:0 0 0 3px rgba(220,38,38,.45);background:#64748b}
+.topo-legend .ring-unverified{display:inline-block;width:11px;height:11px;border-radius:50%;
+  border:2.5px dashed #c2410c}
+.alarmform table.data th{text-align:left}
 .topo-modal{position:fixed;inset:0;z-index:90;background:rgba(4,14,28,.62);
   display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:22px 14px}
 .topo-modal-card{background:var(--card);color:var(--ink);border-radius:16px;box-shadow:var(--shadow-lg);

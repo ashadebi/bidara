@@ -59,9 +59,22 @@ below the plot). Real deployments render live poller data the same way.*
   Normal / Recovering / Down states, auto-refresh.
 - Topology tab: native SVG from one canonical node/link JSON on the
   server (`topology.json` in the data directory; see
-  `assets/topology.example.json`), live status from Monitor —
-  **down nodes blink red with an audible alert** (Enable Sound / Mute
-  controls), recovering blinks yellow, click a node to open its graphs.
+  `assets/topology.example.json`), styled like the Topologi Router
+  Turbo Space — plain circles sized by link degree with the degree
+  number inside, **router name + IP below each node**, curved links
+  in a unique colour per link with a numbered pill, light/dark grid
+  canvas and a legend strip. Category fills: special node orange,
+  Jakarta red, hub teal, router cyan, leaf slate; unverified nodes
+  get a dashed ring. Live status from Monitor: a **pulsing red halo
+  + DOWN badge** marks down nodes (fill stays the category colour),
+  recovering pulses amber; click a node to open its graphs.
+- **Monitoring Alarm Sound** (Settings → Alarm Sound): per-user
+  choice of WebAudio-generated sounds (Classic Beep, Siren, Chime,
+  Bell, Digital Alert, Off) with separate down/recovery sounds,
+  volume, Test buttons, enable/mute, and play-once or repeat-every-N
+  -seconds while down. Applies on Monitor and Topology; browsers
+  require a click on Enable Sound before audio can play. Changing it
+  needs the `settings.edit` permission.
 - **Interactive topology**: drag routers to rearrange (positions
   auto-save to the database and are written back to the canonical
   JSON; Reset layout restores it), wheel/pinch zoom, pan, fit and a

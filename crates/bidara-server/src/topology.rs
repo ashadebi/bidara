@@ -19,10 +19,9 @@ use sqlx::Row;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use crate::alarm;
 use crate::auth::CurrentUser;
-use crate::{
-    acl_of, alert_controls_html, esc, monitor_rows, page, topology_json, user_of, AppState,
-};
+use crate::{acl_of, esc, monitor_rows, page, topology_json, user_of, AppState};
 
 #[derive(Clone, Debug)]
 struct Node {
@@ -30,12 +29,16 @@ struct Node {
     hostname: String,
     ip: String,
     color: String,
+    region: String,
+    /// Status verifikasi data Space: verified/manual/unverified.
+    verify: String,
     x: f64,
     y: f64,
 }
 
 #[derive(Clone, Debug)]
 struct Edge {
+    id: i64,
     a: String,
     b: String,
     kind: String,
@@ -54,6 +57,8 @@ fn parse_topology() -> (Vec<Node>, Vec<Edge>) {
                     hostname: n["hostname"].as_str().unwrap_or("").to_owned(),
                     ip: n["ip"].as_str().unwrap_or("").to_owned(),
                     color: n["color"].as_str().unwrap_or("blue").to_owned(),
+                    region: n["region"].as_str().unwrap_or("").to_owned(),
+                    verify: n["status"].as_str().unwrap_or("verified").to_owned(),
                     x: n["x"].as_f64().unwrap_or(0.0),
                     y: n["y"].as_f64().unwrap_or(0.0),
                 })
@@ -65,7 +70,9 @@ fn parse_topology() -> (Vec<Node>, Vec<Edge>) {
         .as_array()
         .map(|arr| {
             arr.iter()
-                .map(|e| Edge {
+                .enumerate()
+                .map(|(i, e)| Edge {
+                    id: e["id"].as_i64().unwrap_or(i as i64 + 1),
                     a: e["a"].as_str().unwrap_or("").to_owned(),
                     b: e["b"].as_str().unwrap_or("").to_owned(),
                     kind: e["type"].as_str().unwrap_or("physical").to_owned(),
@@ -367,6 +374,11 @@ async fn topology_data(
             }
         }
     }
+    let mut degree: HashMap<&str, i64> = HashMap::new();
+    for e in &edges {
+        *degree.entry(e.a.as_str()).or_default() += 1;
+        *degree.entry(e.b.as_str()).or_default() += 1;
+    }
     let node_json: Vec<serde_json::Value> = nodes
         .iter()
         .map(|n| {
@@ -375,7 +387,9 @@ async fn topology_data(
                 !simulate_down.is_empty() && (simulate_down == n.hostname || simulate_down == n.ip);
             serde_json::json!({
                 "id": n.id, "hostname": n.hostname, "ip": n.ip,
-                "color": n.color, "x": n.x, "y": n.y,
+                "color": n.color, "region": n.region, "verify": n.verify,
+                "degree": degree.get(n.id.as_str()).copied().unwrap_or(0),
+                "x": n.x, "y": n.y,
                 "status": if simulated { "down" } else {
                     info.and_then(|d| d["status"].as_str()).unwrap_or("unknown")
                 },
@@ -390,13 +404,15 @@ async fn topology_data(
         .iter()
         .map(|e| {
             serde_json::json!({
-                "a": e.a, "b": e.b, "type": e.kind, "confidence": e.confidence,
+                "id": e.id, "a": e.a, "b": e.b,
+                "type": e.kind, "confidence": e.confidence,
             })
         })
         .collect();
     serde_json::json!({
         "nodes": node_json,
         "edges": edge_json,
+        "simulate_down": simulate_down,
         "can_edit": user.as_ref().is_some_and(|u| u.can("topology.edit")),
     })
 }
@@ -734,21 +750,16 @@ pub async fn topology_page(
     } else {
         "View only for your role. "
     };
+    let alarm_prefs = alarm::load_prefs(state.db.as_ref(), user.as_ref()).await;
     let mut body = String::new();
     let _ = write!(
         body,
-        "<p>Network topology — {node_count} routers, {edge_count} links. \
-         Source: one canonical JSON on the server (shared with the \
-         Topologi Router Turbo Space via chat sync). Node status is live \
-         from Monitor/poller, refreshed every 20 s: \
-         <b>blinking red = DOWN</b>, blinking yellow = recovering, \
-         green ring = up. {edit_note}Scroll or pinch to zoom, drag the \
-         background to pan, click a router for its graphs, \
-         <b>click a link for the facing-interface traffic graphs</b>.</p>\
+        "<p>Network topology — {node_count} routers, {edge_count} links,          styled like the Topologi Router Turbo Space: circle size and the          number inside follow link degree, name + IP sit below each router,          every link has its own colour and number pill. Source: one canonical          JSON on the server (shared with the Space via chat sync). Status is          live from Monitor/poller, refreshed every 20 s — a <b>pulsing red          halo + DOWN badge</b> means down (fill colour itself is the Space          category). {edit_note}Scroll or pinch to zoom, drag the background          to pan, click a router for its graphs,          <b>click a link for the facing-interface traffic graphs</b>.</p>\
          {sim_note}{alert}\
          <div class=\"topo-toolbar\">\
-           <button type=\"button\" id=\"topo-zoom-in\">+ Zoom in</button>\
-           <button type=\"button\" id=\"topo-zoom-out\">− Zoom out</button>\
+           <button type=\"button\" id=\"topo-zoom-out\" aria-label=\"Zoom out\">−</button>\
+           <button type=\"button\" id=\"topo-reset-view\">Reset view</button>\
+           <button type=\"button\" id=\"topo-zoom-in\" aria-label=\"Zoom in\">+</button>\
            <button type=\"button\" id=\"topo-fit\">Fit</button>\
            {reset_btn}\
            <span id=\"topo-save-state\" class=\"topo-save-state\"></span>\
@@ -758,6 +769,16 @@ pub async fn topology_page(
            <svg id=\"topo-svg\" role=\"img\" aria-label=\"Network topology\"></svg>\
            <svg id=\"topo-minimap\" aria-hidden=\"true\"></svg>\
            <div id=\"topo-tip\" class=\"topo-tip\" style=\"display:none\"></div>\
+         </div>\
+         <div class=\"topo-legend\" aria-label=\"Topology legend\">\
+           <span><i class=\"dot\" style=\"background:#f97316\"></i>Special node</span>\
+           <span><i class=\"dot\" style=\"background:#dc2626\"></i>Jakarta (Cyber / IDC3D)</span>\
+           <span><i class=\"dot\" style=\"background:#0f766e\"></i>Hub (degree ≥ 5)</span>\
+           <span><i class=\"dot\" style=\"background:#0e7490\"></i>Router (degree 2–4)</span>\
+           <span><i class=\"dot\" style=\"background:#64748b\"></i>Leaf (degree 1)</span>\
+           <span><i class=\"ring-unverified\"></i>Unverified</span>\
+           <span><i class=\"dot dot-down\"></i>Down (pulsing halo + DOWN badge)</span>\
+           <span>Number in circle = link degree · pill on link = link number</span>\
          </div>\
          <div id=\"topo-modal\" class=\"topo-modal\" style=\"display:none\">\
            <div class=\"topo-modal-card\">\
@@ -771,7 +792,7 @@ pub async fn topology_page(
          <script src=\"/assets/bidara-graph.js\"></script>\
          <script>window.BIDARA_TOPOLOGY = {data_json};</script>\
          <script>{TOPOLOGY_JS}</script>",
-        alert = alert_controls_html(),
+        alert = alarm::alert_controls_html(&alarm_prefs),
         reset_btn = if can_edit {
             "<button type=\"button\" id=\"topo-reset\">Reset layout</button>"
         } else {

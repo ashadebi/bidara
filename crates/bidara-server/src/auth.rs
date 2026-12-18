@@ -222,11 +222,18 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         | "/admin/data-templates"
         | "/admin/map-templates" => "templates.view",
         "/admin/import" | "/admin/export" => "import_export.view",
-        "/admin/settings" => {
+        "/admin/settings" | "/admin/settings/alarm" => {
             if post {
                 "settings.edit"
             } else {
                 "settings.view"
+            }
+        }
+        "/api/alarm-settings" => {
+            if post {
+                "settings.edit"
+            } else {
+                "monitor.view"
             }
         }
         "/admin/telegram" => {
@@ -558,6 +565,18 @@ mod tests {
         assert_eq!(
             required_permission("POST", "/admin/reports/watchlist"),
             Some("reports.manage")
+        );
+        assert_eq!(
+            required_permission("POST", "/admin/settings/alarm"),
+            Some("settings.edit")
+        );
+        assert_eq!(
+            required_permission("POST", "/api/alarm-settings"),
+            Some("settings.edit")
+        );
+        assert_eq!(
+            required_permission("GET", "/api/alarm-settings"),
+            Some("monitor.view")
         );
         assert_eq!(required_permission("GET", "/login"), None);
     }

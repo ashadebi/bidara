@@ -19,6 +19,7 @@ use sqlx::Row;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+pub mod alarm;
 pub mod auth;
 pub mod backup;
 pub mod export_png;
@@ -1187,72 +1188,6 @@ async fn device_new_submit(
     Redirect::to(&format!("/admin/devices/{device_id}/backup")).into_response()
 }
 
-/// Kontrol suara alert (WebAudio) + status down. Browser memblokir
-/// autoplay: suara hanya bunyi setelah user klik Enable Sound.
-pub(crate) fn alert_controls_html() -> &'static str {
-    r##"<div class="alertbar" id="alertbar">
-<span id="alertdown">Checking status…</span>
-<button type="button" id="soundbtn">Enable Sound</button>
-<button type="button" id="soundtest">Test Sound</button>
-<label>Volume <input type="range" id="soundvol" min="0" max="100" value="60"></label>
-<span id="soundstate">Sound off — click Enable Sound (browser blocks autoplay audio).</span>
-</div>
-<script>
-window.BidaraAlert = (function() {
-  let ctx = null, enabled = false, downCount = 0, timer = null;
-  function beep(freq, at, dur) {
-    const o = ctx.createOscillator(), g = ctx.createGain();
-    o.type = "sine"; o.frequency.value = freq;
-    g.gain.value = (document.getElementById("soundvol").value / 100) * 0.5;
-    o.connect(g); g.connect(ctx.destination);
-    o.start(ctx.currentTime + at); o.stop(ctx.currentTime + at + dur);
-  }
-  function pattern() {
-    if (!enabled || !ctx) return;
-    beep(880, 0, 0.18); beep(880, 0.25, 0.18); beep(1174, 0.5, 0.3);
-  }
-  function schedule() {
-    if (timer) { clearInterval(timer); timer = null; }
-    if (enabled && downCount > 0) {
-      pattern();
-      timer = setInterval(pattern, 20000);
-    }
-  }
-  document.getElementById("soundbtn").addEventListener("click", function() {
-    if (!enabled) {
-      ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
-      ctx.resume();
-      enabled = true;
-      this.textContent = "Mute";
-      document.getElementById("soundstate").textContent =
-        "Sound on — beeps repeat every 20 s while a device/node is down.";
-    } else {
-      enabled = false;
-      this.textContent = "Enable Sound";
-      document.getElementById("soundstate").textContent =
-        "Sound off — click Enable Sound (browser blocks autoplay audio).";
-    }
-    schedule();
-  });
-  document.getElementById("soundtest").addEventListener("click", function() {
-    ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
-    ctx.resume();
-    const was = enabled; enabled = true; pattern(); enabled = was;
-  });
-  return {
-    setDown: function(n, label) {
-      const changed = n !== downCount;
-      downCount = n;
-      document.getElementById("alertdown").innerHTML = n > 0
-        ? '<span class="downcount">' + n + " " + label + " DOWN</span>"
-        : "All " + label + " up";
-      if (changed) schedule();
-    }
-  };
-})();
-</script>"##
-}
-
 /// Status monitor per device dari poller + Advanced Ping terakhir.
 /// Dipakai halaman Monitor, API status, dan tab Topologi.
 pub(crate) async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<serde_json::Value> {
@@ -1341,7 +1276,8 @@ async fn monitor_page(
          <span style=\"background:#fdeeda\">Recovering</span>\
          <span style=\"background:#f8d7d7\">Down</span></p>",
     );
-    body.push_str(alert_controls_html());
+    let alarm_prefs = alarm::load_prefs(state.db.as_ref(), user.as_ref()).await;
+    body.push_str(&alarm::alert_controls_html(&alarm_prefs));
     match &state.db {
         None => body.push_str("<p><b>Database not connected.</b></p>"),
         Some(db) => {
@@ -2190,6 +2126,7 @@ async fn cleanup_page(
 async fn settings_page(
     State(state): State<AppState>,
     Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
     let tabs = "<div class=\"settabs\">\
         <a class=\"active\" href=\"/admin/settings\">General</a>\
@@ -2198,7 +2135,14 @@ async fn settings_page(
         <a href=\"/admin/settings\">Authentication</a><a href=\"/admin/settings\">Mail/DNS</a>\
         <a href=\"/admin/settings\">Misc</a><a href=\"/admin/settings\">MikroTik</a>\
         <a href=\"/admin/settings\">GPS Map</a>\
+        <a href=\"/admin/settings#alarm\">Alarm Sound</a>\
         <a href=\"/admin/telegram\">Telegram</a></div>";
+    let alarm_prefs = alarm::load_prefs(state.db.as_ref(), user.as_ref()).await;
+    let alarm_section = alarm::settings_section_html(
+        &alarm_prefs,
+        user.as_ref().is_some_and(|u| u.can("settings.edit")),
+        params.contains_key("alarm_saved"),
+    );
     let mut html = table_page(
         &state,
         &user,
@@ -2211,9 +2155,10 @@ async fn settings_page(
         false,
     )
     .await;
-    html.0 = html
-        .0
-        .replace("<h1>Settings</h1>", &format!("<h1>Settings</h1>{tabs}"));
+    html.0 = html.0.replace(
+        "<h1>Settings</h1>",
+        &format!("<h1>Settings</h1>{tabs}{alarm_section}<h2>Imported Cacti Settings</h2>"),
+    );
     html
 }
 
@@ -4259,6 +4204,14 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/admin/import", get(import_page))
         .route("/admin/export", get(export_page))
         .route("/admin/settings", get(settings_page))
+        .route(
+            "/admin/settings/alarm",
+            axum::routing::post(alarm::alarm_settings_save),
+        )
+        .route(
+            "/api/alarm-settings",
+            get(alarm::alarm_settings_api_get).post(alarm::alarm_settings_api_post),
+        )
         .route("/admin/telegram", get(telegram_page).post(telegram_save))
         .route("/admin/telegram/mode", axum::routing::post(telegram_mode))
         .route(
@@ -4430,7 +4383,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 12);
+        assert_eq!(h.migrations, 13);
     }
 
     #[test]
