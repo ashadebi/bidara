@@ -1,0 +1,82 @@
+# Bidara — jalur install CONTAINER.
+# Salin .env.example ke .env, isi password DB, lalu:
+#   docker compose up -d --build
+# Dashboard bind LAN saja (BIDARA_BIND_IP), DB hanya loopback host.
+# Timezone Asia/Jakarta di host container + database (SOP).
+name: bidara
+
+services:
+  db:
+    image: timescale/timescaledb:latest-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: bidara
+      POSTGRES_USER: bidara
+      POSTGRES_PASSWORD: ${BIDARA_DB_PASSWORD:?isi BIDARA_DB_PASSWORD di .env}
+      TZ: Asia/Jakarta
+      PGTZ: Asia/Jakarta
+    command: ["postgres", "-c", "timezone=Asia/Jakarta", "-c", "shared_preload_libraries=timescaledb"]
+    ports:
+      - "127.0.0.1:${BIDARA_DB_PORT:-5432}:5432"
+    volumes:
+      - bidara-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bidara -d bidara"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  server:
+    build: .
+    image: bidara:0.1.0
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Jakarta
+      BIDARA_LISTEN: 0.0.0.0:8180
+      # Kunci enkripsi kredensial backup + token Telegram (isi di .env,
+      # jangan commit). Tanpa ini secret tidak bisa disimpan.
+      BIDARA_SECRET_KEY: "${BIDARA_SECRET_KEY:-}"
+      BIDARA_DATA_DIR: /var/lib/bidara
+      BIDARA_BACKUP_DIR: /var/lib/bidara/backups
+      DATABASE_URL: postgres://bidara:${BIDARA_DB_PASSWORD}@db:5432/bidara
+    ports:
+      # Bind IP LAN host saja, bukan publik. Ganti sesuai jaringan.
+      - "${BIDARA_BIND_IP:-127.0.0.1}:${BIDARA_PORT:-8383}:8180"
+    volumes:
+      - bidara-data:/var/lib/bidara
+    depends_on:
+      db:
+        condition: service_healthy
+
+  poller:
+    image: bidara:0.1.0
+    restart: unless-stopped
+    command: ["bidara-poller"]
+    environment:
+      TZ: Asia/Jakarta
+      DATABASE_URL: postgres://bidara:${BIDARA_DB_PASSWORD}@db:5432/bidara
+      BIDARA_POLL_DEVICE_LIMIT: "${BIDARA_POLL_DEVICE_LIMIT:-0}"
+      BIDARA_POLL_CONCURRENCY: "${BIDARA_POLL_CONCURRENCY:-256}"
+      BIDARA_POLL_PER_DEVICE: "${BIDARA_POLL_PER_DEVICE:-4}"
+      BIDARA_SNMP_TIMEOUT_MS: "${BIDARA_SNMP_TIMEOUT_MS:-500}"
+      BIDARA_SNMP_RETRIES: "${BIDARA_SNMP_RETRIES:-3}"
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["poller"]   # tahap 3: docker compose --profile poller up -d
+
+  import:
+    image: bidara:0.1.0
+    command: ["bidara-import"]
+    environment:
+      TZ: Asia/Jakarta
+      DATABASE_URL: postgres://bidara:${BIDARA_DB_PASSWORD}@db:5432/bidara
+      CACTI_DATABASE_URL: ${CACTI_DATABASE_URL:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["import"]   # sekali jalan: docker compose --profile import run --rm import
+
+volumes:
+  bidara-db:
+  bidara-data:

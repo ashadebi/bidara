@@ -1,0 +1,6 @@
+# Contoh konfigurasi Bidara — salin ke bidara.toml, jangan commit kredensial.
+timezone = "Asia/Jakarta"
+listen = "127.0.0.1:8180"
+database_url = "postgres://bidara:CHANGE_ME@localhost:5432/bidara"
+poller_interval_secs = 60
+poller_concurrency = 50

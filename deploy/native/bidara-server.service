@@ -1,0 +1,22 @@
+[Unit]
+Description=Bidara dashboard server (pengganti Cacti, Rust)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bidara
+Group=bidara
+Environment=TZ=Asia/Jakarta
+EnvironmentFile=/etc/bidara/bidara.env
+ExecStart=/usr/local/bin/bidara-server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/bidara
+
+[Install]
+WantedBy=multi-user.target

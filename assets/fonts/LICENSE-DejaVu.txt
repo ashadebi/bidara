@@ -1,0 +1,13 @@
+DejaVu Sans and DejaVu Sans Bold
+================================
+
+Source: system package fonts-dejavu-core
+(/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf and DejaVuSans-Bold.ttf),
+copied into this repository so PNG graph export can embed the fonts with
+include_bytes! and render identically on any host.
+
+License: the DejaVu fonts are free software. They may be used, copied,
+modified and redistributed without restriction, provided the copyright
+notice is retained; the fonts are provided "as is" without warranty.
+The full DejaVu license text is available from the DejaVu project:
+https://dejavu-fonts.github.io/License.html

@@ -1,0 +1,13 @@
+[package]
+name = "bidara-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bidara metadata importer: Cacti 0.8.8h MariaDB (read-only) -> PostgreSQL"
+
+[dependencies]
+bidara-db.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "mysql", "postgres", "macros"] }

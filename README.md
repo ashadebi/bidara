@@ -1,0 +1,326 @@
+<p align="center"><img src="assets/logo.png" alt="Bidara logo" width="120"></p>
+
+# Bidara
+
+**Bidara** is a Rust replacement for a legacy **Cacti 0.8.8h** network
+monitoring installation: the same console menus and workflow, but **no
+RRD**. Metrics live in **PostgreSQL + TimescaleDB**, graphs are rendered
+with vendored [uPlot](https://github.com/leeoniya/uPlot), and the poller,
+dashboard, importer, router-backup engine, Telegram bot, and capacity
+reporting are all native Rust.
+
+> Ringkasan: Bidara adalah pengganti Cacti 0.8.8h dalam Rust — menu
+> sama, tanpa RRD, PostgreSQL + TimescaleDB, poller nyata 60 detik,
+> graph modern, RBAC/ACL, backup router, bot Telegram, dan report
+> kapasitas upstream otomatis. Bahasa default UI: English.
+
+![Bidara graph — demo data](docs/demo-graph.png)
+
+*Demo graph with generated data (download green, upload blue, legend
+below the plot). Real deployments render live poller data the same way.*
+
+## Features
+
+### Poller
+- 60-second cycles aligned to the minute, high async concurrency
+  (a full ~11,000-item cycle finishes in ~15 s on modest hardware).
+- Native SNMP v1/v2c client (GET batching, GETNEXT, GETBULK),
+  500 ms timeout / 3 retries by default, COUNTER wrap handling
+  (32/64-bit), GAUGE / DERIVE / ABSOLUTE rates.
+- Native Rust equivalents of common Cacti script inputs:
+  `ss_fping` (Advanced Ping), `ss_host_cpu`, `ss_host_disk`,
+  MikroTik temperature, SNMP walk count, Linux memory, load average.
+  Unsupported legacy script items are marked and counted in the UI,
+  never silently skipped. No PHP is executed.
+- **Advanced Ping**: min/avg/max/loss/dev per device, enable per
+  device or in bulk from the Devices page.
+
+### Graphs
+- Modern gradient area charts: **download green, upload blue**
+  (gradients within those hues), vertical fade fill, peak pill badge,
+  current-value dot, legend **below** the plot with
+  current / average / peak.
+- Ranges 1h / 6h / 24h / 7d / 30d / 1y served from raw samples and
+  TimescaleDB continuous aggregates (5m / 1h / 1d), legacy CDEF
+  expressions evaluated per point (e.g. bytes → bits).
+- Crosshair tooltip, drag-to-zoom, double-click reset, realtime view
+  with 10 s refresh, native "errorimage" placeholder for empty ranges.
+- **Export PNG** for reports: server-side 1200×560 render with title,
+  legend, range, and export timestamp (WIB), login + ACL enforced.
+
+### Monitor & Topology
+- Monitor tab: host cards with live ping current/average/loss,
+  Normal / Recovering / Down states, auto-refresh.
+- Topology tab: native SVG from one canonical node/link JSON on the
+  server (`topology.json` in the data directory; see
+  `assets/topology.example.json`), live status from Monitor —
+  **down nodes blink red with an audible alert** (Enable Sound / Mute
+  controls), recovering blinks yellow, click a node to open its graphs.
+
+### User management, RBAC & ACL
+- Argon2id passwords, hashed session tokens, audit log.
+- Roles **Admin / Support (NOC) / Client** with a per-menu permission
+  matrix plus per-role and per-user overrides, default deny,
+  enforcement on every page and API (not just hidden menus).
+- **Clients see only their own traffic**: per-device / graph-tree ACL
+  filters devices, graphs, monitor, reports, exports, and the
+  Telegram bot. Support users see only the console menus granted.
+
+### Router Backup
+- Native feature (replaces the old *routerconfigs* plugin, modelled on
+  a MikroTik backup panel): MikroTik `.rsc` export, BSDRP directory
+  (`etc/rc.conf`, `bird.conf`, `cfg/*`, checkpoints), Linux/FreeBSD
+  section files — via SSH, credentials encrypted at rest.
+- **Add/Edit Device form includes a Backup section** (enable checkbox,
+  device type, SSH/API method, port, user, password/key, schedule,
+  retention). Router Backups menu: list, run now, view, download,
+  diff between backups. Default schedule 08:00 & 18:00 WIB,
+  daily/weekly/monthly retention. Restore is not part of v1, and the
+  MikroTik API method is not implemented yet (SSH works).
+
+### Telegram bot
+- Dedicated Bidara bot (create it via BotFather; enter the token in
+  **Settings → Telegram**, never in chat). Inline menu mirrors the
+  Bidara menus: Monitor, Devices, Graphs, Topology, Router Backups,
+  Data Sources, Templates, System Status, Help.
+- Update destinations are configurable per row: **group chat ID,
+  private chat ID, or both**, with per-destination alert types and a
+  test button. Command allowlist is separate from alert destinations.
+- Alerts: device down/recovered (anti-flap), backup success/failure,
+  poller problems, daily summary. Client scope follows the linked
+  Bidara user.
+
+### Reports & Capacity Watchlist
+- **Reports menu** (Utilities): pick graphs — especially **upstream**
+  links — checklist/tag them (default tag `Upstream`), and set the
+  **purchased capacity** (Mbps/Gbps), threshold (default **80%**),
+  direction (Inbound / Outbound / max), evaluation window
+  (peak 15 min / average 1 h / sustained 15 min), reminder cooldown,
+  Telegram destinations, and a free-text **report reason** for
+  management. Capacity found in a graph title (e.g. `xe2.112 500M`,
+  `xe2.113 1,5G`) is offered as a form suggestion only — nothing is
+  activated until you tick and save.
+- The same checklist form appears on graph detail and thumbnails.
+- An evaluator runs every 5 minutes: crossing the threshold
+  auto-generates a report (Warning ≥ threshold, Critical ≥ 95%),
+  reminders follow the cooldown, recovery is reported when usage
+  falls back. Reports contain a utilization table (capacity,
+  current/average/peak, %, status), the reason, WIB timestamp, and
+  PNG graph attachments; download as standalone HTML or **send to
+  management via Telegram** (text summary + photo per graph).
+  History keeps trigger, send status, and destinations — if the bot
+  token is not set yet the status honestly reads `bot_inactive`.
+
+### Native plugin features & plugin base
+- Former Cacti plugins implemented natively include aggregate graphs,
+  errorimage, monitor, realtime, routerconfigs (Router Backup),
+  settings, superlinks (Topology), usertrack (audit log), rrdclean
+  (Data Cleanup dry-run), Advanced Ping, and Telegram.
+- A plugin base (manifest / registry / hooks in `bidara-core`) exists
+  for future plugins (e.g. Weathermap-style maps) built on top.
+
+### Cacti importer
+- Idempotent metadata import from a legacy Cacti MariaDB/MySQL
+  database: devices, data sources, series, graphs/items, templates,
+  trees, data queries/inputs, poller items, users, settings,
+  aggregate templates. Legacy IDs are preserved.
+- Old MD5 password hashes are **not** imported; imported users are
+  must-reset. RRD history is not imported (see Roadmap).
+
+## Architecture
+
+```
+devices ──SNMP/script──▶ bidara-poller ──▶ metric_samples (hypertable)
+                                              │ continuous aggregates
+                                              ▼ 5m / 1h / 1d
+browser ◀── bidara-server (Axum) ◀── PostgreSQL + TimescaleDB
+              ├─ dashboard / graphs / monitor / topology
+              ├─ router backup scheduler + engine
+              ├─ Telegram bot daemon + alerts
+              └─ capacity evaluator + reports
+bidara-import ──▶ metadata (one-shot, from legacy Cacti DB)
+```
+
+Cargo workspace:
+
+| Crate | Role |
+|---|---|
+| `bidara-core` | Domain model, rate/wrap math, menu parity, plugin base |
+| `bidara-db` | SQL migrations (applied automatically at startup) |
+| `bidara-server` | Axum dashboard, graph API, export PNG, auth/RBAC, backup, Telegram, reports |
+| `bidara-poller` | 60 s poller (SNMP + native script inputs) |
+| `bidara-import` | One-shot legacy Cacti metadata importer |
+
+Rough sizing: ~16M samples/day at ~11k poller items; raw samples with
+Timescale compression are estimated at 15–40 GB for 90 days. Start
+with 4 vCPU / 8 GB RAM / 200 GB SSD and adjust retention. All
+timestamps use **Asia/Jakarta (WIB)**.
+
+## Requirements
+
+- Docker + Compose plugin, **or** PostgreSQL 16 with the TimescaleDB
+  extension and a Rust toolchain for the native install.
+- Network reachability from the poller host to monitored devices
+  (SNMP UDP 161, ICMP for Advanced Ping, SSH for router backups).
+
+## Installation — Docker Compose (recommended)
+
+```bash
+git clone https://github.com/ashadebi/bidara.git
+cd bidara
+cp .env.example .env
+chmod 600 .env
+# Edit .env:
+#   BIDARA_DB_PASSWORD   strong database password
+#   BIDARA_BIND_IP       LAN IP to bind the dashboard (default 127.0.0.1)
+#   BIDARA_SECRET_KEY    openssl rand -hex 32
+docker compose up -d --build
+docker compose --profile poller up -d   # start the poller
+```
+
+- Dashboard: `http://<BIDARA_BIND_IP>:8383/` (bind LAN only, not public).
+- Services: `db` (TimescaleDB pg16, volume `bidara-db`, host port
+  `127.0.0.1:5432`), `server` (dashboard), `poller` (profile
+  `poller`), `import` (profile `import`, one-shot).
+- Server data (bootstrap token, router backups, `topology.json`)
+  lives in the `bidara-data` volume at `/var/lib/bidara`.
+- Migrations run automatically when the server/importer starts.
+- Update: `docker compose up -d --build`.
+  Backup DB: `docker compose exec db pg_dump -U bidara bidara > bidara.sql`.
+
+### First run
+
+1. Open `/login`. The initial-setup form asks for the **bootstrap
+   token** from `bootstrap-token.txt` in the server data directory
+   (mode 600; in the container volume) and an admin username/password
+   (≥ 10 characters). On a fresh install this creates the admin; after
+   a Cacti import, type the imported admin username to activate it.
+   The form disables itself once an admin has a password.
+2. Create Support/Client users and ACLs in **User Management**.
+3. Optional Telegram: create a bot with **@BotFather** (`/newbot`),
+   then enter the token, destinations (group / private / both), and
+   allowlist in **Settings → Telegram** and send a test message.
+
+## Installation — Native (systemd)
+
+Prerequisites: PostgreSQL 16 + TimescaleDB
+(`shared_preload_libraries='timescaledb'`, restart PostgreSQL),
+database and user `bidara`, host timezone Asia/Jakarta
+(`timedatectl set-timezone Asia/Jakarta`), Rust toolchain.
+
+```bash
+cargo build --release
+sudo bash deploy/native/install.sh
+sudoedit /etc/bidara/bidara.env   # DATABASE_URL, BIDARA_LISTEN, BIDARA_SECRET_KEY
+sudo systemctl restart bidara-server
+sudo systemctl enable --now bidara-poller
+```
+
+Binaries land in `/usr/local/bin/bidara-*`, units in
+`deploy/native/bidara-{server,poller}.service`, env in
+`/etc/bidara/bidara.env` (640 root:bidara), data in `/var/lib/bidara`.
+First-run setup is the same bootstrap-token flow as above.
+
+## Migrating from Cacti 0.8.8h
+
+1. Point `CACTI_DATABASE_URL` at the legacy Cacti MariaDB (read-only
+   user recommended) and run the importer once:
+   `docker compose --profile import run --rm import`
+   (native: `set -a; . /etc/bidara/bidara.env; bidara-import`).
+   Remove `CACTI_DATABASE_URL` from the env afterwards.
+2. Run Bidara's poller **beside** the old Cacti (dual-poll) and compare
+   graphs before cutover. Make sure both hosts run NTP — a clock skew
+   of a couple of minutes makes traffic comparisons look wrong.
+3. Imported users must reset passwords (MD5 not imported); set initial
+   passwords and roles/ACLs in User Management.
+4. RRD history files are not imported; Bidara starts collecting fresh
+   samples (importing RRD history into aggregates is on the roadmap).
+
+## Configuration
+
+`bidara.example.toml` documents the file-based example; the running
+services are configured by environment variables:
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `DATABASE_URL` | server/poller/import | PostgreSQL connection string |
+| `CACTI_DATABASE_URL` | import | Legacy Cacti MariaDB (one-shot, then remove) |
+| `BIDARA_LISTEN` | server | Listen address, e.g. `127.0.0.1:8383` native |
+| `BIDARA_BIND_IP` / `BIDARA_PORT` | compose | Dashboard bind IP / host port (8383) |
+| `BIDARA_DB_PASSWORD` / `BIDARA_DB_PORT` | compose | Database password / host port (5432, loopback) |
+| `BIDARA_SECRET_KEY` | server | At-rest encryption key for backup credentials + Telegram token (`openssl rand -hex 32`) |
+| `BIDARA_DATA_DIR` | server | Bootstrap token, `topology.json` (default `/var/lib/bidara`) |
+| `BIDARA_BACKUP_DIR` | server | Router backup files |
+| `BIDARA_TOPOLOGY_FILE` | server | Explicit topology JSON path (overrides data dir) |
+| `BIDARA_POLL_DEVICE_LIMIT` | poller | 0 = all devices; >0 = ramp subset |
+| `BIDARA_POLL_CONCURRENCY` | poller | Async concurrency (default 256) |
+| `BIDARA_POLL_PER_DEVICE` | poller | Per-device parallelism (default 4) |
+| `BIDARA_SNMP_TIMEOUT_MS` / `BIDARA_SNMP_RETRIES` | poller | SNMP timeout (500) / retries (3) |
+| `BIDARA_COOKIE_SECURE` | server | Set when serving behind HTTPS |
+
+## Usage
+
+- **Add a device**: Devices → Add (or import). Fill the Backup section
+  there if the router should be backed up on schedule.
+- **Enable Advanced Ping**: Devices list → Enable button per device or
+  the bulk action; ping appears in Monitor and as a graph.
+- **Watch upstream capacity**: open the upstream graph, tick
+  *Capacity watch / Upstream*, set purchased capacity + threshold
+  (80%), reason, and Telegram destinations — or multi-select graphs in
+  **Reports → Add Graphs to Watchlist**. Generate a report manually
+  any time, or let the evaluator auto-generate at the threshold.
+- **Export a graph PNG**: Export PNG button on any graph card/detail.
+- **Client/support access**: User Management → role + permission
+  matrix; assign devices/trees to clients so they only see their own
+  traffic.
+
+## Security notes
+
+- Default deny RBAC; server-side enforcement on pages, APIs, exports,
+  reports, and the Telegram bot.
+- Backup credentials and the Telegram bot token are encrypted at rest
+  (ChaCha20-Poly1305, `BIDARA_SECRET_KEY`) and never displayed or
+  logged. Enter secrets only in dashboard forms, never in chat.
+- Imported SNMP communities are stored as imported from Cacti;
+  encrypting them at rest is on the roadmap. Do not expose the
+  dashboard publicly; bind LAN and/or put it behind a TLS reverse
+  proxy (`BIDARA_COOKIE_SECURE=1`).
+
+## Roadmap / known limits
+
+- Full CRUD for every console menu (some pages are still list/view),
+  aggregate graph builder.
+- More native plugin features (MikroTik users, Weathermap via plugin
+  base, thold-style thresholds beyond capacity watch, syslog, …).
+- MikroTik backup via API method; backup restore.
+- SNMP v3; SNMP community encryption at rest.
+- Optional one-time RRD history import into aggregates; retention
+  policy tuning UI.
+- Real-device validation of router backup and the Telegram bot in
+  each deployment (both are config-driven and tested without live
+  credentials).
+
+## Documentation
+
+- `docs/INSTALL.md` — container vs native install details
+- `docs/ARCHITECTURE.md` — architecture and migration plan
+- `docs/MENU-PARITY.md` — Cacti menu parity checklist
+
+## Credits
+
+Bidara is inspired by and migrates from **Cacti 0.8.8h** — the menu
+structure, workflow, and graph conventions follow Cacti, which is an
+open-source project released under the GPL. Thank you to the Cacti
+project and its community; Bidara is a clean-room Rust rewrite and
+does not include Cacti code.
+
+Thanks also to [uPlot](https://github.com/leeoniya/uPlot) (MIT,
+vendored in `assets/vendor/`), [TimescaleDB](https://www.timescale.com/),
+PostgreSQL, Axum/Tokio, and DejaVu fonts (`assets/fonts/`).
+
+## License
+
+Bidara's own code is released under the [MIT License](LICENSE).
+Vendored components keep their own licenses (uPlot MIT, DejaVu font
+license in `assets/fonts/LICENSE-DejaVu.txt`). The Bidara logo artwork
+remains the property of its owner.

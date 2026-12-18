@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "updated_at_wib": "2026-12-18",
+  "source": "example",
+  "notes": "Generic example topology. Copy to the server data directory as topology.json (or set BIDARA_TOPOLOGY_FILE) with your real nodes/links; the real file is never committed.",
+  "nodes": [
+    {"id": "192.0.2.1", "hostname": "core-router-1", "ip": "192.0.2.1", "region": "Example", "color": "orange", "status": "verified", "degree": 3, "x": 500, "y": 180},
+    {"id": "192.0.2.2", "hostname": "upstream-a", "ip": "192.0.2.2", "region": "Example", "color": "red", "status": "verified", "degree": 1, "x": 220, "y": 90},
+    {"id": "192.0.2.3", "hostname": "upstream-b", "ip": "192.0.2.3", "region": "Example", "color": "red", "status": "verified", "degree": 1, "x": 780, "y": 90},
+    {"id": "192.0.2.11", "hostname": "pop-north", "ip": "192.0.2.11", "region": "Example", "color": "blue", "status": "verified", "degree": 1, "x": 220, "y": 430},
+    {"id": "192.0.2.12", "hostname": "pop-south", "ip": "192.0.2.12", "region": "Example", "color": "blue", "status": "verified", "degree": 1, "x": 500, "y": 520},
+    {"id": "192.0.2.13", "hostname": "pop-east", "ip": "192.0.2.13", "region": "Example", "color": "blue", "status": "verified", "degree": 1, "x": 780, "y": 430}
+  ],
+  "edges": [
+    {"id": 1, "a": "192.0.2.1", "b": "192.0.2.2", "type": "physical", "confidence": "ok", "status": "active"},
+    {"id": 2, "a": "192.0.2.1", "b": "192.0.2.3", "type": "physical", "confidence": "ok", "status": "active"},
+    {"id": 3, "a": "192.0.2.1", "b": "192.0.2.11", "type": "physical", "confidence": "ok", "status": "active"},
+    {"id": 4, "a": "192.0.2.1", "b": "192.0.2.12", "type": "physical", "confidence": "ok", "status": "active"},
+    {"id": 5, "a": "192.0.2.1", "b": "192.0.2.13", "type": "physical", "confidence": "ok", "status": "active"}
+  ]
+}

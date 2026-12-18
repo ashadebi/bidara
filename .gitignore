@@ -1,0 +1,21 @@
+/target
+.env
+*.env
+!.env.example
+bidara.toml
+# Real topology / internal data — never commit
+assets/topology.json
+assets/topology.local.json
+topology.json
+# Internal inventory/exploration notes + screenshots with real devices/IPs
+docs/INVENTORY.md
+docs/CACTI-EXPLORE.md
+docs/screenshots/
+# Generated logo candidates (keep assets/logo.png + favicons only)
+assets/media-generation-*
+assets/logo-original.jpeg
+# Local data/backups
+*.sql
+!crates/bidara-db/migrations/*.sql
+*.tgz
+backups/

@@ -1,0 +1,4510 @@
+//! Bidara web server: Axum dashboard paritas Cacti 0.8.8h.
+//!
+//! Menu/theme mengikuti tab Cacti user persis (docs/CACTI-EXPLORE.md):
+//! tab atas console/graphs/monitor/Topologi, sidebar per seksi,
+//! pola list page filter #B7C9D6 + header #00438C + zebra.
+//! Auth argon2id + RBAC + ACL client (auth.rs), Router Backup
+//! native (backup.rs), bot Telegram (telegram.rs), graph uPlot
+//! (graph.rs). Semua fitur backend tampil di dashboard
+//! (frontend-visibility SOP).
+
+use axum::extract::{Extension, Form, Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::{routing::get, Json, Router};
+use serde::Serialize;
+use sqlx::postgres::PgPool;
+use sqlx::Row;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+pub mod auth;
+pub mod backup;
+pub mod export_png;
+pub mod graph;
+pub mod reports;
+pub mod secrets;
+pub mod telegram;
+
+use auth::CurrentUser;
+
+/// Contoh topologi generik ter-embed. Topologi asli dibaca dari
+/// file server (BIDARA_TOPOLOGY_FILE atau $BIDARA_DATA_DIR/topology.json)
+/// dan tidak pernah masuk repo.
+pub const TOPOLOGY_EXAMPLE_JSON: &str = include_str!("../../../assets/topology.example.json");
+
+/// JSON topologi efektif: file asli di server bila ada, contoh bila tidak.
+#[must_use]
+pub fn topology_json() -> String {
+    let candidates = [
+        std::env::var("BIDARA_TOPOLOGY_FILE").ok(),
+        std::env::var("BIDARA_DATA_DIR")
+            .ok()
+            .map(|d| format!("{d}/topology.json")),
+        Some("/var/lib/bidara/topology.json".to_string()),
+    ];
+    for path in candidates.into_iter().flatten() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if serde_json::from_str::<serde_json::Value>(&text).is_ok() {
+                return text;
+            }
+        }
+    }
+    TOPOLOGY_EXAMPLE_JSON.to_string()
+}
+
+#[derive(Clone, Default)]
+pub struct AppState {
+    pub db: Option<PgPool>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Counts {
+    pub devices: i64,
+    pub devices_up: i64,
+    pub devices_down: i64,
+    pub data_sources: i64,
+    pub series: i64,
+    pub graphs: i64,
+    pub graph_items: i64,
+    pub poller_items: i64,
+    pub users: i64,
+    pub trees: i64,
+}
+
+pub fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+async fn fetch_counts(db: &PgPool, acl: &Option<Vec<i64>>) -> Counts {
+    let q = |sql: &'static str| {
+        let db = db.clone();
+        let acl = acl.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .bind(&acl)
+                .fetch_one(&db)
+                .await
+                .unwrap_or(0)
+        }
+    };
+    Counts {
+        devices: q("SELECT count(*) FROM devices WHERE ($1::bigint[] IS NULL OR id=ANY($1))").await,
+        devices_up: q("SELECT count(*) FROM devices WHERE status=3 AND NOT disabled AND ($1::bigint[] IS NULL OR id=ANY($1))").await,
+        devices_down: q("SELECT count(*) FROM devices WHERE status=1 AND NOT disabled AND ($1::bigint[] IS NULL OR id=ANY($1))").await,
+        data_sources: q("SELECT count(*) FROM data_sources WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))").await,
+        series: q("SELECT count(*) FROM series WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))").await,
+        graphs: q("SELECT count(*) FROM graphs WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))").await,
+        graph_items: q("SELECT count(*) FROM graph_items WHERE $1::bigint[] IS NULL").await,
+        poller_items: q("SELECT count(*) FROM poller_items WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))").await,
+        users: q("SELECT count(*) FROM users WHERE $1::bigint[] IS NULL").await,
+        trees: q("SELECT count(*) FROM graph_trees WHERE $1::bigint[] IS NULL").await,
+    }
+}
+
+#[derive(Serialize)]
+pub struct Health {
+    pub status: &'static str,
+    pub app: &'static str,
+    pub version: &'static str,
+    pub timezone: &'static str,
+    pub migrations: usize,
+}
+
+async fn health() -> Json<Health> {
+    Json(Health {
+        status: "ok",
+        app: "bidara",
+        version: env!("CARGO_PKG_VERSION"),
+        timezone: "Asia/Jakarta",
+        migrations: bidara_db::MIGRATIONS.len(),
+    })
+}
+
+async fn menu_api(Extension(user): Extension<Option<CurrentUser>>) -> Json<Vec<serde_json::Value>> {
+    let items = bidara_core::MENU
+        .iter()
+        .filter(|item| match (&user, auth::menu_permission(item.route)) {
+            (Some(u), Some(perm)) => u.can(perm),
+            _ => true,
+        })
+        .map(|item| {
+            serde_json::json!({
+                "section": item.section, "title": item.title,
+                "legacy_file": item.legacy_file, "route": item.route,
+            })
+        })
+        .collect();
+    Json(items)
+}
+
+// ---------- Shell / theme persis tab Cacti ----------
+
+const CSS: &str = "\
+body,table,tr,td{font-family:Verdana,Arial,Helvetica,sans-serif;font-size:10px}\
+body{margin:0;background:#ffffff;color:#333333}\
+a{color:#0000cc;text-decoration:none}a:hover{text-decoration:underline;color:#333333}\
+.pageHead{background:#ffffff;padding:4px 8px 0;display:flex;align-items:flex-end;gap:12px}\
+.pageHead img{height:40px}\
+.tabs{display:flex;gap:3px;align-items:flex-end}\
+.tab{background:#00438c;color:#fff;padding:5px 18px;font-weight:bold;border-radius:8px 8px 0 0;font-size:11px}\
+.tab.active{background:#d94f04}\
+.breadcrumb{background:#e8e8e8;border-top:2px solid #00438c;border-bottom:1px solid #aaaaaa;\
+padding:3px 8px;display:flex;justify-content:space-between}\
+.layout{display:flex}nav{width:185px;background:#ffffff;border-right:#aaaaaa 1px solid;\
+padding:6px 0;min-height:calc(100vh - 80px);flex:none}\
+nav h3{margin:10px 0 0;font-size:10px;background:#9A9A9A;color:#fff;font-weight:bold;padding:3px 6px}\
+nav a{display:block;padding:2px 6px;border-bottom:1px solid #eeeeee;font-size:11px}\
+nav a:hover{background:#E7E9F2}\
+main{padding:8px 10px;flex:1;min-width:0}\
+h1{font-size:13px;color:#00438c;margin:2px 0 8px}\
+h2{font-size:11px;color:#00438c;margin:14px 0 4px}\
+table.data{border-collapse:collapse;width:100%}\
+table.data th{background:#00438C;color:#fff;text-align:left;padding:4px;font-weight:bold}\
+table.data tr:nth-child(odd){background:#ffffff}\
+table.data tr:nth-child(even){background:#F5F5F5}\
+table.data td{padding:3px 4px;border-bottom:1px solid #e5e5e5}\
+.filterbar{background:#B7C9D6;padding:5px 8px;margin-bottom:6px;display:flex;gap:10px;flex-wrap:wrap;align-items:center}\
+.pagination{background:#E7E9F2;padding:3px 8px;margin:4px 0}\
+.addlink{float:right;font-weight:bold}\
+.bulkbar{margin-top:6px;background:#F5F5F5;padding:5px 8px}\
+.status-up{color:green;font-weight:bold}.status-down{color:red;font-weight:bold}\
+.status-recovering{color:#cc6600;font-weight:bold}.status-disabled{color:#888888}\
+.status-unknown{color:#666666}\
+.cardgrid{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}\
+.hostcard{border:1px solid #aaaaaa;padding:6px;background:#F5F5F5}\
+.hostcard.down{background:#f8d7d7}.hostcard.recovering{background:#fdeeda}\
+.legend span{padding:2px 10px;margin-right:6px;border:1px solid #aaaaaa}\
+.settabs{margin-bottom:8px}.settabs a{padding:3px 10px;background:#E7E9F2;border:1px solid #aaaaaa;margin-right:2px}\
+.settabs a.active{background:#00438C;color:#fff;font-weight:bold}\
+form .row{display:flex;gap:8px;margin:4px 0;align-items:flex-start}\
+form label{width:220px;text-align:right;padding-top:2px}\
+input,select,textarea{font-family:Verdana,sans-serif;font-size:10px}\
+.notice{background:#E7E9F2;border:1px solid #6d88ad;padding:8px;margin:8px 0}\
+.error{background:#f8d7d7;border:1px solid #cc0000;padding:8px;margin:8px 0}\
+pre.diff{background:#F5F5F5;padding:8px;overflow:auto;max-height:500px}\
+.graphgrid{display:grid;grid-template-columns:1fr 1fr;gap:14px;background:#f4f7fb;\
+padding:14px;border-radius:16px}\
+.graphcard{min-width:0}\
+.tree{width:230px;flex:none;border-right:1px solid #aaaaaa;padding-right:8px}\
+.tree a{display:block;padding:2px 4px}.tree a:hover{background:#E7E9F2}\
+@keyframes blinkred{0%,100%{fill:#ef4444;opacity:1}50%{fill:#7f1d1d;opacity:.35}}\
+@keyframes pulseyellow{0%,100%{fill:#facc15;opacity:1}50%{fill:#a16207;opacity:.55}}\
+@keyframes cardblink{0%,100%{background:#f8d7d7}50%{background:#ef4444;color:#ffffff}}\
+.node-down{animation:blinkred 1s step-start infinite;stroke:#ffffff;stroke-width:3}\
+.node-recovering{animation:pulseyellow 2.4s ease-in-out infinite;stroke:#ffffff;stroke-width:3}\
+.node-up{stroke:#22c55e;stroke-width:3}\
+.hostcard.down{animation:cardblink 1.6s step-start infinite}\
+.hostcard.down a{color:inherit}\
+.alertbar{background:#E7E9F2;border:1px solid #6d88ad;padding:6px 8px;margin:6px 0;\
+display:flex;gap:10px;align-items:center;flex-wrap:wrap}\
+.alertbar .downcount{font-weight:bold;color:#cc0000}\
+.bg-card{background:#ffffff;border:1px solid #dbe4f0;border-radius:16px;\
+box-shadow:0 1px 3px rgba(15,42,80,.06);padding:18px 20px 12px;margin:0 0 14px;\
+font-family:Inter,system-ui,'Segoe UI',Roboto,Arial,sans-serif;color:#0f2a50}\
+.bg-card.compact{padding:12px 14px 8px;margin:0}\
+.bg-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}\
+.bg-title{font-size:17px;font-weight:700;color:#0f2a50;line-height:1.25}\
+.bg-card.compact .bg-title{font-size:13px}\
+.bg-title a{color:#0f2a50}\
+.bg-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}\
+.bg-range{display:inline-flex;border:1px solid #dbe4f0;border-radius:999px;overflow:hidden;background:#fff}\
+.bg-range button{border:0;background:#fff;color:#64748b;font:inherit;font-size:12px;\
+padding:5px 11px;cursor:pointer}\
+.bg-range button:hover{background:#eef4fb}\
+.bg-range button.active{background:#2563eb;color:#fff;font-weight:600}\
+.bg-btn{border:1px solid #dbe4f0;border-radius:999px;padding:5px 11px;font-size:12px;\
+color:#2563eb;background:#fff}\
+.bg-btn:hover{background:#eef4fb;text-decoration:none}\
+.bg-legend{display:flex;flex-wrap:wrap;gap:4px 18px;margin:8px 0 2px;font-size:12.5px;color:#334155}\
+.bg-card.compact .bg-legend{font-size:11px;gap:2px 10px;margin:6px 0 2px}\
+.bg-leg-marker{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:6px;\
+vertical-align:-1px}\
+.bg-leg-name{font-weight:600;color:#0f2a50}\
+.bg-leg-label{color:#94a3b8}\
+.bg-legend b{color:#1e293b}\
+.bg-hint{color:#94a3b8;font-size:11px;margin:8px 0 4px}\
+.bg-card.compact .bg-hint{display:none}\
+.bg-card.compact .bg-btn:not(.bg-export){display:none}\
+.bg-card.compact .bg-range button{padding:3px 8px;font-size:11px}\
+.bg-plot{position:relative}\
+.bg-empty{display:none;border:1px dashed #cbd5e1;border-radius:12px;background:#f8fafc;\
+padding:28px;text-align:center;color:#64748b;font-size:12px}\
+.bg-peak{position:absolute;display:none;background:#16a34a;color:#fff;font-weight:700;\
+font-size:12px;padding:3px 10px;border-radius:999px;white-space:nowrap;pointer-events:none;\
+box-shadow:0 2px 6px rgba(249,115,22,.35);z-index:5}\
+.bg-peak::after{content:'';position:absolute;left:var(--stem-x,50%);top:100%;width:2px;height:12px;\
+background:var(--peak-color,#16a34a);transform:translateX(-1px)}\
+.bg-tooltip{position:absolute;display:none;background:#fff;border:1px solid #e2e8f0;\
+border-radius:10px;box-shadow:0 6px 18px rgba(15,42,80,.14);padding:8px 11px;z-index:6;\
+pointer-events:none;font-size:12px;white-space:nowrap}\
+.bg-tip-head{font-weight:700;color:#0f2a50;margin-bottom:3px}\
+.bg-tip-row{font-weight:600}\
+.watchform{border:1px solid #dbe4f0;border-radius:12px;padding:8px 12px;margin:8px 0;background:#f8fafc}\
+.watchform summary{cursor:pointer;font-size:11px;color:#0f2a50}\
+.bg-card .u-cursor-x{border-right:1px dashed #94a3b8}\
+.bg-card .u-select{background:rgba(37,99,235,.12)}\
+.u-axis{font-family:Inter,system-ui,sans-serif;font-size:11px}\
+";
+
+fn shell(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> String {
+    let mut html = String::new();
+    let _ = write!(
+        html,
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <title>Bidara — {}</title>\
+         <link rel=\"icon\" type=\"image/png\" href=\"/assets/favicon.png\">\
+         <style>{CSS}</style></head><body>\
+         <div class=\"pageHead\"><img src=\"/assets/logo.png\" alt=\"Bidara\">\
+         <div class=\"tabs\">",
+        esc(title)
+    );
+    for (name, route, perm) in [
+        ("console", "/", "console.view"),
+        ("graphs", "/graphs", "graphs.view"),
+        ("monitor", "/admin/monitor", "monitor.view"),
+        ("Topologi", "/topology", "topology.view"),
+    ] {
+        if let Some(u) = user {
+            if !u.can(perm) {
+                continue;
+            }
+        }
+        let class = if tab == name { "tab active" } else { "tab" };
+        let _ = write!(html, "<a class=\"{class}\" href=\"{route}\">{name}</a>");
+    }
+    html.push_str("</div></div><div class=\"breadcrumb\"><span>");
+    let _ = write!(html, "Bidara &gt; {}", esc(title));
+    html.push_str("</span><span>");
+    match user {
+        Some(u) => {
+            let _ = write!(
+                html,
+                "Logged in as {} ({}) (<a href=\"/logout\">Logout</a>)",
+                esc(&u.username),
+                esc(&u.role)
+            );
+        }
+        None => html.push_str("<a href=\"/login\">Login</a>"),
+    }
+    html.push_str("</span></div><div class=\"layout\"><nav>");
+    let mut current_section = "";
+    for item in bidara_core::MENU {
+        if let Some(u) = user {
+            if let Some(perm) = auth::menu_permission(item.route) {
+                if !u.can(perm) {
+                    continue;
+                }
+            }
+        }
+        if item.section != current_section {
+            current_section = item.section;
+            let _ = write!(html, "<h3>{current_section}</h3>");
+        }
+        let _ = write!(
+            html,
+            "<a href=\"{}\" title=\"replaces {}\">{}</a>",
+            item.route, item.legacy_file, item.title
+        );
+    }
+    let _ = write!(
+        html,
+        "</nav><main>{body}<p style=\"color:#94a3b8;font-size:10px;margin-top:18px\">\
+         Bidara — inspired by Cacti 0.8.8h (open-source, GPL). Rust + \
+         PostgreSQL/TimescaleDB, no RRD.</p></main></div></body></html>"
+    );
+    html
+}
+
+pub(crate) fn page(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> Html<String> {
+    Html(shell(
+        title,
+        tab,
+        user,
+        &format!("<h1>{}</h1>{body}", esc(title)),
+    ))
+}
+
+/// Skeleton tanpa user (test / mode tanpa DB).
+#[must_use]
+pub fn dashboard_html() -> String {
+    dashboard_html_counts(None, None)
+}
+
+#[must_use]
+pub fn dashboard_html_counts(counts: Option<Counts>, user: Option<&CurrentUser>) -> String {
+    let mut body = String::from(
+        "<div style=\"float:right;text-align:right\"><b>Version 0.1.0</b><br>\
+         Cacti 0.8.8h replacement</div>\
+         <h1>Console</h1>\
+         <p>Welcome to <b>Bidara</b> — network monitoring replacing \
+         Cacti 0.8.8h, Rust + PostgreSQL/TimescaleDB backend (no RRD), \
+         uPlot graphs, real poller every 60 seconds.</p>\
+         <p>Getting started:</p><ul>\
+         <li>Create graphs for your devices (<a href=\"/graphs/new\">New Graphs</a>)</li>\
+         <li>View existing graphs (<a href=\"/graphs\">graphs tab</a>)</li>\
+         <li>Manage devices &amp; router backups (<a href=\"/admin/devices\">Devices</a>)</li></ul>",
+    );
+    match counts {
+        Some(c) => {
+            let _ = write!(
+                body,
+                "<table class=\"data\"><tr><th>Entity</th><th>Count</th></tr>\
+                 <tr><td><a href=\"/admin/devices\">Devices</a></td><td>{} (up {}, down {})</td></tr>\
+                 <tr><td>Data Sources</td><td>{}</td></tr>\
+                 <tr><td>Series (DS)</td><td>{}</td></tr>\
+                 <tr><td>Graphs</td><td>{}</td></tr>\
+                 <tr><td>Graph Items</td><td>{}</td></tr>\
+                 <tr><td>Poller Items</td><td>{}</td></tr>\
+                 <tr><td>Graph Trees</td><td>{}</td></tr>\
+                 <tr><td>Users</td><td>{}</td></tr></table>",
+                c.devices, c.devices_up, c.devices_down, c.data_sources, c.series,
+                c.graphs, c.graph_items, c.poller_items, c.trees, c.users
+            );
+        }
+        None => body.push_str(
+            "<p>Database not connected (DATABASE_URL empty) — skeleton, \
+             Cacti 0.8.8h menu parity.</p>",
+        ),
+    }
+    shell("Console", "console", user, &body)
+}
+
+fn status_label(status: i16, disabled: bool) -> &'static str {
+    if disabled {
+        "disabled"
+    } else {
+        match status {
+            3 => "up",
+            1 => "down",
+            2 => "recovering",
+            _ => "unknown",
+        }
+    }
+}
+
+// ---------- Auth: login/setup/logout/password + middleware ----------
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    raw.split(';').find_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        (k == name).then(|| v.to_owned())
+    })
+}
+
+fn client_ip(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+fn session_cookie(token: &str) -> String {
+    let secure = if std::env::var("BIDARA_COOKIE_SECURE").as_deref() == Ok("1") {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!("bidara_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800{secure}")
+}
+
+async fn admin_needs_setup(db: &PgPool) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM users WHERE role='admin' AND password_hash IS NOT NULL",
+    )
+    .fetch_one(db)
+    .await
+    .map(|n| n == 0)
+    .unwrap_or(false)
+}
+
+async fn login_page(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    let mut body = String::new();
+    if let Some(err) = params.get("error") {
+        let _ = write!(body, "<div class=\"error\">{}</div>", esc(err));
+    }
+    if let Some(db) = &state.db {
+        if admin_needs_setup(db).await {
+            auth::ensure_bootstrap_token();
+            body.push_str(
+                "<div class=\"notice\"><b>Initial setup:</b> the admin has no password yet. \
+                 Read the bootstrap token from the <code>bootstrap-token.txt</code> file in the \
+                 server data directory (mode 600), then set the admin password below. \
+                 This form is disabled automatically once the admin has a password.</div>\
+                 <form method=\"post\" action=\"/setup\">\
+                 <div class=\"row\"><label>Admin username</label>\
+                 <input name=\"username\" value=\"admin\"></div>\
+                 <div class=\"row\"><label>Bootstrap token</label>\
+                 <input name=\"token\" type=\"password\" size=\"40\"></div>\
+                 <div class=\"row\"><label>New password</label>\
+                 <input name=\"password\" type=\"password\"></div>\
+                 <div class=\"row\"><label></label>\
+                 <input type=\"submit\" value=\"Set Admin Password\"></div></form><hr>",
+            );
+        }
+    }
+    body.push_str(
+        "<form method=\"post\" action=\"/login\">\
+         <div class=\"row\"><label>Username</label><input name=\"username\"></div>\
+         <div class=\"row\"><label>Password</label>\
+         <input name=\"password\" type=\"password\"></div>\
+         <div class=\"row\"><label></label><input type=\"submit\" value=\"Login\"></div></form>\
+         <p>Imported Cacti users must reset their password (old MD5 hashes were not imported) — \
+         ask an admin to set an initial password in User Management.</p>",
+    );
+    page("Login", "console", None, &body)
+}
+
+async fn login_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let username = form.get("username").cloned().unwrap_or_default();
+    let password = form.get("password").cloned().unwrap_or_default();
+    let Some(db) = &state.db else {
+        return Redirect::to("/login?error=Database+not+connected").into_response();
+    };
+    let row = sqlx::query("SELECT id, password_hash, enabled FROM users WHERE username=$1")
+        .bind(&username)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten();
+    let ok = row.as_ref().is_some_and(|r| {
+        r.get::<bool, _>("enabled")
+            && r.get::<Option<String>, _>("password_hash")
+                .is_some_and(|h| auth::verify_password(&password, &h))
+    });
+    if !ok {
+        auth::audit(
+            db,
+            None,
+            &username,
+            "login_failed",
+            "",
+            &client_ip(&headers),
+        )
+        .await;
+        // Jeda kecil anti brute-force.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        return Redirect::to("/login?error=Wrong+username+or+password").into_response();
+    }
+    let user_id: i64 = row.unwrap().get("id");
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    match auth::create_session(db, user_id, &client_ip(&headers), ua).await {
+        Ok(token) => {
+            auth::audit(db, None, &username, "login", "", &client_ip(&headers)).await;
+            let mut resp = Redirect::to("/").into_response();
+            resp.headers_mut()
+                .insert(header::SET_COOKIE, session_cookie(&token).parse().unwrap());
+            resp
+        }
+        Err(_) => Redirect::to("/login?error=Failed+to+create+session").into_response(),
+    }
+}
+
+async fn setup_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/login").into_response();
+    };
+    if !admin_needs_setup(db).await {
+        return Redirect::to("/login?error=Setup+already+completed").into_response();
+    }
+    let expected = auth::ensure_bootstrap_token().unwrap_or_default();
+    let given = form.get("token").cloned().unwrap_or_default();
+    let username = form.get("username").cloned().unwrap_or_default();
+    let password = form.get("password").cloned().unwrap_or_default();
+    if expected.is_empty() || given.trim() != expected {
+        auth::audit(
+            db,
+            None,
+            &username,
+            "setup_failed",
+            "wrong token",
+            &client_ip(&headers),
+        )
+        .await;
+        return Redirect::to("/login?error=Wrong+bootstrap+token").into_response();
+    }
+    if password.len() < 10 {
+        return Redirect::to("/login?error=Password+must+be+at+least+10+characters")
+            .into_response();
+    }
+    let hash = match auth::hash_password(&password) {
+        Ok(h) => h,
+        Err(e) => return Redirect::to(&format!("/login?error={}", esc(&e))).into_response(),
+    };
+    let updated = sqlx::query(
+        "UPDATE users SET password_hash=$1, must_change_password=FALSE, enabled=TRUE \
+         WHERE username=$2 AND role='admin'",
+    )
+    .bind(&hash)
+    .bind(&username)
+    .execute(db)
+    .await;
+    match updated {
+        Ok(r) if r.rows_affected() == 1 => {
+            auth::clear_bootstrap_token();
+            auth::audit(
+                db,
+                None,
+                &username,
+                "setup_admin_password",
+                "",
+                &client_ip(&headers),
+            )
+            .await;
+            Redirect::to("/login").into_response()
+        }
+        _ => Redirect::to("/login?error=Admin+user+not+found").into_response(),
+    }
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Response {
+    if let (Some(db), Some(token)) = (&state.db, cookie_value(&headers, "bidara_session")) {
+        auth::destroy_session(db, &token).await;
+        auth::audit(db, user.as_ref(), "", "logout", "", &client_ip(&headers)).await;
+    }
+    let mut resp = Redirect::to("/login").into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        "bidara_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+            .parse()
+            .unwrap(),
+    );
+    resp
+}
+
+async fn password_page(
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    let mut body = String::new();
+    if user.as_ref().is_some_and(|u| u.must_change_password) {
+        body.push_str(
+            "<div class=\"notice\">You must change your password before continuing.</div>",
+        );
+    }
+    if let Some(msg) = params.get("msg") {
+        let _ = write!(body, "<div class=\"notice\">{}</div>", esc(msg));
+    }
+    body.push_str(
+        "<form method=\"post\" action=\"/account/password\">\
+         <div class=\"row\"><label>Current password</label>\
+         <input name=\"old_password\" type=\"password\"></div>\
+         <div class=\"row\"><label>New password (min 10)</label>\
+         <input name=\"new_password\" type=\"password\"></div>\
+         <div class=\"row\"><label></label>\
+         <input type=\"submit\" value=\"Change Password\"></div></form>",
+    );
+    page("Change Password", "console", user.as_ref(), &body)
+}
+
+async fn password_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let (Some(db), Some(user)) = (&state.db, &user) else {
+        return Redirect::to("/login").into_response();
+    };
+    let old = form.get("old_password").cloned().unwrap_or_default();
+    let new = form.get("new_password").cloned().unwrap_or_default();
+    if new.len() < 10 {
+        return Redirect::to("/account/password?msg=New+password+must+be+at+least+10+characters")
+            .into_response();
+    }
+    let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id=$1")
+        .bind(user.id)
+        .fetch_one(db)
+        .await
+        .ok()
+        .flatten();
+    if !hash.is_some_and(|h| auth::verify_password(&old, &h)) {
+        return Redirect::to("/account/password?msg=Current+password+is+wrong").into_response();
+    }
+    match auth::hash_password(&new) {
+        Ok(h) => {
+            let _ = sqlx::query(
+                "UPDATE users SET password_hash=$1, must_change_password=FALSE WHERE id=$2",
+            )
+            .bind(h)
+            .bind(user.id)
+            .execute(db)
+            .await;
+            auth::audit(
+                db,
+                Some(user),
+                "",
+                "change_password",
+                "",
+                &client_ip(&headers),
+            )
+            .await;
+            Redirect::to("/?msg=password+changed").into_response()
+        }
+        Err(_) => Redirect::to("/account/password?msg=Failed+to+hash+password").into_response(),
+    }
+}
+
+/// Middleware auth+RBAC: default deny. Publik: /login, /setup,
+/// /health, aset logo/favicon/uPlot. Tanpa DB = mode skeleton.
+async fn auth_middleware(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_owned();
+    let method = req.method().as_str().to_owned();
+    let public = matches!(
+        path.as_str(),
+        "/login"
+            | "/setup"
+            | "/health"
+            | "/assets/logo.png"
+            | "/assets/favicon.png"
+            | "/favicon.ico"
+            | "/assets/uPlot.iife.min.js"
+            | "/assets/uPlot.min.css"
+            | "/assets/bidara-graph.js"
+    );
+    let Some(db) = &state.db else {
+        req.extensions_mut().insert(Option::<CurrentUser>::None);
+        return next.run(req).await;
+    };
+    let user = match cookie_value(&headers, "bidara_session") {
+        Some(token) => auth::user_from_token(db, &token).await,
+        None => None,
+    };
+    if public {
+        req.extensions_mut().insert(user);
+        return next.run(req).await;
+    }
+    let Some(user) = user else {
+        if path.starts_with("/api/") {
+            return (StatusCode::UNAUTHORIZED, "login required").into_response();
+        }
+        return Redirect::to("/login").into_response();
+    };
+    if user.must_change_password && path != "/account/password" && path != "/logout" {
+        return Redirect::to("/account/password").into_response();
+    }
+    if let Some(perm) = auth::required_permission(&method, &path) {
+        if !user.can(perm) {
+            auth::audit(
+                db,
+                Some(&user),
+                "",
+                "access_denied",
+                &format!("{method} {path} needs {perm}"),
+                &client_ip(&headers),
+            )
+            .await;
+            if path.starts_with("/api/") {
+                return (StatusCode::FORBIDDEN, "not allowed").into_response();
+            }
+            return (
+                StatusCode::FORBIDDEN,
+                page(
+                    "Not Allowed",
+                    "console",
+                    Some(&user),
+                    &format!(
+                        "<div class=\"error\">Role {} does not have the <code>{perm}</code> permission \
+                         for this page. Ask an admin to change the permission matrix \
+                         in User Management.</div>",
+                        esc(&user.role)
+                    ),
+                ),
+            )
+                .into_response();
+        }
+    }
+    req.extensions_mut().insert(Some(user));
+    next.run(req).await
+}
+
+pub(crate) fn user_of(ext: &Option<CurrentUser>) -> Option<&CurrentUser> {
+    ext.as_ref()
+}
+
+pub(crate) fn acl_of(ext: &Option<CurrentUser>) -> Option<Vec<i64>> {
+    ext.as_ref().and_then(|u| u.acl_ids())
+}
+
+// ---------- Console / Devices / Monitor ----------
+
+async fn dashboard(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    match &state.db {
+        Some(db) => {
+            let counts = fetch_counts(db, &acl_of(&user)).await;
+            let mut html = dashboard_html_counts(Some(counts), user_of(&user));
+            if user.as_ref().is_some_and(|u| u.can("poller.view")) {
+                let summary = poller_summary_html(db).await;
+                html = html.replace("</main>", &format!("{summary}</main>"));
+            }
+            Html(html)
+        }
+        None => Html(dashboard_html()),
+    }
+}
+
+async fn poller_summary_html(db: &PgPool) -> String {
+    let samples: i64 = sqlx::query_scalar("SELECT count(*) FROM metric_samples")
+        .fetch_one(db)
+        .await
+        .unwrap_or(0);
+    let latest = sqlx::query(
+        "SELECT duration_ms, items_total, items_ok, items_failed, items_unsupported, \
+                samples_written, to_char(started_at AT TIME ZONE 'Asia/Jakarta', \
+                'YYYY-MM-DD HH24:MI:SS') AS started \
+         FROM poller_runs ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    match latest {
+        Some(r) => format!(
+            "<h2>Poller</h2><p>Last cycle {} WIB: {} ms, {} items (ok {}, failed {}, \
+             unsupported {}), {} samples written. Total samples in hypertable: {}. \
+             Details: <a href=\"/admin/poller\">Poller page</a>.</p>",
+            r.get::<String, _>("started"),
+            r.get::<Option<i64>, _>("duration_ms").unwrap_or(0),
+            r.get::<i32, _>("items_total"),
+            r.get::<i32, _>("items_ok"),
+            r.get::<i32, _>("items_failed"),
+            r.get::<i32, _>("items_unsupported"),
+            r.get::<i32, _>("samples_written"),
+            samples
+        ),
+        None => {
+            format!("<h2>Poller</h2><p>No poller cycle recorded yet. Total samples: {samples}.</p>")
+        }
+    }
+}
+
+async fn devices_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    let q = params.get("q").cloned().unwrap_or_default();
+    let status_f = params.get("status").cloned().unwrap_or_default();
+    let mut body = String::new();
+    if user.as_ref().is_some_and(|u| u.can("devices.create")) {
+        body.push_str("<a class=\"addlink\" href=\"/admin/devices/new\">Add</a>");
+    }
+    let _ = write!(
+        body,
+        "<form method=\"get\" class=\"filterbar\">\
+         <label>Status <select name=\"status\">\
+         <option value=\"\">Any</option>\
+         <option value=\"up\"{}>Up</option><option value=\"down\"{}>Down</option>\
+         <option value=\"disabled\"{}>Disabled</option></select></label>\
+         <label>Search <input name=\"q\" value=\"{}\"></label>\
+         <input type=\"submit\" value=\"Go\"> <a href=\"/admin/devices\">Clear</a></form>",
+        if status_f == "up" { " selected" } else { "" },
+        if status_f == "down" { " selected" } else { "" },
+        if status_f == "disabled" {
+            " selected"
+        } else {
+            ""
+        },
+        esc(&q)
+    );
+    match &state.db {
+        None => body.push_str("<p><b>Database not connected.</b></p>"),
+        Some(db) => {
+            let acl = acl_of(&user);
+            let pattern = format!("%{q}%");
+            let rows = sqlx::query(
+                "SELECT d.id, d.description, d.hostname, d.status, d.disabled, \
+                        COALESCE(t.name,'') AS tpl, \
+                        (SELECT count(*) FROM graphs g WHERE g.device_id=d.id) AS graphs, \
+                        (SELECT count(*) FROM data_sources ds WHERE ds.device_id=d.id) AS sources, \
+                        count(pi.id) FILTER (WHERE pi.last_status='ok') AS items_ok, \
+                        count(pi.id) AS items_total, \
+                        (SELECT g.id FROM graphs g WHERE g.device_id=d.id \
+                           AND g.title ILIKE '%advanced ping%' ORDER BY g.id LIMIT 1) AS ping_graph \
+                 FROM devices d \
+                 LEFT JOIN host_templates t ON t.id=d.host_template_id \
+                 LEFT JOIN poller_items pi ON pi.device_id=d.id \
+                 WHERE ($1::bigint[] IS NULL OR d.id=ANY($1)) \
+                   AND (d.description ILIKE $2 OR d.hostname ILIKE $2) \
+                 GROUP BY d.id, d.description, d.hostname, d.status, d.disabled, t.name \
+                 ORDER BY d.description LIMIT 1000",
+            )
+            .bind(&acl)
+            .bind(&pattern)
+            .fetch_all(db)
+            .await
+            .unwrap_or_default();
+            let mut shown = 0;
+            let can_create_graph = user.as_ref().is_some_and(|u| u.can("new_graphs.create"));
+            if let Some(msg) = params.get("msg") {
+                let _ = write!(body, "<div class=\"notice\">{}</div>", esc(msg));
+            }
+            body.push_str("<form method=\"post\" action=\"/admin/devices/advanced-ping-bulk\">");
+            body.push_str(
+                "<table class=\"data\"><tr><th>Description **</th><th>ID</th>\
+                 <th>Graphs</th><th>Data Sources</th><th>Status</th><th>Hostname</th>\
+                 <th>Template</th><th>Availability (item ok)</th><th>Advanced Ping</th><th>Backup</th><th></th></tr>",
+            );
+            for r in &rows {
+                let status = status_label(r.get("status"), r.get("disabled"));
+                if !status_f.is_empty() && status != status_f {
+                    continue;
+                }
+                shown += 1;
+                let id: i64 = r.get("id");
+                let items_ok: i64 = r.get("items_ok");
+                let items_total: i64 = r.get("items_total");
+                let avail = if items_total > 0 {
+                    format!(
+                        "{:.1}% ({items_ok}/{items_total})",
+                        items_ok as f64 * 100.0 / items_total as f64
+                    )
+                } else {
+                    "-".to_owned()
+                };
+                let ping_cell = match r.get::<Option<i64>, _>("ping_graph") {
+                    Some(gid) => format!("<a href=\"/graphs/{gid}\">graph</a>"),
+                    None if can_create_graph => format!(
+                        "<button type=\"submit\" formaction=\"/admin/devices/{id}/advanced-ping\">Enable</button>"
+                    ),
+                    None => "—".to_string(),
+                };
+                let _ = write!(
+                    body,
+                    "<tr><td><a href=\"/graphs?device_id={id}\">{}</a></td><td>{id}</td>\
+                     <td>{}</td><td>{}</td>\
+                     <td class=\"status-{status}\">{status}</td><td>{}</td><td>{}</td>\
+                     <td>{avail}</td><td>{ping_cell}</td>\
+                     <td><a href=\"/admin/devices/{id}/backup\">backup</a></td>\
+                     <td><input type=\"checkbox\" name=\"device\" value=\"{id}\"></td></tr>",
+                    esc(&r.get::<String, _>("description")),
+                    r.get::<i64, _>("graphs"),
+                    r.get::<i64, _>("sources"),
+                    esc(&r.get::<String, _>("hostname")),
+                    esc(&r.get::<String, _>("tpl"))
+                );
+            }
+            body.push_str("</table>");
+            let _ = write!(
+                body,
+                "<div class=\"pagination\">{shown} devices shown</div>\
+                 <div class=\"bulkbar\">Choose an action: \
+                 <select name=\"action\"><option value=\"advanced-ping\">Enable Advanced Ping</option></select> \
+                 <input type=\"submit\" value=\"Go\"{}> \
+                 (creates Advanced Ping data source + graph for checked devices that do not have one)\
+                 </div></form>",
+                if can_create_graph { "" } else { " disabled" }
+            );
+        }
+    }
+    page("Devices", "console", user_of(&user), &body)
+}
+
+/// Aktifkan Advanced Ping untuk satu device: data source + 5 series
+/// (min/avg/max/loss/dev) + poller item ss_fping + graph (items
+/// diklon dari graph Advanced Ping existing, series di-remap by name).
+/// Idempotent: device yang sudah punya graph Advanced Ping dilewati.
+async fn enable_advanced_ping(db: &PgPool, device_id: i64) -> Result<bool, String> {
+    let mut tx = db.begin().await.map_err(|e| e.to_string())?;
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM graphs WHERE device_id=$1 AND title ILIKE '%advanced ping%' LIMIT 1",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if existing.is_some() {
+        return Ok(false);
+    }
+    let dev = sqlx::query("SELECT description, hostname FROM devices WHERE id=$1")
+        .bind(device_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("device not found")?;
+    let description: String = dev.get("description");
+    let hostname: String = dev.get("hostname");
+    // Template dari data impor: data template 42, graph template 34,
+    // data input method 13 (PING - Advanced Ping v1.3). Cari by name
+    // supaya tidak hardcode ID impor.
+    let data_template_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM data_templates WHERE name ILIKE '%advanced ping%' ORDER BY id LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let graph_template_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM graph_templates WHERE name ILIKE '%advanced ping%' ORDER BY id LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let input_method_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM data_input_methods WHERE name ILIKE '%advanced ping%' ORDER BY id LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let title = format!("{description} - Advanced Ping");
+    let ds_id: i64 = sqlx::query_scalar(
+        "INSERT INTO data_sources (device_id, data_template_id, data_input_method_id, \
+         name, name_cache, active, step_secs) VALUES ($1,$2,$3,$4,$5,true,60) RETURNING id",
+    )
+    .bind(device_id)
+    .bind(data_template_id)
+    .bind(input_method_id)
+    .bind("|host_description| -  Advanced Ping")
+    .bind(&title)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut series_by_name: HashMap<String, i64> = HashMap::new();
+    for (name, heartbeat, max_v) in [
+        ("avg", 120, 500.0),
+        ("max", 600, 500.0),
+        ("dev", 600, 500.0),
+        ("min", 600, 500.0),
+        ("loss", 600, 100.0),
+    ] {
+        let sid: i64 = sqlx::query_scalar(
+            "INSERT INTO series (device_id, data_template_id, data_input_method_id, \
+             name, ds_type, heartbeat_secs, min_value, max_value, active, data_source_id, \
+             legacy_data_source_id) \
+             VALUES ($1,$2,$3,$4,'gauge',$5,0,$6,true,$7,$7) RETURNING id",
+        )
+        .bind(device_id)
+        .bind(data_template_id)
+        .bind(input_method_id)
+        .bind(name)
+        .bind(heartbeat)
+        .bind(max_v)
+        .bind(ds_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        series_by_name.insert(name.to_string(), sid);
+    }
+    sqlx::query(
+        "INSERT INTO poller_items (legacy_data_source_id, data_source_id, device_id, \
+         action, hostname, rrd_step, arg1) VALUES ($1,$1,$2,2,$3,60,$4)",
+    )
+    .bind(ds_id)
+    .bind(device_id)
+    .bind(&hostname)
+    .bind(format!(
+        "/var/www/new/scripts/ss_fping.php ss_fping {hostname} 20 ICMP"
+    ))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let graph_id: i64 = sqlx::query_scalar(
+        "INSERT INTO graphs (device_id, graph_template_id, title) VALUES ($1,$2,$3) RETURNING id",
+    )
+    .bind(device_id)
+    .bind(graph_template_id)
+    .bind(&title)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    // Klon graph items dari graph Advanced Ping existing mana pun.
+    if let Ok(items) = sqlx::query(
+        "SELECT gi.graph_template_id, gi.cdef_id, gi.item_type, gi.color_hex, \
+                gi.text_format, gi.sequence, s.name AS series_name \
+         FROM graph_items gi LEFT JOIN series s ON s.id=gi.series_id \
+         WHERE gi.graph_id = (SELECT id FROM graphs \
+                WHERE title ILIKE '%advanced ping%' AND id <> $1 ORDER BY id LIMIT 1) \
+         ORDER BY gi.sequence, gi.id",
+    )
+    .bind(graph_id)
+    .fetch_all(&mut *tx)
+    .await
+    {
+        for it in items {
+            let series_id = it
+                .get::<Option<String>, _>("series_name")
+                .and_then(|n| series_by_name.get(&n).copied());
+            let _ = sqlx::query(
+                "INSERT INTO graph_items (graph_id, graph_template_id, series_id, cdef_id, \
+                 item_type, color_hex, text_format, sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+            )
+            .bind(graph_id)
+            .bind(it.get::<Option<i64>, _>("graph_template_id"))
+            .bind(series_id)
+            .bind(it.get::<Option<i64>, _>("cdef_id"))
+            .bind(it.get::<i16, _>("item_type"))
+            .bind(it.get::<Option<String>, _>("color_hex"))
+            .bind(it.get::<Option<String>, _>("text_format"))
+            .bind(it.get::<Option<i32>, _>("sequence"))
+            .execute(&mut *tx)
+            .await;
+        }
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+async fn advanced_ping_enable_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    let msg = match enable_advanced_ping(db, id).await {
+        Ok(true) => "Advanced Ping enabled for this device.".to_string(),
+        Ok(false) => "Advanced Ping already active for this device.".to_string(),
+        Err(e) => format!("Advanced Ping enable failed: {e}"),
+    };
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "advanced_ping_enable",
+        &format!("device {id}: {msg}"),
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to(&format!("/admin/devices?msg={}", urlencode(&msg))).into_response()
+}
+
+async fn advanced_ping_bulk_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    body: String,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    let mut created = 0;
+    let mut skipped = 0;
+    for pair in body.split('&') {
+        if let Some(v) = pair.strip_prefix("device=") {
+            if let Ok(id) = v.parse::<i64>() {
+                match enable_advanced_ping(db, id).await {
+                    Ok(true) => created += 1,
+                    _ => skipped += 1,
+                }
+            }
+        }
+    }
+    let msg = format!(
+        "Advanced Ping bulk: {created} enabled, {skipped} skipped (already active or failed)."
+    );
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "advanced_ping_bulk",
+        &msg,
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to(&format!("/admin/devices?msg={}", urlencode(&msg))).into_response()
+}
+
+fn urlencode(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' => c.to_string(),
+            ' ' => "+".to_string(),
+            _ => format!("%{:02X}", c as u32),
+        })
+        .collect()
+}
+
+async fn device_new_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
+    // Add Device: form dasar + seksi Backup (syarat user). CRUD
+    // device penuh (SNMP/data query) menyusul; form ini menyimpan
+    // device baru + config backup-nya.
+    let body = "<form method=\"post\" action=\"/admin/devices/new\">\
+        <h2>General</h2>\
+        <div class=\"row\"><label>Description</label><input name=\"description\" size=\"50\"></div>\
+        <div class=\"row\"><label>Hostname / IP</label><input name=\"hostname\" size=\"50\"></div>\
+        <h2>Backup (Router Backup native)</h2>\
+        <div class=\"row\"><label>Enable backup</label>\
+        <input type=\"checkbox\" name=\"backup_enabled\" value=\"1\"></div>\
+        <div class=\"row\"><label>Type</label><select name=\"backup_type\">\
+        <option value=\"auto\">auto-detect</option><option value=\"mikrotik\">mikrotik</option>\
+        <option value=\"bsdrp\">bsdrp</option><option value=\"linux\">linux</option>\
+        <option value=\"freebsd\">freebsd</option></select></div>\
+        <div class=\"row\"><label>Method</label><select name=\"backup_method\">\
+        <option value=\"ssh\">SSH</option><option value=\"api\">API</option></select></div>\
+        <div class=\"row\"><label>Port</label><input name=\"backup_port\" value=\"22\" size=\"6\"></div>\
+        <div class=\"row\"><label>Username</label><input name=\"backup_username\"></div>\
+        <div class=\"row\"><label>Password / Private Key</label>\
+        <input name=\"backup_secret\" type=\"password\" size=\"50\"> \
+        (stored encrypted, never shown again)</div>\
+        <div class=\"row\"><label>Credential type</label><select name=\"backup_secret_kind\">\
+        <option value=\"password\">password</option><option value=\"key\">private key</option></select></div>\
+        <div class=\"row\"><label>Schedule (WIB)</label>\
+        <input name=\"backup_schedule\" value=\"08:00,18:00\"></div>\
+        <div class=\"row\"><label></label><input type=\"submit\" value=\"Create\"></div></form>\
+        <p>Note: SNMP community/template/data query for new devices is configured \
+        later (full CRUD); a device created here can be backed up right away \
+        and shows up in Devices/Monitor.</p>";
+    page("Devices (Add)", "console", user_of(&user), body)
+}
+
+async fn device_new_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    let description = form.get("description").cloned().unwrap_or_default();
+    let hostname = form.get("hostname").cloned().unwrap_or_default();
+    if description.trim().is_empty() || hostname.trim().is_empty() {
+        return Redirect::to("/admin/devices/new").into_response();
+    }
+    let device_id: i64 = match sqlx::query_scalar(
+        "INSERT INTO devices (description, hostname) VALUES ($1,$2) RETURNING id",
+    )
+    .bind(&description)
+    .bind(&hostname)
+    .fetch_one(db)
+    .await
+    {
+        Ok(id) => id,
+        Err(_) => return Redirect::to("/admin/devices/new").into_response(),
+    };
+    save_backup_config(db, device_id, &form).await;
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "device_create",
+        &format!("{description} ({hostname}) id={device_id}"),
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to(&format!("/admin/devices/{device_id}/backup")).into_response()
+}
+
+/// Kontrol suara alert (WebAudio) + status down. Browser memblokir
+/// autoplay: suara hanya bunyi setelah user klik Enable Sound.
+fn alert_controls_html() -> &'static str {
+    r##"<div class="alertbar" id="alertbar">
+<span id="alertdown">Checking status…</span>
+<button type="button" id="soundbtn">Enable Sound</button>
+<button type="button" id="soundtest">Test Sound</button>
+<label>Volume <input type="range" id="soundvol" min="0" max="100" value="60"></label>
+<span id="soundstate">Sound off — click Enable Sound (browser blocks autoplay audio).</span>
+</div>
+<script>
+window.BidaraAlert = (function() {
+  let ctx = null, enabled = false, downCount = 0, timer = null;
+  function beep(freq, at, dur) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = "sine"; o.frequency.value = freq;
+    g.gain.value = (document.getElementById("soundvol").value / 100) * 0.5;
+    o.connect(g); g.connect(ctx.destination);
+    o.start(ctx.currentTime + at); o.stop(ctx.currentTime + at + dur);
+  }
+  function pattern() {
+    if (!enabled || !ctx) return;
+    beep(880, 0, 0.18); beep(880, 0.25, 0.18); beep(1174, 0.5, 0.3);
+  }
+  function schedule() {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (enabled && downCount > 0) {
+      pattern();
+      timer = setInterval(pattern, 20000);
+    }
+  }
+  document.getElementById("soundbtn").addEventListener("click", function() {
+    if (!enabled) {
+      ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+      ctx.resume();
+      enabled = true;
+      this.textContent = "Mute";
+      document.getElementById("soundstate").textContent =
+        "Sound on — beeps repeat every 20 s while a device/node is down.";
+    } else {
+      enabled = false;
+      this.textContent = "Enable Sound";
+      document.getElementById("soundstate").textContent =
+        "Sound off — click Enable Sound (browser blocks autoplay audio).";
+    }
+    schedule();
+  });
+  document.getElementById("soundtest").addEventListener("click", function() {
+    ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+    ctx.resume();
+    const was = enabled; enabled = true; pattern(); enabled = was;
+  });
+  return {
+    setDown: function(n, label) {
+      const changed = n !== downCount;
+      downCount = n;
+      document.getElementById("alertdown").innerHTML = n > 0
+        ? '<span class="downcount">' + n + " " + label + " DOWN</span>"
+        : "All " + label + " up";
+      if (changed) schedule();
+    }
+  };
+})();
+</script>"##
+}
+
+/// Status monitor per device dari poller + Advanced Ping terakhir.
+/// Dipakai halaman Monitor, API status, dan tab Topologi.
+async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<serde_json::Value> {
+    let rows = sqlx::query(
+        "SELECT d.id, d.description, d.hostname, d.status, d.disabled, \
+                count(pi.id) FILTER (WHERE pi.last_status='ok') AS items_ok, \
+                count(pi.id) AS items_total, \
+                (SELECT m.rate FROM metric_samples m \
+                   JOIN series s ON s.id=m.series_id \
+                   JOIN data_sources ds ON ds.id=s.data_source_id \
+                  WHERE ds.device_id=d.id AND ds.name ILIKE '%advanced ping%' \
+                    AND s.name='avg' AND m.rate IS NOT NULL \
+                  ORDER BY m.ts DESC LIMIT 1) AS ping_cur, \
+                (SELECT avg(m.rate) FROM metric_samples m \
+                   JOIN series s ON s.id=m.series_id \
+                   JOIN data_sources ds ON ds.id=s.data_source_id \
+                  WHERE ds.device_id=d.id AND ds.name ILIKE '%advanced ping%' \
+                    AND s.name='avg' AND m.rate IS NOT NULL \
+                    AND m.ts > now() - interval '60 minutes') AS ping_avg, \
+                (SELECT m.rate FROM metric_samples m \
+                   JOIN series s ON s.id=m.series_id \
+                   JOIN data_sources ds ON ds.id=s.data_source_id \
+                  WHERE ds.device_id=d.id AND ds.name ILIKE '%advanced ping%' \
+                    AND s.name='loss' AND m.rate IS NOT NULL \
+                  ORDER BY m.ts DESC LIMIT 1) AS ping_loss, \
+                (SELECT g.id FROM graphs g WHERE g.device_id=d.id \
+                   AND g.title ILIKE '%advanced ping%' ORDER BY g.id LIMIT 1) AS ping_graph \
+         FROM devices d LEFT JOIN poller_items pi ON pi.device_id=d.id \
+         WHERE NOT d.disabled AND ($1::bigint[] IS NULL OR d.id=ANY($1)) \
+         GROUP BY d.id, d.description, d.hostname, d.status, d.disabled \
+         ORDER BY d.description LIMIT 1000",
+    )
+    .bind(acl)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    rows.iter()
+        .map(|r| {
+            let items_ok: i64 = r.get("items_ok");
+            let items_total: i64 = r.get("items_total");
+            let legacy_status: i16 = r.get("status");
+            let status = if items_total == 0 {
+                "unknown"
+            } else if items_ok == 0 {
+                "down"
+            } else if legacy_status != 3 {
+                "recovering"
+            } else {
+                "up"
+            };
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "description": r.get::<String, _>("description"),
+                "hostname": r.get::<String, _>("hostname"),
+                "status": status,
+                "items_ok": items_ok,
+                "items_total": items_total,
+                "ping_cur_ms": r.get::<Option<f64>, _>("ping_cur"),
+                "ping_avg_ms": r.get::<Option<f64>, _>("ping_avg"),
+                "ping_loss_pct": r.get::<Option<f64>, _>("ping_loss"),
+                "ping_graph_id": r.get::<Option<i64>, _>("ping_graph"),
+            })
+        })
+        .collect()
+}
+
+async fn monitor_status_api(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Response {
+    match &state.db {
+        None => Json(serde_json::json!({"devices": []})).into_response(),
+        Some(db) => {
+            let devices = monitor_rows(db, &acl_of(&user)).await;
+            Json(serde_json::json!({"devices": devices})).into_response()
+        }
+    }
+}
+
+async fn monitor_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    let mut body = String::from(
+        "<p class=\"legend\">Legend: <span style=\"background:#e6f4e6\">Normal</span>\
+         <span style=\"background:#fdeeda\">Recovering</span>\
+         <span style=\"background:#f8d7d7\">Down</span></p>",
+    );
+    body.push_str(alert_controls_html());
+    match &state.db {
+        None => body.push_str("<p><b>Database not connected.</b></p>"),
+        Some(db) => {
+            let devices = monitor_rows(db, &acl_of(&user)).await;
+            let last_refresh: String = sqlx::query_scalar(
+                "SELECT COALESCE(to_char(max(started_at) AT TIME ZONE 'Asia/Jakarta', \
+                        'YYYY-MM-DD HH24:MI:SS'), '-') FROM poller_runs",
+            )
+            .fetch_one(db)
+            .await
+            .unwrap_or_default();
+            let fmt_ms = |v: &serde_json::Value| match v.as_f64() {
+                Some(x) => format!("{x:.2}"),
+                None => "-".to_string(),
+            };
+            let mut sorted = devices.clone();
+            sorted.sort_by_key(|d| match d["status"].as_str() {
+                Some("down") => 0,
+                Some("recovering") => 1,
+                Some("unknown") => 2,
+                _ => 3,
+            });
+            let _ = write!(body, "<p>Last Refresh: <span id=\"monrefresh\">{last_refresh}</span> WIB (last poller cycle; page auto-refreshes every 20 s). Current/Average (ms) and Loss come from Advanced Ping (ss_fping).</p><div class=\"cardgrid\">");
+            for d in sorted.iter().take(400) {
+                let status = d["status"].as_str().unwrap_or("unknown");
+                let (class, label) = match status {
+                    "down" => ("down", "Down"),
+                    "recovering" => ("recovering", "Recovering"),
+                    "up" => ("", "Normal"),
+                    _ => ("", "Unknown"),
+                };
+                let items_ok = d["items_ok"].as_i64().unwrap_or(0);
+                let items_total = d["items_total"].as_i64().unwrap_or(0);
+                let avail = if items_total > 0 {
+                    format!("{:.1}%", items_ok as f64 * 100.0 / items_total as f64)
+                } else {
+                    "-".to_string()
+                };
+                let ping_link = match d["ping_graph_id"].as_i64() {
+                    Some(gid) => format!(" <a href=\"/graphs/{gid}\">Advanced Ping graph</a>"),
+                    None => String::new(),
+                };
+                let _ = write!(
+                    body,
+                    "<div class=\"hostcard {class}\" data-device-id=\"{}\" data-status=\"{status}\">\
+                     <b><a href=\"/graphs?device_id={}\">{}</a></b><br>{}<br>\
+                     Status: <span class=\"mstatus\">{label}</span><br>\
+                     Current (ms): <span class=\"mcur\">{}</span><br>\
+                     Average (ms): <span class=\"mavg\">{}</span><br>\
+                     Loss (%): <span class=\"mloss\">{}</span><br>\
+                     Availability (item ok): {avail}{ping_link}</div>",
+                    d["id"].as_i64().unwrap_or(0),
+                    d["id"].as_i64().unwrap_or(0),
+                    esc(d["description"].as_str().unwrap_or("")),
+                    esc(d["hostname"].as_str().unwrap_or("")),
+                    fmt_ms(&d["ping_cur_ms"]),
+                    fmt_ms(&d["ping_avg_ms"]),
+                    fmt_ms(&d["ping_loss_pct"])
+                );
+            }
+            body.push_str("</div>");
+            if sorted.len() > 400 {
+                body.push_str("<p>Showing the first 400 devices (down first).</p>");
+            }
+            body.push_str(
+                r##"<script>
+async function refreshMonitor() {
+  try {
+    const resp = await fetch("/api/monitor/status");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    let down = 0;
+    const byId = {};
+    data.devices.forEach(d => { byId[d.id] = d; if (d.status === "down") down++; });
+    document.querySelectorAll(".hostcard[data-device-id]").forEach(card => {
+      const d = byId[card.dataset.deviceId];
+      if (!d) return;
+      card.dataset.status = d.status;
+      card.className = "hostcard" + (d.status === "down" ? " down" : d.status === "recovering" ? " recovering" : "");
+      const label = {down:"Down", recovering:"Recovering", up:"Normal", unknown:"Unknown"}[d.status];
+      card.querySelector(".mstatus").textContent = label;
+      const f = v => (v === null || v === undefined) ? "-" : v.toFixed(2);
+      card.querySelector(".mcur").textContent = f(d.ping_cur_ms);
+      card.querySelector(".mavg").textContent = f(d.ping_avg_ms);
+      card.querySelector(".mloss").textContent = f(d.ping_loss_pct);
+    });
+    window.BidaraAlert.setDown(down, "devices");
+  } catch (e) { /* keep last state */ }
+}
+refreshMonitor();
+setInterval(refreshMonitor, 20000);
+</script>"##,
+            );
+        }
+    }
+    page("Monitor", "monitor", user_of(&user), &body)
+}
+
+// ---------- Graphs uPlot ----------
+
+fn graph_chart_html(
+    graph_id: i64,
+    range: &str,
+    realtime: bool,
+    suffix: &str,
+    height: u32,
+) -> String {
+    // Modern gradient card (stats-dev IIX model); rendering logic lives in
+    // /assets/bidara-graph.js (uPlot, vendored). `suffix` kept for call-site
+    // compatibility; compact thumbnails are the short-height cards.
+    let _ = suffix;
+    let compact = height <= 160;
+    let range_buttons: String = ["1h", "6h", "24h", "7d", "30d", "1y"]
+        .iter()
+        .map(|r| format!(r#"<button type="button" data-range="{r}">{r}</button>"#))
+        .collect();
+    let realtime_link = if realtime {
+        String::new()
+    } else {
+        format!(r#"<a class="bg-btn" href="/admin/realtime?graph_id={graph_id}">Realtime</a>"#)
+    };
+    format!(
+        r##"<link rel="stylesheet" href="/assets/uPlot.min.css">
+<div class="bg-card{compact_cls}" data-graph-id="{graph_id}" data-range="{range}"
+     data-height="{height}" data-compact="{compact_flag}" data-realtime="{realtime_flag}">
+  <div class="bg-head">
+    <div class="bg-title"><a href="/graphs/{graph_id}">Graph #{graph_id}</a></div>
+    <div class="bg-actions">
+      <span class="bg-range">{range_buttons}</span>
+      {realtime_link}
+      <a class="bg-btn bg-export" href="/api/graphs/{graph_id}/export.png?range={range}"
+         title="Download PNG report">Export PNG</a>
+    </div>
+  </div>
+  <div class="bg-hint">Drag on the graph to zoom, double-click to reset</div>
+  <div class="bg-plot">
+    <div class="bg-chart"></div>
+    <div class="bg-peak"></div>
+    <div class="bg-tooltip"></div>
+  </div>
+  <div class="bg-empty"><b>No data in this range yet</b><br>
+    Native errorimage placeholder: shown automatically when data is empty/error.</div>
+  <div class="bg-legend"></div>
+</div>
+<script src="/assets/uPlot.iife.min.js"></script>
+<script src="/assets/bidara-graph.js"></script>"##,
+        compact_cls = if compact { " compact" } else { "" },
+        compact_flag = u8::from(compact),
+        realtime_flag = u8::from(realtime),
+    )
+}
+
+pub(crate) async fn graph_visible(db: &PgPool, user: &Option<CurrentUser>, graph_id: i64) -> bool {
+    let acl = acl_of(user);
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM graphs WHERE id=$1 \
+         AND ($2::bigint[] IS NULL OR device_id=ANY($2))",
+    )
+    .bind(graph_id)
+    .bind(&acl)
+    .fetch_one(db)
+    .await
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
+async fn graph_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return page(
+            "Graph",
+            "graphs",
+            user_of(&user),
+            "<p>Database not connected.</p>",
+        )
+        .into_response();
+    };
+    if !graph_visible(db, &user, id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            page(
+                "Graph",
+                "graphs",
+                user_of(&user),
+                "<div class=\"error\">Graph not found or outside your scope.</div>",
+            ),
+        )
+            .into_response();
+    }
+    let range = params.get("range").map(String::as_str).unwrap_or("");
+    let mut title = format!("Graph #{id}");
+    let mut device_line = String::new();
+    if let Ok(Some(r)) = sqlx::query(
+        "SELECT g.title, COALESCE(d.description,'') AS dev, \
+                COALESCE(d.hostname,'') AS host \
+         FROM graphs g LEFT JOIN devices d ON d.id=g.device_id WHERE g.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    {
+        title = r.get::<String, _>("title");
+        device_line = format!(
+            "<p>Device: {} ({}) — <a href=\"/graphs\">all graphs</a> | \
+             <a href=\"/api/graphs/{id}/series?range=24h\">CSV/JSON</a> | \
+             <a href=\"/admin/realtime?graph_id={id}\">Realtime</a></p>",
+            esc(&r.get::<String, _>("dev")),
+            esc(&r.get::<String, _>("host"))
+        );
+    }
+    if let Some(msg) = params.get("msg") {
+        device_line = format!("<div class=\"notice\">{}</div>{device_line}", esc(msg));
+    }
+    // Checklist kapasitas upstream (watchlist yang sama dengan menu Reports).
+    device_line.push_str(
+        &reports::watch_form_html(db, &user, id, &title, false, &format!("/graphs/{id}")).await,
+    );
+    // Detail 5 tumpuk seperti Cacti: Hourly..Yearly. Bila range
+    // dipilih eksplisit, tampilkan satu chart rentang itu.
+    let body = if range.is_empty() {
+        let mut b = device_line;
+        for (label, rng, suffix) in [
+            ("Hourly (1 hour)", "1h", "h"),
+            ("Daily (24 hours)", "24h", "d"),
+            ("Weekly (7 days)", "7d", "w"),
+            ("Monthly (30 days)", "30d", "m"),
+            ("Yearly (1 year)", "1y", "y"),
+        ] {
+            let _ = write!(
+                b,
+                "<h2>{label}</h2>{}",
+                graph_chart_html(id, rng, false, suffix, 220)
+            );
+        }
+        b
+    } else {
+        let spec = graph::range_spec(range);
+        format!(
+            "{device_line}{}",
+            graph_chart_html(id, spec.name, false, "", 360)
+        )
+    };
+    page(&title, "graphs", user_of(&user), &body).into_response()
+}
+
+async fn graphs_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    let q = params.get("q").cloned().unwrap_or_default();
+    let device_id: Option<i64> = params.get("device_id").and_then(|v| v.parse().ok());
+    let mut body = String::from("<div style=\"display:flex;gap:10px\">");
+    // Tree kiri ~230px.
+    body.push_str("<div class=\"tree\"><b>Graph Trees</b>");
+    if let Some(db) = &state.db {
+        let tree_acl: Option<Vec<i64>> = user
+            .as_ref()
+            .and_then(|u| u.tree_acl.as_ref().map(|s| s.iter().copied().collect()));
+        if let Ok(trees) = sqlx::query(
+            "SELECT id, name FROM graph_trees \
+             WHERE ($1::bigint[] IS NULL OR id=ANY($1)) ORDER BY name LIMIT 100",
+        )
+        .bind(&tree_acl)
+        .fetch_all(db)
+        .await
+        {
+            for t in &trees {
+                let _ = write!(
+                    body,
+                    "<a href=\"/graphs?tree_id={}\">{}</a>",
+                    t.get::<i64, _>("id"),
+                    esc(&t.get::<String, _>("name"))
+                );
+            }
+        }
+    }
+    body.push_str("</div><div style=\"flex:1;min-width:0\">");
+    let _ = write!(
+        body,
+        "<form method=\"get\" class=\"filterbar\">\
+         <label>Search <input name=\"q\" value=\"{}\"></label>\
+         <label>Graph <select><option>Preview</option></select></label>\
+         <label>Columns <select><option>2</option></select></label>\
+         <label>Thumbnails <input type=\"checkbox\" checked></label>\
+         <label>Refresh <select><option>Never</option></select></label>\
+         <label>Timespan <select><option>Last Day</option></select></label>\
+         <input type=\"submit\" value=\"Go\"> <a href=\"/graphs\">Clear</a></form>",
+        esc(&q)
+    );
+    match &state.db {
+        None => body.push_str("<p><b>Database not connected.</b></p>"),
+        Some(db) => {
+            let acl = acl_of(&user);
+            // Client yang meminta device di luar ACL: kosong.
+            let device_ok = match (&acl, device_id) {
+                (Some(set), Some(d)) => set.contains(&d),
+                _ => true,
+            };
+            let pattern = format!("%{q}%");
+            let recs = if device_ok {
+                sqlx::query(
+                    "SELECT g.id, g.title, COALESCE(d.description,'') AS dev \
+                     FROM graphs g LEFT JOIN devices d ON d.id=g.device_id \
+                     WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+                       AND ($2::bigint IS NULL OR g.device_id=$2) \
+                       AND g.title ILIKE $3 \
+                     ORDER BY g.id LIMIT 60",
+                )
+                .bind(&acl)
+                .bind(device_id)
+                .bind(&pattern)
+                .fetch_all(db)
+                .await
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            body.push_str("<div class=\"graphgrid\">");
+            for (i, r) in recs.iter().take(12).enumerate() {
+                let gid: i64 = r.get("id");
+                let watch = reports::watch_form_html(
+                    db,
+                    &user,
+                    gid,
+                    &r.get::<String, _>("title"),
+                    true,
+                    "/graphs",
+                )
+                .await;
+                let _ = write!(
+                    body,
+                    "<div class=\"graphcard\">{}\
+                     <div style=\"color:#64748b;font-size:11px;padding:2px 4px\">{}</div>{watch}</div>",
+                    graph_chart_html(gid, "24h", false, &format!("t{i}"), 140),
+                    esc(&r.get::<String, _>("dev"))
+                );
+            }
+            body.push_str("</div>");
+            body.push_str(
+                "<table class=\"data\"><tr><th>ID</th><th>Graph Title</th><th>Device</th><th></th></tr>",
+            );
+            for r in &recs {
+                let gid: i64 = r.get("id");
+                let _ = write!(
+                    body,
+                    "<tr><td>{gid}</td><td><a href=\"/graphs/{gid}\">{}</a></td><td>{}</td>\
+                     <td><input type=\"checkbox\" name=\"graph\" value=\"{gid}\"></td></tr>",
+                    esc(&r.get::<String, _>("title")),
+                    esc(&r.get::<String, _>("dev"))
+                );
+            }
+            body.push_str("</table>");
+            let _ = write!(
+                body,
+                "<div class=\"pagination\">{} graphs shown (thumbnails for the first 12, list capped at 60)</div>",
+                recs.len()
+            );
+        }
+    }
+    body.push_str("</div></div>");
+    page("Graph View", "graphs", user_of(&user), &body)
+}
+
+async fn graph_series_api(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let spec = graph::range_spec(params.get("range").map(String::as_str).unwrap_or("1h"));
+    match fetch_graph_response(&state, &user, id, spec).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+/// Ambil data graph (ACL dicek pemanggil untuk export; di sini juga).
+pub(crate) async fn fetch_graph_response(
+    state: &AppState,
+    user: &Option<CurrentUser>,
+    id: i64,
+    spec: graph::RangeSpec,
+) -> Result<graph::GraphResponse, Response> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let empty = |title: String| graph::build_response(id, title, spec, now, &[], &HashMap::new());
+    let Some(db) = &state.db else {
+        return Ok(empty(format!("Graph #{id}")));
+    };
+    if !graph_visible(db, user, id).await {
+        return Err((StatusCode::FORBIDDEN, "graph out of scope").into_response());
+    }
+    let title: String = sqlx::query_scalar("SELECT title FROM graphs WHERE id=$1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| format!("Graph #{id}"));
+    let item_rows = sqlx::query(
+        "SELECT gi.series_id, gi.item_type, gi.color_hex, gi.text_format, \
+                s.name AS series_name, c.items AS cdef_items \
+         FROM graph_items gi \
+         JOIN series s ON s.id = gi.series_id \
+         LEFT JOIN cdefs c ON c.id = gi.cdef_id \
+         WHERE gi.graph_id=$1 AND gi.item_type IN (4,5,6,7,8) \
+         ORDER BY gi.sequence, gi.id",
+    )
+    .bind(id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    let mut items: Vec<graph::GraphItemDef> = Vec::new();
+    for r in item_rows {
+        let item = graph::GraphItemDef {
+            series_id: r.get("series_id"),
+            series_name: r
+                .get::<Option<String>, _>("series_name")
+                .unwrap_or_default(),
+            item_type: r.get("item_type"),
+            color_hex: r.get("color_hex"),
+            text_format: r.get("text_format"),
+            cdef_items: r.get("cdef_items"),
+        };
+        let dup = items.iter().any(|i: &graph::GraphItemDef| {
+            i.series_id == item.series_id
+                && i.cdef_items == item.cdef_items
+                && i.text_format == item.text_format
+        });
+        if !dup {
+            items.push(item);
+        }
+    }
+    if items.is_empty() {
+        return Ok(empty(title));
+    }
+    let mut series_ids: Vec<i64> = Vec::new();
+    for item in &items {
+        if !series_ids.contains(&item.series_id) {
+            series_ids.push(item.series_id);
+        }
+    }
+    let from = now - spec.span_secs - spec.bucket_secs;
+    let sql = match spec.source {
+        "raw" => {
+            "SELECT series_id, \
+                    extract(epoch FROM time_bucket(make_interval(secs => $3), ts))::bigint AS bucket, \
+                    avg(rate) AS v \
+             FROM metric_samples \
+             WHERE series_id = ANY($1) AND ts >= to_timestamp($2) AND rate IS NOT NULL \
+             GROUP BY series_id, bucket"
+        }
+        "metric_5m" => {
+            "SELECT series_id, extract(epoch FROM bucket)::bigint AS bucket, avg_rate AS v \
+             FROM metric_5m WHERE series_id = ANY($1) AND bucket >= to_timestamp($2)"
+        }
+        "metric_1h" => {
+            "SELECT series_id, extract(epoch FROM bucket)::bigint AS bucket, avg_rate AS v \
+             FROM metric_1h WHERE series_id = ANY($1) AND bucket >= to_timestamp($2)"
+        }
+        _ => {
+            "SELECT series_id, extract(epoch FROM bucket)::bigint AS bucket, avg_rate AS v \
+             FROM metric_1d WHERE series_id = ANY($1) AND bucket >= to_timestamp($2)"
+        }
+    };
+    let mut query = sqlx::query(sql).bind(&series_ids).bind(from);
+    if spec.source == "raw" {
+        query = query.bind(spec.bucket_secs as f64);
+    }
+    let rows = query.fetch_all(db).await.unwrap_or_default();
+    let mut values: HashMap<i64, HashMap<i64, f64>> = HashMap::new();
+    for r in rows {
+        if let Some(v) = r.get::<Option<f64>, _>("v") {
+            values
+                .entry(r.get("series_id"))
+                .or_default()
+                .insert(r.get("bucket"), v);
+        }
+    }
+    Ok(graph::build_response(id, title, spec, now, &items, &values))
+}
+
+/// Export PNG report server-side. Wajib login + graphs.view (middleware)
+/// + ACL client via graph_visible (403 di luar scope).
+async fn graph_export_png(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let spec = graph::range_spec(params.get("range").map(String::as_str).unwrap_or("24h"));
+    let resp = match fetch_graph_response(&state, &user, id, spec).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let (device, exported_wib) = match &state.db {
+        Some(db) => {
+            let dev: String = sqlx::query_scalar(
+                "SELECT COALESCE(d.description,'bidara') FROM graphs g                  LEFT JOIN devices d ON d.id=g.device_id WHERE g.id=$1",
+            )
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "bidara".to_string());
+            let ts: String = sqlx::query_scalar(
+                "SELECT to_char(now() AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI:SS')",
+            )
+            .fetch_one(db)
+            .await
+            .unwrap_or_default();
+            (dev, ts)
+        }
+        None => ("bidara".to_string(), String::new()),
+    };
+    let range_label = match spec.name {
+        "1h" => "Last 1 hour",
+        "6h" => "Last 6 hours",
+        "24h" => "Last 24 hours",
+        "7d" => "Last 7 days",
+        "30d" => "Last 30 days",
+        _ => "Last 1 year",
+    };
+    match export_png::render_graph_png(&resp, &resp.unit.clone(), range_label, &exported_wib) {
+        Ok(png) => {
+            let stamp = exported_wib.replace(['-', ':', ' '], "");
+            let stamp = if stamp.len() >= 12 {
+                format!("{}-{}", &stamp[..8], &stamp[8..12])
+            } else {
+                stamp
+            };
+            let filename = format!(
+                "{}-{}-{}-{}.png",
+                slug(&device),
+                slug(&resp.title),
+                spec.name,
+                stamp
+            );
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, "image/png".to_string()),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{filename}\""),
+                    ),
+                ],
+                png,
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("PNG export failed: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() {
+        "graph".to_string()
+    } else {
+        out.chars().take(60).collect()
+    }
+}
+
+async fn realtime_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    let graph_id: i64 = params
+        .get("graph_id")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let graph_id = if graph_id > 0 {
+        graph_id
+    } else {
+        default_graph_id(&state, &user).await
+    };
+    let body = format!(
+        "<p>Native Realtime feature (formerly the realtime plugin) — live, refreshes every 10 seconds.</p>\
+         <form method=\"get\" class=\"filterbar\"><label>Graph ID \
+         <input name=\"graph_id\" value=\"{graph_id}\" size=\"8\"></label> \
+         <input type=\"submit\" value=\"Go\"></form>{}",
+        graph_chart_html(graph_id, "1h", true, "", 360)
+    );
+    page("Realtime Graphs", "graphs", user_of(&user), &body)
+}
+
+async fn default_graph_id(state: &AppState, user: &Option<CurrentUser>) -> i64 {
+    if let Some(db) = &state.db {
+        let acl = acl_of(user);
+        if let Ok(Some(id)) = sqlx::query_scalar::<_, i64>(
+            "SELECT g.id FROM graphs g JOIN graph_items gi ON gi.graph_id=g.id \
+             JOIN metric_samples ms ON ms.series_id=gi.series_id \
+             WHERE gi.item_type IN (4,5,7,8) \
+               AND ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+             GROUP BY g.id ORDER BY g.id LIMIT 1",
+        )
+        .bind(&acl)
+        .fetch_optional(db)
+        .await
+        {
+            return id;
+        }
+    }
+    1
+}
+
+// ---------- Halaman list generik pola Cacti ----------
+
+#[allow(clippy::too_many_arguments)]
+async fn table_page(
+    state: &AppState,
+    user: &Option<CurrentUser>,
+    title: &str,
+    tab: &str,
+    intro: &str,
+    headers: &[&str],
+    sql: &str,
+    acl_bind: bool,
+) -> Html<String> {
+    let mut body = format!(
+        "<form method=\"get\" class=\"filterbar\"><label>Search \
+         <input name=\"q\"></label><input type=\"submit\" value=\"Go\"> \
+         <a href=\"#\">Clear</a></form><p>{intro}</p>"
+    );
+    match &state.db {
+        None => body.push_str("<p><b>Database not connected.</b></p>"),
+        Some(db) => {
+            let acl = acl_of(user);
+            let mut query = sqlx::query(sql);
+            if acl_bind {
+                query = query.bind(&acl);
+            }
+            match query.fetch_all(db).await {
+                Ok(recs) => {
+                    body.push_str("<table class=\"data\"><tr>");
+                    for h in headers {
+                        let _ = write!(body, "<th>{} **</th>", esc(h));
+                    }
+                    body.push_str("<th></th></tr>");
+                    for r in &recs {
+                        body.push_str("<tr>");
+                        for idx in 0..headers.len() {
+                            let v: String = r
+                                .try_get::<Option<String>, _>(idx)
+                                .ok()
+                                .flatten()
+                                .or_else(|| {
+                                    r.try_get::<Option<i64>, _>(idx)
+                                        .ok()
+                                        .flatten()
+                                        .map(|x| x.to_string())
+                                })
+                                .unwrap_or_default();
+                            let _ = write!(body, "<td>{}</td>", esc(&v));
+                        }
+                        body.push_str("<td><input type=\"checkbox\"></td></tr>");
+                    }
+                    body.push_str("</table>");
+                    let _ = write!(
+                        body,
+                        "<div class=\"pagination\">{} rows</div>\
+                         <div class=\"bulkbar\">Choose an action: \
+                         <select><option>Delete</option><option>Duplicate</option></select> \
+                         <input type=\"submit\" value=\"Go\" disabled> \
+                         (bulk actions not active yet) &nbsp; Select All \
+                         <input type=\"checkbox\" disabled></div>",
+                        recs.len()
+                    );
+                }
+                Err(e) => {
+                    let _ = write!(body, "<p>Query failed: {}</p>", esc(&e.to_string()));
+                }
+            }
+        }
+    }
+    page(title, tab, user_of(user), &body)
+}
+
+async fn graph_management_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    table_page(
+        &state,
+        &user,
+        "Graph Management",
+        "console",
+        "Cacti bulk actions include Create Aggregate Graph / Place on a Tree / \
+         Duplicate — <a href=\"/admin/aggregate\">native Aggregate</a> is here; \
+         the aggregate builder comes in stage 4.",
+        &["Graph Title", "ID", "Template Name", "Host Description"],
+        "SELECT g.title, g.id, COALESCE(gt.name,'') AS tpl, \
+                COALESCE(d.description,'') AS dev \
+         FROM graphs g LEFT JOIN graph_templates gt ON gt.id=g.graph_template_id \
+         LEFT JOIN devices d ON d.id=g.device_id \
+         WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+         ORDER BY g.id LIMIT 200",
+        true,
+    )
+    .await
+}
+
+async fn aggregate_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    table_page(
+        &state,
+        &user,
+        "Aggregate Graphs",
+        "console",
+        "Native Aggregate feature (formerly the aggregate plugin). Imported color templates; \
+         old aggregate graphs were imported as regular graphs. Creating new aggregates \
+         (builder) comes in stage 4.",
+        &["Color Template", "Items"],
+        "SELECT t.name, count(i.id)::bigint FROM aggregate_color_templates t \
+         LEFT JOIN aggregate_color_template_items i ON i.template_id=t.id \
+         GROUP BY t.name ORDER BY t.name",
+        false,
+    )
+    .await
+}
+
+async fn cleanup_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    table_page(
+        &state,
+        &user,
+        "Data Cleanup",
+        "console",
+        "Native Data Cleanup feature (formerly the rrdclean plugin) — <b>dry-run only, \
+         nothing is deleted</b>. Deletion is manual only, after review.",
+        &["Legacy RRD file", "Data Source", "Size (bytes)", "Template"],
+        "SELECT name, name_cache, size_bytes, data_template_name \
+         FROM legacy_cleanup_candidates ORDER BY size_bytes DESC LIMIT 200",
+        false,
+    )
+    .await
+}
+
+async fn settings_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    let tabs = "<div class=\"settabs\">\
+        <a class=\"active\" href=\"/admin/settings\">General</a>\
+        <a href=\"/admin/settings\">Paths</a><a href=\"/admin/poller\">Poller</a>\
+        <a href=\"/admin/settings\">Graph Export</a><a href=\"/admin/settings\">Visual</a>\
+        <a href=\"/admin/settings\">Authentication</a><a href=\"/admin/settings\">Mail/DNS</a>\
+        <a href=\"/admin/settings\">Misc</a><a href=\"/admin/settings\">MikroTik</a>\
+        <a href=\"/admin/settings\">GPS Map</a>\
+        <a href=\"/admin/telegram\">Telegram</a></div>";
+    let mut html = table_page(
+        &state,
+        &user,
+        "Settings",
+        "console",
+        "Imported Cacti settings (sensitive ones were not imported). \
+         Editing values from the UI comes later; Telegram is configured in the Telegram tab.",
+        &["Name", "Value"],
+        "SELECT name, value FROM settings ORDER BY name LIMIT 500",
+        false,
+    )
+    .await;
+    html.0 = html
+        .0
+        .replace("<h1>Settings</h1>", &format!("<h1>Settings</h1>{tabs}"));
+    html
+}
+
+async fn plugins_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    // Diskrepansi jujur: UI Cacti user menunjukkan ~25 plugin Active,
+    // DB/filesystem /var/www/new hanya 8 plugin_config. Keduanya
+    // ditampilkan; keputusan user: plugin aktif -> fitur native.
+    let ui_active = [
+        "aggregate",
+        "autom8",
+        "clog",
+        "docs",
+        "dsstats",
+        "errorimage",
+        "fix64bit",
+        "gpsmap",
+        "hmib",
+        "hostinfo",
+        "mikrotik",
+        "monitor",
+        "nectar",
+        "realtime",
+        "routerconfigs",
+        "settings",
+        "spikekill",
+        "superlinks",
+        "syslog",
+        "tools",
+        "usertrack",
+        "weathermap 0.98",
+    ];
+    let native_done = [
+        ("aggregate", "native: Aggregate Graphs (builder later)"),
+        ("errorimage", "native: empty-graph placeholder"),
+        ("monitor", "native: Monitor tab"),
+        ("realtime", "native: Realtime live"),
+        ("routerconfigs", "native: Router Backups"),
+        ("settings", "native: Settings + Telegram"),
+        ("superlinks", "native: Topologi tab"),
+        ("usertrack", "native: audit log"),
+        ("rrdclean", "native: Data Cleanup dry-run"),
+    ];
+    let mut body = String::from(
+        "<div class=\"notice\"><b>Plugin source discrepancy (unresolved):</b> \
+         The Cacti Plugin Management UI shows ~25 Active plugins, but \
+         the <code>plugin_config</code> table + <code>plugins/</code> folder in \
+         <code>/var/www/new</code> (verified port 82 docroot) contains only 8 plugins. \
+         The UI list is used as the stage-4 native-plugin scope; the DB list is shown \
+         as-is below. UI vs DB count difference: 358 devices/7,298 graphs (UI) \
+         vs 368/6,961 (DB) — 11 disabled devices explain part of the device difference.</div>",
+    );
+    body.push_str(
+        "<h2>Active plugins per the Cacti UI</h2><table class=\"data\">\
+                   <tr><th>Plugin</th><th>Bidara status</th></tr>",
+    );
+    for name in ui_active {
+        let status = native_done
+            .iter()
+            .find(|(n, _)| name.starts_with(n))
+            .map(|(_, s)| *s)
+            .unwrap_or("queued for native stage 4");
+        let _ = write!(body, "<tr><td>{name}</td><td>{status}</td></tr>");
+    }
+    body.push_str(
+        "</table><p>Not Installed (UI): boost, cycle, flowview, npc, webseer. \
+                   reportit: Awaiting Configuration. thold: Disabled.</p>",
+    );
+    if let Some(db) = &state.db {
+        if let Ok(recs) =
+            sqlx::query("SELECT name, display_name, version, state FROM plugins ORDER BY name")
+                .fetch_all(db)
+                .await
+        {
+            body.push_str(
+                "<h2>plugin_config imported from DB /var/www/new</h2>\
+                           <table class=\"data\"><tr><th>Name</th><th>Display</th>\
+                           <th>Version</th><th>State</th></tr>",
+            );
+            for r in &recs {
+                let _ = write!(
+                    body,
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    esc(&r.get::<String, _>("name")),
+                    esc(&r.get::<String, _>("display_name")),
+                    esc(&r.get::<String, _>("version")),
+                    esc(&r.get::<String, _>("state"))
+                );
+            }
+            body.push_str("</table>");
+        }
+    }
+    page("Plugin Management", "console", user_of(&user), &body)
+}
+
+async fn topology_status_api(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Response {
+    // Status node = status Monitor (poller + Advanced Ping), ACL sama:
+    // client hanya menerima device dalam ACL-nya.
+    let mut nodes = serde_json::Map::new();
+    if let Some(db) = &state.db {
+        for d in monitor_rows(db, &acl_of(&user)).await {
+            if let Some(host) = d["hostname"].as_str() {
+                nodes.insert(
+                    host.to_string(),
+                    serde_json::json!({
+                        "device_id": d["id"],
+                        "description": d["description"],
+                        "status": d["status"],
+                        "ping_cur_ms": d["ping_cur_ms"],
+                        "ping_loss_pct": d["ping_loss_pct"],
+                    }),
+                );
+            }
+        }
+    }
+    Json(serde_json::json!({ "nodes": nodes })).into_response()
+}
+
+async fn topology_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    let topo: serde_json::Value =
+        serde_json::from_str(&topology_json()).unwrap_or(serde_json::Value::Null);
+    let nodes = topo["nodes"].as_array().cloned().unwrap_or_default();
+    let edges = topo["edges"].as_array().cloned().unwrap_or_default();
+    // Status live dari Monitor, difilter ACL user login.
+    let mut live: HashMap<String, (String, i64)> = HashMap::new();
+    if let Some(db) = &state.db {
+        for d in monitor_rows(db, &acl_of(&user)).await {
+            if let Some(host) = d["hostname"].as_str() {
+                live.insert(
+                    host.to_string(),
+                    (
+                        d["status"].as_str().unwrap_or("unknown").to_string(),
+                        d["id"].as_i64().unwrap_or(0),
+                    ),
+                );
+            }
+        }
+    }
+    // Simulasi node down untuk uji alert: hanya bila env mengizinkan
+    // (default mati di produksi).
+    let simulate_down = if std::env::var("BIDARA_ALLOW_SIMULATE").is_ok_and(|v| v == "1") {
+        params.get("simulate_down").cloned().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let pos: HashMap<String, (f64, f64)> = nodes
+        .iter()
+        .map(|n| {
+            (
+                n["id"].as_str().unwrap_or("").to_owned(),
+                (
+                    n["x"].as_f64().unwrap_or(0.0),
+                    n["y"].as_f64().unwrap_or(0.0),
+                ),
+            )
+        })
+        .collect();
+    let mut svg = String::from(
+        "<svg viewBox=\"0 0 1000 700\" style=\"width:100%;background:#1e293b;border:1px solid #aaaaaa\">",
+    );
+    for e in &edges {
+        let (a, b) = (e["a"].as_str().unwrap_or(""), e["b"].as_str().unwrap_or(""));
+        if let (Some((x1, y1)), Some((x2, y2))) = (pos.get(a), pos.get(b)) {
+            let width = if e["confidence"].as_str() == Some("low") {
+                1
+            } else {
+                2
+            };
+            let dash = if e["confidence"].as_str() == Some("manual") {
+                " stroke-dasharray=\"5,4\""
+            } else {
+                ""
+            };
+            let _ = write!(
+                svg,
+                "<line x1=\"{x1}\" y1=\"{y1}\" x2=\"{x2}\" y2=\"{y2}\" \
+                 stroke=\"#64748b\" stroke-width=\"{width}\"{dash}/>"
+            );
+        }
+    }
+    for n in &nodes {
+        let ip = n["ip"].as_str().unwrap_or("");
+        let hostname = n["hostname"].as_str().unwrap_or("");
+        let x = n["x"].as_f64().unwrap_or(0.0);
+        let y = n["y"].as_f64().unwrap_or(0.0);
+        let base_color = match n["color"].as_str().unwrap_or("blue") {
+            "red" => "#ef4444",
+            "orange" => "#f97316",
+            _ => "#3b82f6",
+        };
+        let (status, device_id) =
+            if !simulate_down.is_empty() && (simulate_down == hostname || simulate_down == ip) {
+                ("down".to_string(), 0)
+            } else {
+                live.get(ip)
+                    .cloned()
+                    .unwrap_or_else(|| ("unknown".to_string(), 0))
+            };
+        let class = match status.as_str() {
+            "down" => "node-down",
+            "recovering" => "node-recovering",
+            "up" => "node-up",
+            _ => "",
+        };
+        let href = if device_id > 0 {
+            format!("/graphs?device_id={device_id}")
+        } else {
+            "/admin/monitor".to_string()
+        };
+        let _ = write!(
+            svg,
+            "<a href=\"{href}\"><circle class=\"toponode {class}\" data-ip=\"{ip}\" \
+             data-hostname=\"{}\" data-status=\"{status}\" cx=\"{x}\" cy=\"{y}\" r=\"9\" \
+             fill=\"{base_color}\"><title>{} ({ip}) status: {status}</title></circle>\
+             <text x=\"{x}\" y=\"{}\" fill=\"#e2e8f0\" font-size=\"9\" \
+             text-anchor=\"middle\">{}</text></a>",
+            esc(hostname),
+            esc(hostname),
+            y - 13.0,
+            esc(hostname)
+        );
+    }
+    svg.push_str("</svg>");
+    let sim_note = if simulate_down.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div class=\"error\">Simulation: node {} forced DOWN for alert testing.</div>",
+            esc(&simulate_down)
+        )
+    };
+    let body = format!(
+        "<p>Network topology — {} routers, {} links. Source: one canonical JSON \
+         on the server (<code>topology.json</code> in the data directory, see \
+         <code>assets/topology.example.json</code>). Node status is live from \
+         Monitor/poller and refreshes every 20 s without reload: \
+         <b>blinking red = DOWN</b>, blinking yellow = recovering, green ring = up. \
+         Click a node to open its device graphs.</p>{sim_note}{}{svg}\
+         <script>{}</script>",
+        nodes.len(),
+        edges.len(),
+        alert_controls_html(),
+        TOPOLOGY_JS
+    );
+    page("Topologi", "Topologi", user_of(&user), &body)
+}
+
+const TOPOLOGY_JS: &str = r##"
+async function refreshTopology() {
+  try {
+    const resp = await fetch("/api/topology/status");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    let down = 0;
+    document.querySelectorAll(".toponode").forEach(c => {
+      const info = data.nodes[c.dataset.ip];
+      // Node simulasi (data-status down tanpa device) dipertahankan.
+      if (!info) {
+        if (c.dataset.status === "down") down++;
+        return;
+      }
+      c.dataset.status = info.status;
+      c.setAttribute("class", "toponode" + (info.status === "down" ? " node-down"
+        : info.status === "recovering" ? " node-recovering"
+        : info.status === "up" ? " node-up" : ""));
+      const t = c.querySelector("title");
+      if (t) t.textContent = c.dataset.hostname + " (" + c.dataset.ip + ") status: " + info.status;
+      if (info.status === "down") down++;
+    });
+    window.BidaraAlert.setDown(down, "nodes");
+  } catch (e) { /* keep last state */ }
+}
+refreshTopology();
+setInterval(refreshTopology, 20000);
+"##;
+
+async fn poller_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    let mut body = String::from(
+        "<p>Bidara's real poller (replacing poller.php + Spine): SNMP v1/v2c \
+         batched per device + native script/script-server equivalents, \
+         60-second cycle aligned to the minute, dual-polling alongside legacy Cacti.</p>",
+    );
+    if let Some(db) = &state.db {
+        body.push_str(&poller_summary_html(db).await);
+        if let Ok(Some(detail)) = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT detail FROM poller_runs ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(db)
+        .await
+        {
+            if let Some(by_kind) = detail.get("by_kind").and_then(|v| v.as_object()) {
+                body.push_str(
+                    "<h2>Last cycle by item type</h2><table class=\"data\">\
+                     <tr><th>Type</th><th>OK</th><th>Failed</th><th>Unsupported</th></tr>",
+                );
+                let mut kinds: Vec<(&String, &serde_json::Value)> = by_kind.iter().collect();
+                kinds.sort_by_key(|(k, _)| k.as_str());
+                for (kind, st) in kinds {
+                    let _ = write!(
+                        body,
+                        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                        esc(kind),
+                        st.get("ok").and_then(|v| v.as_i64()).unwrap_or(0),
+                        st.get("failed").and_then(|v| v.as_i64()).unwrap_or(0),
+                        st.get("unsupported").and_then(|v| v.as_i64()).unwrap_or(0)
+                    );
+                }
+                body.push_str("</table>");
+            }
+        }
+        if let Ok(recs) = sqlx::query(
+            "SELECT last_status, COALESCE(last_error,'') AS err, count(*) AS c \
+             FROM poller_items WHERE last_status IN ('failed','unsupported') \
+             GROUP BY last_status, err ORDER BY c DESC LIMIT 30",
+        )
+        .fetch_all(db)
+        .await
+        {
+            body.push_str(
+                "<h2>Failed/unsupported items (reason)</h2><table class=\"data\">\
+                 <tr><th>Status</th><th>Reason</th><th>Items</th></tr>",
+            );
+            for r in &recs {
+                let _ = write!(
+                    body,
+                    "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    esc(&r.get::<String, _>("last_status")),
+                    esc(&r.get::<String, _>("err")),
+                    r.get::<i64, _>("c")
+                );
+            }
+            body.push_str("</table>");
+        }
+        if let Ok(recs) = sqlx::query(
+            "SELECT to_char(started_at AT TIME ZONE 'Asia/Jakarta','HH24:MI:SS') AS started_at, \
+                    duration_ms, items_total, items_ok, items_failed, \
+                    items_unsupported, samples_written \
+             FROM poller_runs ORDER BY id DESC LIMIT 20",
+        )
+        .fetch_all(db)
+        .await
+        {
+            body.push_str(
+                "<h2>Last 20 cycles (WIB)</h2><table class=\"data\">\
+                 <tr><th>Started</th><th>Duration ms</th><th>Items</th><th>OK</th>\
+                 <th>Failed</th><th>Unsupported</th><th>Samples</th></tr>",
+            );
+            for r in &recs {
+                let _ = write!(
+                    body,
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    r.get::<String, _>("started_at"),
+                    r.get::<Option<i64>, _>("duration_ms").unwrap_or(0),
+                    r.get::<i32, _>("items_total"),
+                    r.get::<i32, _>("items_ok"),
+                    r.get::<i32, _>("items_failed"),
+                    r.get::<i32, _>("items_unsupported"),
+                    r.get::<i32, _>("samples_written")
+                );
+            }
+            body.push_str("</table>");
+        }
+    } else {
+        body.push_str("<p><b>Database not connected.</b></p>");
+    }
+    page("Poller", "console", user_of(&user), &body)
+}
+
+async fn utilities_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    let mut body = String::from(
+        "<ul><li><a href=\"/admin/poller\">Poller</a> — cycle statistics & failed items</li>\
+         <li><a href=\"/admin/data-cleanup\">Data Cleanup</a> — dry-run orphan candidates</li>\
+         <li><a href=\"/admin/audit\">Audit Log</a> — logins, user/permission changes, \
+         backup, config (native usertrack)</li>\
+         <li><a href=\"/health\">Health</a></li></ul>",
+    );
+    if let Some(db) = &state.db {
+        if let Ok(recs) = sqlx::query(
+            "SELECT id, to_char(started_at AT TIME ZONE 'Asia/Jakarta', \
+                    'YYYY-MM-DD HH24:MI:SS') AS started, source, counts::text AS counts \
+             FROM import_runs ORDER BY id DESC LIMIT 5",
+        )
+        .fetch_all(db)
+        .await
+        {
+            body.push_str("<h2>Latest imports</h2><table class=\"data\">\
+                           <tr><th>ID</th><th>Started (WIB)</th><th>Source</th><th>Counts</th></tr>");
+            for r in &recs {
+                let _ = write!(
+                    body,
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    r.get::<i64, _>("id"),
+                    r.get::<String, _>("started"),
+                    esc(&r.get::<String, _>("source")),
+                    esc(&r.get::<String, _>("counts"))
+                );
+            }
+            body.push_str("</table>");
+        }
+    }
+    page("System Utilities", "console", user_of(&user), &body)
+}
+
+async fn audit_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    table_page(
+        &state,
+        &user,
+        "Audit Log",
+        "console",
+        "Native usertrack: logins, user/permission changes, backup runs, \
+         config changes. Latest 200 entries.",
+        &["Time (WIB)", "User", "Action", "Detail", "IP"],
+        "SELECT to_char(ts AT TIME ZONE 'Asia/Jakarta','YYYY-MM-DD HH24:MI:SS') AS ts_wib, \
+                username, action, detail, ip \
+         FROM audit_log ORDER BY id DESC LIMIT 200",
+        false,
+    )
+    .await
+}
+
+#[derive(Serialize)]
+struct PollerStatus {
+    samples_total: i64,
+    latest_run: Option<serde_json::Value>,
+}
+
+async fn poller_status_api(State(state): State<AppState>) -> Json<PollerStatus> {
+    let mut status = PollerStatus {
+        samples_total: 0,
+        latest_run: None,
+    };
+    if let Some(db) = &state.db {
+        status.samples_total = sqlx::query_scalar("SELECT count(*) FROM metric_samples")
+            .fetch_one(db)
+            .await
+            .unwrap_or(0);
+        if let Ok(Some(r)) = sqlx::query(
+            "SELECT id, extract(epoch FROM started_at)::bigint AS started_at, \
+                    duration_ms, items_total, items_ok, items_failed, \
+                    items_unsupported, samples_written, detail \
+             FROM poller_runs ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(db)
+        .await
+        {
+            status.latest_run = Some(serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "started_at": r.get::<i64, _>("started_at"),
+                "duration_ms": r.get::<Option<i64>, _>("duration_ms"),
+                "items_total": r.get::<i32, _>("items_total"),
+                "items_ok": r.get::<i32, _>("items_ok"),
+                "items_failed": r.get::<i32, _>("items_failed"),
+                "items_unsupported": r.get::<i32, _>("items_unsupported"),
+                "samples_written": r.get::<i32, _>("samples_written"),
+                "detail": r.get::<serde_json::Value, _>("detail"),
+            }));
+        }
+    }
+    Json(status)
+}
+
+// ---------- Router Backups ----------
+
+async fn save_backup_config(db: &PgPool, device_id: i64, form: &HashMap<String, String>) {
+    let enabled = form.contains_key("backup_enabled");
+    let device_type = form
+        .get("backup_type")
+        .cloned()
+        .unwrap_or_else(|| "auto".into());
+    let method = form
+        .get("backup_method")
+        .cloned()
+        .unwrap_or_else(|| "ssh".into());
+    let port: i32 = form
+        .get("backup_port")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(22);
+    let username = form.get("backup_username").cloned().unwrap_or_default();
+    let schedule = form
+        .get("backup_schedule")
+        .cloned()
+        .unwrap_or_else(|| "08:00,18:00".into());
+    let secret_kind = form
+        .get("backup_secret_kind")
+        .cloned()
+        .unwrap_or_else(|| "password".into());
+    let retention_daily: i32 = form
+        .get("retention_daily")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(14);
+    let retention_weekly: i32 = form
+        .get("retention_weekly")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let retention_monthly: i32 = form
+        .get("retention_monthly")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    // Secret kosong = pertahankan yang tersimpan.
+    let secret_plain = form.get("backup_secret").cloned().unwrap_or_default();
+    let secret_encrypted = if secret_plain.trim().is_empty() {
+        None
+    } else {
+        secrets::encrypt(secret_plain.trim()).ok()
+    };
+    let _ = sqlx::query(
+        "INSERT INTO backup_configs (device_id, enabled, device_type, method, port, \
+                username, secret_encrypted, secret_kind, schedule, \
+                retention_daily, retention_weekly, retention_monthly) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) \
+         ON CONFLICT (device_id) DO UPDATE SET \
+            enabled=$2, device_type=$3, method=$4, port=$5, username=$6, \
+            secret_encrypted=COALESCE($7, backup_configs.secret_encrypted), \
+            secret_kind=$8, schedule=$9, retention_daily=$10, \
+            retention_weekly=$11, retention_monthly=$12, updated_at=now()",
+    )
+    .bind(device_id)
+    .bind(enabled)
+    .bind(&device_type)
+    .bind(&method)
+    .bind(port)
+    .bind(&username)
+    .bind(&secret_encrypted)
+    .bind(&secret_kind)
+    .bind(&schedule)
+    .bind(retention_daily)
+    .bind(retention_weekly)
+    .bind(retention_monthly)
+    .execute(db)
+    .await;
+}
+
+fn backup_form_html(device_id: i64, cfg: Option<&backup::BackupConfig>) -> String {
+    let (enabled, dtype, method, port, username, schedule, kind, rd, rw, rm, secret_state) =
+        match cfg {
+            Some(c) => (
+                c.enabled,
+                c.device_type.as_str(),
+                c.method.as_str(),
+                c.port,
+                c.username.as_str(),
+                c.schedule.as_str(),
+                c.secret_kind.as_str(),
+                c.retention_daily,
+                c.retention_weekly,
+                c.retention_monthly,
+                secrets::masked(c.secret_encrypted.as_deref()),
+            ),
+            None => (
+                false,
+                "auto",
+                "ssh",
+                22,
+                "",
+                "08:00,18:00",
+                "password",
+                14,
+                8,
+                12,
+                "(not set)",
+            ),
+        };
+    let sel = |cur: &str, val: &str| if cur == val { " selected" } else { "" };
+    format!(
+        "<form method=\"post\" action=\"/admin/devices/{device_id}/backup\">\
+         <h2>Backup (Router Backup native)</h2>\
+         <div class=\"row\"><label>Enable backup</label>\
+         <input type=\"checkbox\" name=\"backup_enabled\" value=\"1\"{}></div>\
+         <div class=\"row\"><label>Type</label><select name=\"backup_type\">\
+         <option value=\"auto\"{}>auto-detect</option>\
+         <option value=\"mikrotik\"{}>mikrotik (.rsc export)</option>\
+         <option value=\"bsdrp\"{}>bsdrp (rc.conf/bird.conf/cfg/checkpoint)</option>\
+         <option value=\"linux\"{}>linux</option>\
+         <option value=\"freebsd\"{}>freebsd</option></select></div>\
+         <div class=\"row\"><label>Method</label><select name=\"backup_method\">\
+         <option value=\"ssh\"{}>SSH</option><option value=\"api\"{}>API</option></select></div>\
+         <div class=\"row\"><label>Port</label>\
+         <input name=\"backup_port\" value=\"{port}\" size=\"6\"></div>\
+         <div class=\"row\"><label>Username</label>\
+         <input name=\"backup_username\" value=\"{}\"></div>\
+         <div class=\"row\"><label>Password / Private Key</label>\
+         <input name=\"backup_secret\" type=\"password\" size=\"50\"> \
+         stored: {secret_state}; leave blank to keep</div>\
+         <div class=\"row\"><label>Credential type</label>\
+         <select name=\"backup_secret_kind\">\
+         <option value=\"password\"{}>password</option>\
+         <option value=\"key\"{}>private key</option></select></div>\
+         <div class=\"row\"><label>Schedule (WIB, comma-separated)</label>\
+         <input name=\"backup_schedule\" value=\"{}\"></div>\
+         <div class=\"row\"><label>Retention daily/weekly/monthly</label>\
+         <input name=\"retention_daily\" value=\"{rd}\" size=\"4\"> \
+         <input name=\"retention_weekly\" value=\"{rw}\" size=\"4\"> \
+         <input name=\"retention_monthly\" value=\"{rm}\" size=\"4\"></div>\
+         <div class=\"row\"><label></label>\
+         <input type=\"submit\" value=\"Save\"></div></form>",
+        if enabled { " checked" } else { "" },
+        sel(dtype, "auto"),
+        sel(dtype, "mikrotik"),
+        sel(dtype, "bsdrp"),
+        sel(dtype, "linux"),
+        sel(dtype, "freebsd"),
+        sel(method, "ssh"),
+        sel(method, "api"),
+        esc(username),
+        sel(kind, "password"),
+        sel(kind, "key"),
+        esc(schedule)
+    )
+}
+
+async fn device_backup_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(device_id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return page(
+            "Device Backup",
+            "console",
+            user_of(&user),
+            "<p>DB not connected.</p>",
+        )
+        .into_response();
+    };
+    if !user
+        .as_ref()
+        .is_some_and(|u| u.device_visible(Some(device_id)))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            page(
+                "Device Backup",
+                "console",
+                user_of(&user),
+                "<div class=\"error\">Device outside your scope.</div>",
+            ),
+        )
+            .into_response();
+    }
+    let dev =
+        sqlx::query("SELECT description, hostname, status, disabled FROM devices WHERE id=$1")
+            .bind(device_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    let Some(dev) = dev else {
+        return (StatusCode::NOT_FOUND, "device not found").into_response();
+    };
+    let cfg = backup::load_config(db, device_id).await;
+    let mut body = String::new();
+    if let Some(msg) = params.get("msg") {
+        let _ = write!(body, "<div class=\"notice\">{}</div>", esc(msg));
+    }
+    let _ = write!(
+        body,
+        "<p><b>{}</b> ({}) — status {} — <a href=\"/graphs?device_id={device_id}\">graphs</a> | \
+         <a href=\"/admin/backups\">all Router Backups</a></p>",
+        esc(&dev.get::<String, _>("description")),
+        esc(&dev.get::<String, _>("hostname")),
+        status_label(dev.get("status"), dev.get("disabled"))
+    );
+    if user.as_ref().is_some_and(|u| u.can("router_backups.edit")) {
+        body.push_str(&backup_form_html(device_id, cfg.as_ref()));
+    } else {
+        body.push_str(
+            "<p>Backup config can only be changed by roles with the router_backups.edit permission.</p>",
+        );
+    }
+    if user.as_ref().is_some_and(|u| u.can("router_backups.run")) {
+        let _ = write!(
+            body,
+            "<form method=\"post\" action=\"/admin/backups/{device_id}/run\">\
+             <input type=\"submit\" value=\"Back Up Now\"></form>"
+        );
+    }
+    // Riwayat run device ini.
+    if let Ok(runs) = sqlx::query(
+        "SELECT id, to_char(started_at AT TIME ZONE 'Asia/Jakarta', \
+                'YYYY-MM-DD HH24:MI:SS') AS started, status, trigger, device_type, \
+                size_bytes, path, sha256, message \
+         FROM backup_runs WHERE device_id=$1 ORDER BY id DESC LIMIT 30",
+    )
+    .bind(device_id)
+    .fetch_all(db)
+    .await
+    {
+        body.push_str(
+            "<h2>Backup history</h2><table class=\"data\"><tr><th>ID</th>\
+                       <th>Time (WIB)</th><th>Status</th><th>Trigger</th><th>Type</th>\
+                       <th>Size</th><th>Message</th><th></th></tr>",
+        );
+        for r in &runs {
+            let run_id: i64 = r.get("id");
+            let path: String = r.get("path");
+            let download = if !path.is_empty()
+                && user
+                    .as_ref()
+                    .is_some_and(|u| u.can("router_backups.download"))
+            {
+                format!(
+                    "<a href=\"/admin/backups/runs/{run_id}/download\">download</a> \
+                         <a href=\"/admin/backups/runs/{run_id}\">view</a>"
+                )
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                body,
+                "<tr><td>{run_id}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+                 <td>{}</td><td>{}</td><td>{download}</td></tr>",
+                r.get::<String, _>("started"),
+                esc(&r.get::<String, _>("status")),
+                esc(&r.get::<String, _>("trigger")),
+                esc(&r.get::<String, _>("device_type")),
+                r.get::<i64, _>("size_bytes"),
+                esc(&r.get::<String, _>("message"))
+            );
+        }
+        body.push_str("</table>");
+    }
+    page(
+        &format!("Device: {}", dev.get::<String, _>("description")),
+        "console",
+        user_of(&user),
+        &body,
+    )
+    .into_response()
+}
+
+async fn device_backup_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(device_id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    if !user
+        .as_ref()
+        .is_some_and(|u| u.device_visible(Some(device_id)))
+    {
+        return (StatusCode::FORBIDDEN, "device out of scope").into_response();
+    }
+    // Secret baru tapi kunci enkripsi belum ada: tolak jujur.
+    let secret = form.get("backup_secret").cloned().unwrap_or_default();
+    if !secret.trim().is_empty() && !secrets::secret_key_configured() {
+        return Redirect::to(&format!(
+            "/admin/devices/{device_id}/backup?msg=BIDARA_SECRET_KEY+is+not+set+in+the+server+env%3B+credentials+were+not+saved"
+        ))
+        .into_response();
+    }
+    save_backup_config(db, device_id, &form).await;
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "backup_config_update",
+        &format!("device_id={device_id}"),
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to(&format!(
+        "/admin/devices/{device_id}/backup?msg=Backup+config+saved"
+    ))
+    .into_response()
+}
+
+async fn backups_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    let mut body = String::from(
+        "<p>Native Router Backups feature (formerly the routerconfigs plugin, mt-backup model): \
+         MikroTik .rsc, BSDRP file directory, Linux/FreeBSD .txt per section. \
+         Default schedule 08:00 &amp; 18:00 WIB, daily/weekly/monthly retention. \
+         Restore is not in v1. Configure per device via Devices → backup.</p>",
+    );
+    if let Some(msg) = params.get("msg") {
+        let _ = write!(body, "<div class=\"notice\">{}</div>", esc(msg));
+    }
+    match &state.db {
+        None => body.push_str("<p><b>Database not connected.</b></p>"),
+        Some(db) => {
+            let acl = acl_of(&user);
+            let rows = sqlx::query(
+                "SELECT d.id, d.description, d.hostname, bc.enabled, bc.device_type, \
+                        bc.schedule, \
+                        (SELECT br.status || ' ' || to_char(br.started_at AT TIME ZONE \
+                                'Asia/Jakarta','YYYY-MM-DD HH24:MI') \
+                         FROM backup_runs br WHERE br.device_id=d.id \
+                         ORDER BY br.id DESC LIMIT 1) AS last_run, \
+                        (SELECT count(*) FROM backup_runs br \
+                         WHERE br.device_id=d.id AND br.status='ok') AS ok_count \
+                 FROM backup_configs bc JOIN devices d ON d.id=bc.device_id \
+                 WHERE ($1::bigint[] IS NULL OR d.id=ANY($1)) \
+                 ORDER BY d.description LIMIT 500",
+            )
+            .bind(&acl)
+            .fetch_all(db)
+            .await
+            .unwrap_or_default();
+            if rows.is_empty() {
+                body.push_str("<p>No backup config yet. Open <a href=\"/admin/devices\">Devices</a> → backup on the device you want to back up.</p>");
+            }
+            body.push_str(
+                "<table class=\"data\"><tr><th>Device</th><th>Hostname</th>\
+                           <th>Enabled</th><th>Type</th><th>Schedule (WIB)</th>\
+                           <th>Last run</th><th>Successes</th><th></th></tr>",
+            );
+            for r in &rows {
+                let id: i64 = r.get("id");
+                let run_btn = if user.as_ref().is_some_and(|u| u.can("router_backups.run")) {
+                    format!(
+                        "<form method=\"post\" action=\"/admin/backups/{id}/run\" \
+                         style=\"display:inline\"><input type=\"submit\" \
+                         value=\"Back Up Now\"></form>"
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = write!(
+                    body,
+                    "<tr><td><a href=\"/admin/devices/{id}/backup\">{}</a></td><td>{}</td>\
+                     <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{run_btn}</td></tr>",
+                    esc(&r.get::<String, _>("description")),
+                    esc(&r.get::<String, _>("hostname")),
+                    if r.get::<bool, _>("enabled") { "yes" } else { "no" },
+                    esc(&r.get::<String, _>("device_type")),
+                    esc(&r.get::<String, _>("schedule")),
+                    esc(&r.get::<Option<String>, _>("last_run").unwrap_or_else(|| "never".into())),
+                    r.get::<i64, _>("ok_count")
+                );
+            }
+            body.push_str("</table>");
+            // Diff antar dua run.
+            body.push_str(
+                "<h2>Diff two backups</h2><form method=\"get\" action=\"/admin/backups/diff\">\
+                 <label>Run A <input name=\"a\" size=\"6\"></label> \
+                 <label>Run B <input name=\"b\" size=\"6\"></label> \
+                 <input type=\"submit\" value=\"Diff\"></form>",
+            );
+        }
+    }
+    page("Router Backups", "console", user_of(&user), &body)
+}
+
+async fn backup_run_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(device_id): Path<i64>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/backups").into_response();
+    };
+    if !user
+        .as_ref()
+        .is_some_and(|u| u.device_visible(Some(device_id)))
+    {
+        return (StatusCode::FORBIDDEN, "device out of scope").into_response();
+    }
+    let db2 = db.clone();
+    let username = user
+        .as_ref()
+        .map(|u| u.username.clone())
+        .unwrap_or_default();
+    let user_id = user.as_ref().map(|u| u.id);
+    let ip = client_ip(&headers);
+    tokio::spawn(async move {
+        let _ = backup::run_backup(&db2, device_id, "manual").await;
+        let _ = sqlx::query(
+            "INSERT INTO audit_log (user_id, username, action, detail, ip) \
+             VALUES ($1,$2,'backup_run',$3,$4)",
+        )
+        .bind(user_id)
+        .bind(&username)
+        .bind(format!("device_id={device_id}"))
+        .bind(&ip)
+        .execute(&db2)
+        .await;
+    });
+    Redirect::to(&format!(
+        "/admin/devices/{device_id}/backup?msg=Backup+started%3B+refresh+for+the+result"
+    ))
+    .into_response()
+}
+
+async fn backup_run_view(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(run_id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return (StatusCode::NOT_FOUND, "db not connected").into_response();
+    };
+    let row = sqlx::query(
+        "SELECT br.device_id, br.path, br.status, d.description \
+         FROM backup_runs br JOIN devices d ON d.id=br.device_id WHERE br.id=$1",
+    )
+    .bind(run_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else {
+        return (StatusCode::NOT_FOUND, "run not found").into_response();
+    };
+    if !user
+        .as_ref()
+        .is_some_and(|u| u.device_visible(Some(row.get("device_id"))))
+    {
+        return (StatusCode::FORBIDDEN, "out of scope").into_response();
+    }
+    let path: String = row.get("path");
+    if path.is_empty() {
+        return page(
+            "Backup",
+            "console",
+            user_of(&user),
+            "<p>Backup file already removed by retention / the run failed.</p>",
+        )
+        .into_response();
+    }
+    match backup::read_backup_text(&path).await {
+        Ok(text) => {
+            if params.contains_key("download") {
+                let filename = path.rsplit('/').next().unwrap_or("backup.txt").to_owned();
+                let mut resp = text.into_response();
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8".parse().unwrap(),
+                );
+                resp.headers_mut().insert(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{filename}.txt\"")
+                        .parse()
+                        .unwrap(),
+                );
+                resp
+            } else {
+                page(
+                    &format!("Backup #{run_id} {}", row.get::<String, _>("description")),
+                    "console",
+                    user_of(&user),
+                    &format!("<pre class=\"diff\">{}</pre>", esc(&text)),
+                )
+                .into_response()
+            }
+        }
+        Err(e) => page(
+            "Backup",
+            "console",
+            user_of(&user),
+            &format!("<div class=\"error\">{}</div>", esc(&e)),
+        )
+        .into_response(),
+    }
+}
+
+async fn backup_diff_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let a: i64 = params.get("a").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let b: i64 = params.get("b").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let Some(db) = &state.db else {
+        return (StatusCode::NOT_FOUND, "db not connected").into_response();
+    };
+    let mut texts = Vec::new();
+    for run_id in [a, b] {
+        let row = sqlx::query("SELECT device_id, path FROM backup_runs WHERE id=$1")
+            .bind(run_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+        let Some(row) = row else {
+            return page(
+                "Backup Diff",
+                "console",
+                user_of(&user),
+                &format!("<div class=\"error\">Run {run_id} not found.</div>"),
+            )
+            .into_response();
+        };
+        if !user
+            .as_ref()
+            .is_some_and(|u| u.device_visible(Some(row.get("device_id"))))
+        {
+            return (StatusCode::FORBIDDEN, "out of scope").into_response();
+        }
+        match backup::read_backup_text(&row.get::<String, _>("path")).await {
+            Ok(t) => texts.push(t),
+            Err(e) => {
+                return page(
+                    "Diff Backup",
+                    "console",
+                    user_of(&user),
+                    &format!("<div class=\"error\">Run {run_id}: {}</div>", esc(&e)),
+                )
+                .into_response()
+            }
+        }
+    }
+    let diff = backup::diff_lines(&texts[0], &texts[1]);
+    page(
+        &format!("Backup Diff #{a} vs #{b}"),
+        "console",
+        user_of(&user),
+        &format!("<pre class=\"diff\">{}</pre>", esc(&diff)),
+    )
+    .into_response()
+}
+
+// ---------- Settings > Telegram ----------
+
+async fn telegram_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    let mut body = String::from(
+        "<div class=\"settabs\"><a href=\"/admin/settings\">General</a>\
+         <a class=\"active\" href=\"/admin/telegram\">Telegram</a></div>",
+    );
+    if let Some(msg) = params.get("msg") {
+        let _ = write!(body, "<div class=\"notice\">{}</div>", esc(msg));
+    }
+    let Some(db) = &state.db else {
+        body.push_str("<p><b>Database not connected.</b></p>");
+        return page("Settings > Telegram", "console", user_of(&user), &body);
+    };
+    let settings = telegram::load_settings(db).await;
+    let token_state = secrets::masked(settings.token_encrypted.as_deref());
+    let bot_status = if settings.token_encrypted.is_none() {
+        "<b>bot not active yet</b> (no token — the form can still be filled in/saved; \
+         create a new bot dedicated to Bidara via BotFather, then enter the token here, \
+         never via chat)"
+            .to_owned()
+    } else if !settings.enabled {
+        "token stored, daemon inactive (tick Enable)".to_owned()
+    } else {
+        format!(
+            "long-polling daemon active{}; last poll: {} WIB{}",
+            if settings.bot_username.is_empty() {
+                String::new()
+            } else {
+                format!(" (@{})", esc(&settings.bot_username))
+            },
+            settings.last_poll_at.as_deref().unwrap_or("-"),
+            if settings.last_error.is_empty() {
+                String::new()
+            } else {
+                format!("; last error: {}", esc(&settings.last_error))
+            }
+        )
+    };
+    let _ = write!(
+        body,
+        "<p>Bot/daemon status: {bot_status}</p>\
+         <form method=\"post\" action=\"/admin/telegram\">\
+         <div class=\"row\"><label>Enable bot</label>\
+         <input type=\"checkbox\" name=\"enabled\" value=\"1\"{}></div>\
+         <div class=\"row\"><label>Bot token</label>\
+         <input name=\"token\" type=\"password\" size=\"50\"> stored: {token_state}; \
+         leave blank to keep</div>\
+         <div class=\"row\"><label>Command allowlist (chat IDs, comma-separated)</label>\
+         <input name=\"chat_ids\" value=\"{}\" size=\"50\"> \
+         chats allowed to use the bot menu (private and/or group); \
+         separate from alert destinations</div>\
+         <div class=\"row\"><label>Daily summary time (WIB)</label>\
+         <input name=\"daily_summary_time\" value=\"{}\" size=\"6\"></div>\
+         <div class=\"row\"><label></label><input type=\"submit\" value=\"Save\"></div></form>",
+        if settings.enabled { " checked" } else { "" },
+        esc(&settings.chat_ids),
+        esc(&settings.daily_summary_time)
+    );
+    // Pilihan cepat tujuan.
+    body.push_str(
+        "<h2>Update destinations</h2>\
+         <form method=\"post\" action=\"/admin/telegram/mode\" style=\"display:inline\">\
+         Send to: <button name=\"mode\" value=\"group\">Group only</button> \
+         <button name=\"mode\" value=\"private\">Chat ID only</button> \
+         <button name=\"mode\" value=\"both\">Both</button></form>\
+         <p>How to get a group chat ID: create a bot via BotFather, add the bot to the group, \
+         send a message in the group, then open \
+         <code>https://api.telegram.org/bot&lt;token&gt;/getUpdates</code> — \
+         group chat IDs are usually negative (e.g. -100…). A private chat ID can be seen \
+         via the @userinfobot bot. Destinations below can be added/removed; update types \
+         are selected per destination.</p>",
+    );
+    let dests = sqlx::query(
+        "SELECT id, label, kind, chat_id, enabled, alert_device, alert_backup, \
+                alert_poller, daily_summary FROM telegram_destinations ORDER BY id",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    body.push_str(
+        "<table class=\"data\"><tr><th>Label</th><th>Type</th><th>Chat ID</th>\
+                   <th>Enabled</th><th>Device</th><th>Backup</th><th>Poller</th>\
+                   <th>Summary</th><th></th></tr>",
+    );
+    for d in &dests {
+        let id: i64 = d.get("id");
+        let yn = |b: bool| if b { "✓" } else { "-" };
+        let _ = write!(
+            body,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+             <td>{}</td><td>{}</td><td>\
+             <form method=\"post\" action=\"/admin/telegram/destinations/{id}/test\" \
+             style=\"display:inline\"><input type=\"submit\" value=\"Send Test\"></form> \
+             <form method=\"post\" action=\"/admin/telegram/destinations/{id}/toggle\" \
+             style=\"display:inline\"><input type=\"submit\" value=\"{}\"></form> \
+             <form method=\"post\" action=\"/admin/telegram/destinations/{id}/delete\" \
+             style=\"display:inline\"><input type=\"submit\" value=\"Delete\"></form>\
+             </td></tr>",
+            esc(&d.get::<String, _>("label")),
+            esc(&d.get::<String, _>("kind")),
+            d.get::<i64, _>("chat_id"),
+            yn(d.get("enabled")),
+            yn(d.get("alert_device")),
+            yn(d.get("alert_backup")),
+            yn(d.get("alert_poller")),
+            yn(d.get("daily_summary")),
+            if d.get::<bool, _>("enabled") {
+                "Disable"
+            } else {
+                "Enable"
+            }
+        );
+    }
+    body.push_str("</table>");
+    body.push_str(
+        "<h2>Add destination</h2>\
+         <form method=\"post\" action=\"/admin/telegram/destinations\">\
+         <div class=\"row\"><label>Label</label><input name=\"label\" size=\"30\"></div>\
+         <div class=\"row\"><label>Destination type</label><select name=\"kind\">\
+         <option value=\"group\">Group</option>\
+         <option value=\"private\">Private chat ID</option></select></div>\
+         <div class=\"row\"><label>Chat ID</label><input name=\"chat_id\" size=\"20\"></div>\
+         <div class=\"row\"><label>Enabled</label>\
+         <input type=\"checkbox\" name=\"enabled\" value=\"1\" checked></div>\
+         <div class=\"row\"><label>Update types</label><span>\
+         <label style=\"width:auto\"><input type=\"checkbox\" name=\"alert_device\" value=\"1\" checked> device down/recovered alerts</label> \
+         <label style=\"width:auto\"><input type=\"checkbox\" name=\"alert_backup\" value=\"1\" checked> backup</label> \
+         <label style=\"width:auto\"><input type=\"checkbox\" name=\"alert_poller\" value=\"1\" checked> poller</label> \
+         <label style=\"width:auto\"><input type=\"checkbox\" name=\"daily_summary\" value=\"1\"> daily summary</label>\
+         </span></div>\
+         <div class=\"row\"><label></label><input type=\"submit\" value=\"Add Destination\"></div></form>",
+    );
+    page("Settings > Telegram", "console", user_of(&user), &body)
+}
+
+async fn telegram_save(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/telegram").into_response();
+    };
+    let token = form.get("token").cloned().unwrap_or_default();
+    if !token.trim().is_empty() && !secrets::secret_key_configured() {
+        return Redirect::to(
+            "/admin/telegram?msg=BIDARA_SECRET_KEY+is+not+set%3B+token+was+not+saved",
+        )
+        .into_response();
+    }
+    let token_enc = if token.trim().is_empty() {
+        None
+    } else {
+        secrets::encrypt(token.trim()).ok()
+    };
+    let _ = sqlx::query(
+        "UPDATE telegram_settings SET enabled=$1, \
+                token_encrypted=COALESCE($2, token_encrypted), \
+                chat_ids=$3, daily_summary_time=$4, updated_at=now() WHERE id=1",
+    )
+    .bind(form.contains_key("enabled"))
+    .bind(&token_enc)
+    .bind(form.get("chat_ids").cloned().unwrap_or_default())
+    .bind(
+        form.get("daily_summary_time")
+            .cloned()
+            .unwrap_or_else(|| "07:00".into()),
+    )
+    .execute(db)
+    .await;
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "telegram_settings_update",
+        "",
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to("/admin/telegram?msg=Telegram+settings+saved").into_response()
+}
+
+async fn telegram_mode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/telegram").into_response();
+    };
+    let mode = form.get("mode").cloned().unwrap_or_default();
+    let sql = match mode.as_str() {
+        "group" => "UPDATE telegram_destinations SET enabled=(kind='group')",
+        "private" => "UPDATE telegram_destinations SET enabled=(kind='private')",
+        "both" => "UPDATE telegram_destinations SET enabled=TRUE",
+        _ => return Redirect::to("/admin/telegram").into_response(),
+    };
+    let _ = sqlx::query(sql).execute(db).await;
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "telegram_mode",
+        &mode,
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to("/admin/telegram?msg=Update+destination+mode+saved").into_response()
+}
+
+async fn telegram_destination_add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/telegram").into_response();
+    };
+    let chat_id: i64 = form
+        .get("chat_id")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if chat_id == 0 {
+        return Redirect::to("/admin/telegram?msg=Invalid+chat+ID").into_response();
+    }
+    let _ = sqlx::query(
+        "INSERT INTO telegram_destinations \
+         (label, kind, chat_id, enabled, alert_device, alert_backup, \
+          alert_poller, daily_summary) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+    )
+    .bind(form.get("label").cloned().unwrap_or_default())
+    .bind(
+        form.get("kind")
+            .cloned()
+            .unwrap_or_else(|| "private".into()),
+    )
+    .bind(chat_id)
+    .bind(form.contains_key("enabled"))
+    .bind(form.contains_key("alert_device"))
+    .bind(form.contains_key("alert_backup"))
+    .bind(form.contains_key("alert_poller"))
+    .bind(form.contains_key("daily_summary"))
+    .execute(db)
+    .await;
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "telegram_destination_add",
+        &format!("chat_id={chat_id}"),
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to("/admin/telegram?msg=Destination+added").into_response()
+}
+
+async fn telegram_destination_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path((id, action)): Path<(i64, String)>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/telegram").into_response();
+    };
+    let msg = match action.as_str() {
+        "delete" => {
+            let _ = sqlx::query("DELETE FROM telegram_destinations WHERE id=$1")
+                .bind(id)
+                .execute(db)
+                .await;
+            "Destination+deleted".to_owned()
+        }
+        "toggle" => {
+            let _ = sqlx::query("UPDATE telegram_destinations SET enabled=NOT enabled WHERE id=$1")
+                .bind(id)
+                .execute(db)
+                .await;
+            "Destination+updated".to_owned()
+        }
+        "test" => {
+            let chat_id: Option<i64> =
+                sqlx::query_scalar("SELECT chat_id FROM telegram_destinations WHERE id=$1")
+                    .bind(id)
+                    .fetch_optional(db)
+                    .await
+                    .ok()
+                    .flatten();
+            match chat_id {
+                Some(chat_id) => {
+                    match telegram::send_message(
+                        db,
+                        chat_id,
+                        "✅ Bidara test: the Telegram bot is connected to this destination.",
+                    )
+                    .await
+                    {
+                        Ok(()) => "Test+sent".to_owned(),
+                        Err(e) => format!("Test+failed%3A+{}", e.replace(' ', "+")),
+                    }
+                }
+                None => "Destination+not+found".to_owned(),
+            }
+        }
+        _ => "Unknown+action".to_owned(),
+    };
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "telegram_destination_action",
+        &format!("id={id} action={action}"),
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to(&format!("/admin/telegram?msg={msg}")).into_response()
+}
+
+// ---------- User Management / RBAC / ACL ----------
+
+async fn users_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    let mut body = String::from(
+        "<p>Roles: <b>Admin</b> (everything), <b>Support/NOC</b> (selected operational \
+         menus), <b>Client</b> (only its ACL devices/graphs). Default deny; \
+         server-side enforcement on every page/API. \
+         <a href=\"/admin/users/roles\">Permission matrix by role</a></p>",
+    );
+    if let Some(msg) = params.get("msg") {
+        let _ = write!(body, "<div class=\"notice\">{}</div>", esc(msg));
+    }
+    match &state.db {
+        None => body.push_str("<p><b>Database not connected.</b></p>"),
+        Some(db) => {
+            let rows = sqlx::query(
+                "SELECT u.id, u.username, u.full_name, u.role, u.enabled, \
+                        u.must_change_password, u.telegram_chat_id, \
+                        (u.password_hash IS NOT NULL) AS has_password, \
+                        (SELECT count(*) FROM user_device_acl a WHERE a.user_id=u.id) AS acl_devices \
+                 FROM users u ORDER BY u.username",
+            )
+            .fetch_all(db)
+            .await
+            .unwrap_or_default();
+            body.push_str(
+                "<table class=\"data\"><tr><th>Username</th><th>Name</th>\
+                           <th>Role</th><th>Enabled</th><th>Password</th>\
+                           <th>Device ACL</th><th>Telegram Chat ID</th><th></th></tr>",
+            );
+            for r in &rows {
+                let id: i64 = r.get("id");
+                let _ = write!(
+                    body,
+                    "<tr><td><a href=\"/admin/users/{id}\">{}</a></td><td>{}</td><td>{}</td>\
+                     <td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+                     <td><input type=\"checkbox\"></td></tr>",
+                    esc(&r.get::<String, _>("username")),
+                    esc(&r.get::<String, _>("full_name")),
+                    esc(&r.get::<String, _>("role")),
+                    if r.get::<bool, _>("enabled") {
+                        "yes"
+                    } else {
+                        "no"
+                    },
+                    if !r.get::<bool, _>("has_password") {
+                        "not set (must-reset)"
+                    } else if r.get::<bool, _>("must_change_password") {
+                        "must change"
+                    } else {
+                        "ok"
+                    },
+                    r.get::<i64, _>("acl_devices"),
+                    r.get::<Option<i64>, _>("telegram_chat_id")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default()
+                );
+            }
+            body.push_str("</table>");
+            body.push_str(
+                "<h2>Add user</h2><form method=\"post\" action=\"/admin/users\">\
+                 <div class=\"row\"><label>Username</label><input name=\"username\"></div>\
+                 <div class=\"row\"><label>Full name</label><input name=\"full_name\" size=\"40\"></div>\
+                 <div class=\"row\"><label>Role</label><select name=\"role\">\
+                 <option value=\"client\">Client (viewer)</option>\
+                 <option value=\"support\">Support (NOC)</option>\
+                 <option value=\"admin\">Admin</option></select></div>\
+                 <div class=\"row\"><label>Initial password</label>\
+                 <input name=\"password\" type=\"password\"> (user must change it at login)</div>\
+                 <div class=\"row\"><label></label><input type=\"submit\" value=\"Create\"></div></form>",
+            );
+        }
+    }
+    page("User Management", "console", user_of(&user), &body)
+}
+
+async fn user_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/users").into_response();
+    };
+    let username = form.get("username").cloned().unwrap_or_default();
+    let password = form.get("password").cloned().unwrap_or_default();
+    if username.trim().is_empty() || password.len() < 10 {
+        return Redirect::to(
+            "/admin/users?msg=Username+is+required%2C+password+must+be+at+least+10+characters",
+        )
+        .into_response();
+    }
+    let hash = match auth::hash_password(&password) {
+        Ok(h) => h,
+        Err(_) => return Redirect::to("/admin/users?msg=Hashing+failed").into_response(),
+    };
+    let result = sqlx::query(
+        "INSERT INTO users (username, full_name, role, password_hash, must_change_password) \
+         VALUES ($1,$2,$3,$4,TRUE)",
+    )
+    .bind(username.trim())
+    .bind(form.get("full_name").cloned().unwrap_or_default())
+    .bind(form.get("role").cloned().unwrap_or_else(|| "client".into()))
+    .bind(&hash)
+    .execute(db)
+    .await;
+    match result {
+        Ok(_) => {
+            auth::audit(
+                db,
+                user.as_ref(),
+                "",
+                "user_create",
+                username.trim(),
+                &client_ip(&headers),
+            )
+            .await;
+            Redirect::to("/admin/users?msg=User+created").into_response()
+        }
+        Err(_) => Redirect::to("/admin/users?msg=Username+already+exists").into_response(),
+    }
+}
+
+async fn user_edit_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(user_id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return (StatusCode::NOT_FOUND, "db not connected").into_response();
+    };
+    let row = sqlx::query(
+        "SELECT username, full_name, email, role, enabled, telegram_chat_id \
+         FROM users WHERE id=$1",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else {
+        return (StatusCode::NOT_FOUND, "user not found").into_response();
+    };
+    let role: String = row.get("role");
+    let sel = |v: &str| if role == v { " selected" } else { "" };
+    let mut body = String::new();
+    if let Some(msg) = params.get("msg") {
+        let _ = write!(body, "<div class=\"notice\">{}</div>", esc(msg));
+    }
+    let _ = write!(
+        body,
+        "<form method=\"post\" action=\"/admin/users/{user_id}\">\
+         <div class=\"row\"><label>Username</label><b>{}</b></div>\
+         <div class=\"row\"><label>Full name</label>\
+         <input name=\"full_name\" value=\"{}\" size=\"40\"></div>\
+         <div class=\"row\"><label>Email</label>\
+         <input name=\"email\" value=\"{}\" size=\"40\"></div>\
+         <div class=\"row\"><label>Role</label><select name=\"role\">\
+         <option value=\"admin\"{}>Admin</option>\
+         <option value=\"support\"{}>Support (NOC)</option>\
+         <option value=\"client\"{}>Client (viewer)</option></select></div>\
+         <div class=\"row\"><label>Enabled</label>\
+         <input type=\"checkbox\" name=\"enabled\" value=\"1\"{}></div>\
+         <div class=\"row\"><label>Telegram Chat ID</label>\
+         <input name=\"telegram_chat_id\" value=\"{}\"> \
+         (the bot respects this user's scope)</div>\
+         <div class=\"row\"><label>Reset password</label>\
+         <input name=\"password\" type=\"password\"> leave blank to keep unchanged; \
+         user must change it at login</div>\
+         <div class=\"row\"><label></label><input type=\"submit\" value=\"Save\"></div></form>",
+        esc(&row.get::<String, _>("username")),
+        esc(&row.get::<String, _>("full_name")),
+        esc(&row.get::<String, _>("email")),
+        sel("admin"),
+        sel("support"),
+        sel("client"),
+        if row.get::<bool, _>("enabled") {
+            " checked"
+        } else {
+            ""
+        },
+        row.get::<Option<i64>, _>("telegram_chat_id")
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    );
+    // ACL device (client).
+    let acl: Vec<i64> = sqlx::query_scalar(
+        "SELECT device_id FROM user_device_acl WHERE user_id=$1 ORDER BY device_id",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    let acl_text = acl
+        .iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = write!(
+        body,
+        "<h2>Device ACL (client only sees these devices)</h2>\
+         <form method=\"post\" action=\"/admin/users/{user_id}/acl\">\
+         <div class=\"row\"><label>Device IDs (comma-separated)</label>\
+         <textarea name=\"device_ids\" rows=\"3\" cols=\"70\">{acl_text}</textarea></div>\
+         <div class=\"row\"><label></label><input type=\"submit\" value=\"Save ACL\"></div></form>\
+         <p>Currently {} devices. See IDs in the Devices menu. Graphs/trees follow the device ACL; \
+         the tree ACL is configured separately below.</p>",
+        acl.len()
+    );
+    let tree_acl: Vec<i64> =
+        sqlx::query_scalar("SELECT tree_id FROM user_tree_acl WHERE user_id=$1 ORDER BY tree_id")
+            .bind(user_id)
+            .fetch_all(db)
+            .await
+            .unwrap_or_default();
+    let tree_text = tree_acl
+        .iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = write!(
+        body,
+        "<form method=\"post\" action=\"/admin/users/{user_id}/tree-acl\">\
+         <div class=\"row\"><label>Graph Tree IDs (comma-separated)</label>\
+         <textarea name=\"tree_ids\" rows=\"2\" cols=\"70\">{tree_text}</textarea></div>\
+         <div class=\"row\"><label></label><input type=\"submit\" value=\"Save Tree ACL\"></div></form>"
+    );
+    // Override permission per user.
+    let overrides: HashMap<String, bool> =
+        sqlx::query("SELECT permission, allowed FROM user_permissions WHERE user_id=$1")
+            .bind(user_id)
+            .fetch_all(db)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<String, _>("permission"),
+                    r.get::<bool, _>("allowed"),
+                )
+            })
+            .collect();
+    body.push_str(
+        "<h2>Per-user permission overrides</h2>\
+         <form method=\"post\" action=\"/admin/users/",
+    );
+    let _ = write!(
+        body,
+        "{user_id}/permissions\"><table class=\"data\">\
+                        <tr><th>Permission</th><th>Role default</th><th>Override</th></tr>"
+    );
+    for perm in auth::PERMISSIONS {
+        let cur = overrides.get(*perm);
+        let _ = write!(
+            body,
+            "<tr><td>{perm}</td><td>{}</td><td><select name=\"perm:{perm}\">\
+             <option value=\"inherit\"{}>inherit role</option>\
+             <option value=\"allow\"{}>allow</option>\
+             <option value=\"deny\"{}>deny</option></select></td></tr>",
+            if auth::role_default(&role, perm) {
+                "allow"
+            } else {
+                "deny"
+            },
+            if cur.is_none() { " selected" } else { "" },
+            if cur == Some(&true) { " selected" } else { "" },
+            if cur == Some(&false) { " selected" } else { "" }
+        );
+    }
+    body.push_str("</table><input type=\"submit\" value=\"Save Override\"></form>");
+    page(
+        &format!("User: {}", row.get::<String, _>("username")),
+        "console",
+        user_of(&user),
+        &body,
+    )
+    .into_response()
+}
+
+async fn user_edit_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(user_id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/users").into_response();
+    };
+    let telegram_chat_id: Option<i64> = form
+        .get("telegram_chat_id")
+        .and_then(|v| v.trim().parse().ok());
+    let _ = sqlx::query(
+        "UPDATE users SET full_name=$1, email=$2, role=$3, enabled=$4, \
+                telegram_chat_id=$5 WHERE id=$6",
+    )
+    .bind(form.get("full_name").cloned().unwrap_or_default())
+    .bind(form.get("email").cloned().unwrap_or_default())
+    .bind(form.get("role").cloned().unwrap_or_else(|| "client".into()))
+    .bind(form.contains_key("enabled"))
+    .bind(telegram_chat_id)
+    .bind(user_id)
+    .execute(db)
+    .await;
+    let password = form.get("password").cloned().unwrap_or_default();
+    if password.len() >= 10 {
+        if let Ok(hash) = auth::hash_password(&password) {
+            let _ = sqlx::query(
+                "UPDATE users SET password_hash=$1, must_change_password=TRUE WHERE id=$2",
+            )
+            .bind(hash)
+            .bind(user_id)
+            .execute(db)
+            .await;
+            // Cabut session lama user itu.
+            let _ = sqlx::query("DELETE FROM sessions WHERE user_id=$1")
+                .bind(user_id)
+                .execute(db)
+                .await;
+        }
+    }
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "user_update",
+        &format!(
+            "user_id={user_id} role={}",
+            form.get("role").cloned().unwrap_or_default()
+        ),
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to(&format!("/admin/users/{user_id}?msg=Saved")).into_response()
+}
+
+async fn user_acl_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path((user_id, kind)): Path<(i64, String)>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/users").into_response();
+    };
+    let (table, column, field) = if kind == "tree-acl" {
+        ("user_tree_acl", "tree_id", "tree_ids")
+    } else {
+        ("user_device_acl", "device_id", "device_ids")
+    };
+    let ids: Vec<i64> = form
+        .get(field)
+        .cloned()
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|p| p.trim().parse::<i64>().ok())
+        .collect();
+    let _ = sqlx::query(&format!("DELETE FROM {table} WHERE user_id=$1"))
+        .bind(user_id)
+        .execute(db)
+        .await;
+    for id in &ids {
+        let _ = sqlx::query(&format!(
+            "INSERT INTO {table} (user_id, {column}) VALUES ($1,$2) \
+             ON CONFLICT DO NOTHING"
+        ))
+        .bind(user_id)
+        .bind(id)
+        .execute(db)
+        .await;
+    }
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "user_acl_update",
+        &format!("user_id={user_id} {kind} {} item", ids.len()),
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to(&format!("/admin/users/{user_id}?msg=ACL+saved")).into_response()
+}
+
+async fn user_permissions_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(user_id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/users").into_response();
+    };
+    let _ = sqlx::query("DELETE FROM user_permissions WHERE user_id=$1")
+        .bind(user_id)
+        .execute(db)
+        .await;
+    for perm in auth::PERMISSIONS {
+        match form.get(&format!("perm:{perm}")).map(String::as_str) {
+            Some("allow") | Some("deny") => {
+                let _ = sqlx::query(
+                    "INSERT INTO user_permissions (user_id, permission, allowed) \
+                     VALUES ($1,$2,$3)",
+                )
+                .bind(user_id)
+                .bind(perm)
+                .bind(form.get(&format!("perm:{perm}")).map(String::as_str) == Some("allow"))
+                .execute(db)
+                .await;
+            }
+            _ => {}
+        }
+    }
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "user_permissions_update",
+        &format!("user_id={user_id}"),
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to(&format!("/admin/users/{user_id}?msg=Overrides+saved")).into_response()
+}
+
+async fn roles_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    let mut overrides: HashMap<(String, String), bool> = HashMap::new();
+    if let Some(db) = &state.db {
+        if let Ok(rows) = sqlx::query("SELECT role, permission, allowed FROM role_permissions")
+            .fetch_all(db)
+            .await
+        {
+            for r in rows {
+                overrides.insert(
+                    (r.get::<String, _>("role"), r.get::<String, _>("permission")),
+                    r.get::<bool, _>("allowed"),
+                );
+            }
+        }
+    }
+    let mut body = String::from(
+        "<p>Permission matrix by role. Checked = allowed. Admin always has everything \
+         (cannot be locked out from here). Changes are recorded in the audit log.</p>\
+         <form method=\"post\" action=\"/admin/users/roles\">\
+         <table class=\"data\"><tr><th>Permission</th><th>Support (NOC)</th>\
+         <th>Client (viewer)</th></tr>",
+    );
+    for perm in auth::PERMISSIONS {
+        let effective = |role: &str| {
+            overrides
+                .get(&(role.to_owned(), (*perm).to_owned()))
+                .copied()
+                .unwrap_or_else(|| auth::role_default(role, perm))
+        };
+        let _ = write!(
+            body,
+            "<tr><td>{perm}</td>\
+             <td><input type=\"checkbox\" name=\"support:{perm}\" value=\"1\"{}></td>\
+             <td><input type=\"checkbox\" name=\"client:{perm}\" value=\"1\"{}></td></tr>",
+            if effective("support") { " checked" } else { "" },
+            if effective("client") { " checked" } else { "" }
+        );
+    }
+    body.push_str("</table><input type=\"submit\" value=\"Save Matrix\"></form>");
+    page("Role Permission Matrix", "console", user_of(&user), &body)
+}
+
+async fn roles_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/users/roles").into_response();
+    };
+    for role in ["support", "client"] {
+        for perm in auth::PERMISSIONS {
+            let allowed = form.contains_key(&format!("{role}:{perm}"));
+            if allowed == auth::role_default(role, perm) {
+                let _ = sqlx::query("DELETE FROM role_permissions WHERE role=$1 AND permission=$2")
+                    .bind(role)
+                    .bind(perm)
+                    .execute(db)
+                    .await;
+            } else {
+                let _ = sqlx::query(
+                    "INSERT INTO role_permissions (role, permission, allowed) \
+                     VALUES ($1,$2,$3) ON CONFLICT (role, permission) \
+                     DO UPDATE SET allowed=$3",
+                )
+                .bind(role)
+                .bind(perm)
+                .bind(allowed)
+                .execute(db)
+                .await;
+            }
+        }
+    }
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "role_permissions_update",
+        "",
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to("/admin/users?msg=Permission+matrix+saved").into_response()
+}
+
+// ---------- Halaman menu lain (data nyata / antrean jujur) ----------
+
+macro_rules! list_page {
+    ($name:ident, $title:expr, $intro:expr, $headers:expr, $sql:expr, $acl:expr) => {
+        async fn $name(
+            State(state): State<AppState>,
+            Extension(user): Extension<Option<CurrentUser>>,
+        ) -> Html<String> {
+            table_page(
+                &state, &user, $title, "console", $intro, $headers, $sql, $acl,
+            )
+            .await
+        }
+    };
+}
+
+list_page!(
+    cdefs_page,
+    "CDEFs",
+    "Imported CDEFs; evaluated by the graph API per point (bytes→bits, advanced ping).",
+    &["Name", "ID"],
+    "SELECT name, id FROM cdefs ORDER BY name LIMIT 300",
+    false
+);
+list_page!(
+    colors_page,
+    "Colors",
+    "Imported graph colors.",
+    &["Hex", "ID"],
+    "SELECT hex, id FROM colors ORDER BY id LIMIT 300",
+    false
+);
+list_page!(
+    gprints_page,
+    "GPRINT Presets",
+    "Imported GPRINT presets; current/average/maximum legend shown on graphs.",
+    &["Name", "ID", "GPRINT Text"],
+    "SELECT name, id, gprint_text FROM gprint_presets ORDER BY name LIMIT 300",
+    false
+);
+list_page!(
+    trees_page,
+    "Graph Trees",
+    "Imported graph trees; also shown in the left panel of the graphs tab.",
+    &["Name", "ID"],
+    "SELECT name, id FROM graph_trees ORDER BY name LIMIT 300",
+    false
+);
+list_page!(
+    data_sources_page,
+    "Data Sources",
+    "Imported data sources (the real poller reads their poller_items).",
+    &["Name", "ID", "Poller Interval", "Active"],
+    "SELECT name_cache, id, step_secs, \
+            CASE WHEN active THEN 'yes' ELSE 'no' END \
+     FROM data_sources WHERE ($1::bigint[] IS NULL OR device_id=ANY($1)) \
+     ORDER BY id LIMIT 300",
+    true
+);
+list_page!(
+    retention_page,
+    "RRAs (Retention Profiles)",
+    "Cacti RRA equivalent: TimescaleDB continuous aggregates 5m/1h/1d + retention. \
+     Final retention lengths await the user's decision.",
+    &["Name", "ID", "Bucket (seconds)", "Rows"],
+    "SELECT name, id, bucket_secs, rows FROM retention_profiles ORDER BY id",
+    false
+);
+list_page!(
+    data_queries_page,
+    "Data Queries",
+    "Imported data queries (SNMP queries); XML definitions preserved.",
+    &["Name", "ID", "XML Path"],
+    "SELECT name, id, xml_path FROM data_queries ORDER BY name LIMIT 300",
+    false
+);
+list_page!(
+    data_inputs_page,
+    "Data Input Methods",
+    "Imported input methods; common script/script-server ones already have native Rust equivalents \
+     in the poller (see the Poller page).",
+    &["Name", "ID", "Type"],
+    "SELECT name, id, type_id::bigint FROM data_input_methods ORDER BY name LIMIT 300",
+    false
+);
+list_page!(
+    graph_templates_page,
+    "Graph Templates",
+    "Imported graph templates.",
+    &["Title", "ID"],
+    "SELECT name, id FROM graph_templates ORDER BY name LIMIT 300",
+    false
+);
+list_page!(
+    host_templates_page,
+    "Host Templates",
+    "Imported host templates.",
+    &["Title", "ID"],
+    "SELECT name, id FROM host_templates ORDER BY name LIMIT 300",
+    false
+);
+list_page!(
+    data_templates_page,
+    "Data Templates",
+    "Imported data templates.",
+    &["Title", "ID"],
+    "SELECT name, id FROM data_templates ORDER BY name LIMIT 300",
+    false
+);
+
+async fn placeholder_page(
+    Extension(user): Extension<Option<CurrentUser>>,
+    title: &str,
+    note: &str,
+) -> Html<String> {
+    page(
+        title,
+        "console",
+        user_of(&user),
+        &format!("<div class=\"notice\">{note}</div>"),
+    )
+}
+
+async fn new_graphs_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
+    placeholder_page(
+        Extension(user),
+        "New Graphs",
+        "Creating new graphs from data queries/templates comes in stage 4 (CRUD). \
+         Imported graphs can already be viewed in the graphs tab. \
+         <b>Advanced Ping</b> can be enabled now per device or in bulk from \
+         <a href=\"/admin/devices\">Devices</a> (Advanced Ping column / bulk action).",
+    )
+    .await
+}
+
+async fn mikrotik_users_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
+    placeholder_page(
+        Extension(user),
+        "Mikrotik Users",
+        "Native mikrotik plugin feature (MikroTik hotspot/PPP users) queued for stage 4. \
+         Menu kept exactly as in the user's Cacti tab.",
+    )
+    .await
+}
+
+async fn superlinks_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
+    placeholder_page(
+        Extension(user),
+        "SuperLinks Pages",
+        "Native SuperLinks: the Topologi page is now the Topologi tab \
+         (<a href=\"/topology\">open</a>). Other SuperLinks pages come in stage 4.",
+    )
+    .await
+}
+
+async fn map_templates_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
+    placeholder_page(
+        Extension(user),
+        "Map Templates",
+        "Map Templates (GPS Map plugin) queued for native stage 4.",
+    )
+    .await
+}
+
+async fn import_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
+    placeholder_page(
+        Extension(user),
+        "Import Templates",
+        "Cacti XML template import comes in stage 4. The initial metadata import already \
+         ran via bidara-import (see System Utilities).",
+    )
+    .await
+}
+
+async fn export_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
+    placeholder_page(
+        Extension(user),
+        "Export Templates",
+        "Template export comes in stage 4.",
+    )
+    .await
+}
+
+// ---------- Aset & router ----------
+
+const UPLOT_JS: &[u8] = include_bytes!("../../../assets/vendor/uPlot.iife.min.js");
+const UPLOT_CSS: &[u8] = include_bytes!("../../../assets/vendor/uPlot.min.css");
+const BIDARA_GRAPH_JS: &[u8] = include_bytes!("../../../assets/bidara-graph.js");
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo.png");
+const FAVICON_PNG: &[u8] = include_bytes!("../../../assets/favicon-64.png");
+
+async fn uplot_js() -> ([(header::HeaderName, &'static str); 1], &'static [u8]) {
+    ([(header::CONTENT_TYPE, "text/javascript")], UPLOT_JS)
+}
+
+async fn uplot_css() -> ([(header::HeaderName, &'static str); 1], &'static [u8]) {
+    ([(header::CONTENT_TYPE, "text/css")], UPLOT_CSS)
+}
+
+async fn bidara_graph_js() -> ([(header::HeaderName, &'static str); 1], &'static [u8]) {
+    ([(header::CONTENT_TYPE, "text/javascript")], BIDARA_GRAPH_JS)
+}
+
+async fn logo() -> ([(header::HeaderName, &'static str); 1], &'static [u8]) {
+    ([(header::CONTENT_TYPE, "image/png")], LOGO_PNG)
+}
+
+async fn favicon() -> ([(header::HeaderName, &'static str); 1], &'static [u8]) {
+    ([(header::CONTENT_TYPE, "image/png")], FAVICON_PNG)
+}
+
+/// Daemon latar: scheduler Router Backup + bot Telegram.
+pub fn spawn_background(db: PgPool) {
+    tokio::spawn(backup::scheduler_loop(db.clone()));
+    tokio::spawn(telegram::daemon_loop(db.clone()));
+    tokio::spawn(reports::evaluator_loop(db));
+}
+
+pub fn router() -> Router {
+    router_with_state(AppState::default())
+}
+
+pub fn router_with_state(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(dashboard))
+        .route("/login", get(login_page).post(login_submit))
+        .route("/setup", axum::routing::post(setup_submit))
+        .route("/logout", get(logout))
+        .route(
+            "/account/password",
+            get(password_page).post(password_submit),
+        )
+        .route("/graphs", get(graphs_page))
+        .route("/graphs/new", get(new_graphs_page))
+        .route("/graphs/{id}", get(graph_page))
+        .route("/topology", get(topology_page))
+        .route("/api/graphs/{id}/series", get(graph_series_api))
+        .route("/api/graphs/{id}/export.png", get(graph_export_png))
+        .route("/api/topology/status", get(topology_status_api))
+        .route("/api/monitor/status", get(monitor_status_api))
+        .route("/api/poller/status", get(poller_status_api))
+        .route("/api/menu", get(menu_api))
+        .route("/admin/graphs", get(graph_management_page))
+        .route("/admin/cdefs", get(cdefs_page))
+        .route("/admin/colors", get(colors_page))
+        .route("/admin/gprints", get(gprints_page))
+        .route("/admin/trees", get(trees_page))
+        .route("/admin/data-sources", get(data_sources_page))
+        .route("/admin/retention", get(retention_page))
+        .route("/admin/devices", get(devices_page))
+        .route(
+            "/admin/devices/new",
+            get(device_new_page).post(device_new_submit),
+        )
+        .route(
+            "/admin/devices/{id}/backup",
+            get(device_backup_page).post(device_backup_submit),
+        )
+        .route(
+            "/admin/devices/{id}/advanced-ping",
+            axum::routing::post(advanced_ping_enable_submit),
+        )
+        .route(
+            "/admin/devices/advanced-ping-bulk",
+            axum::routing::post(advanced_ping_bulk_submit),
+        )
+        .route("/admin/mikrotik-users", get(mikrotik_users_page))
+        .route("/admin/superlinks", get(superlinks_page))
+        .route("/admin/data-queries", get(data_queries_page))
+        .route("/admin/data-inputs", get(data_inputs_page))
+        .route("/admin/graph-templates", get(graph_templates_page))
+        .route("/admin/host-templates", get(host_templates_page))
+        .route("/admin/data-templates", get(data_templates_page))
+        .route("/admin/map-templates", get(map_templates_page))
+        .route("/admin/import", get(import_page))
+        .route("/admin/export", get(export_page))
+        .route("/admin/settings", get(settings_page))
+        .route("/admin/telegram", get(telegram_page).post(telegram_save))
+        .route("/admin/telegram/mode", axum::routing::post(telegram_mode))
+        .route(
+            "/admin/telegram/destinations",
+            axum::routing::post(telegram_destination_add),
+        )
+        .route(
+            "/admin/telegram/destinations/{id}/{action}",
+            axum::routing::post(telegram_destination_action),
+        )
+        .route("/admin/plugins", get(plugins_page))
+        .route("/admin/utilities", get(utilities_page))
+        .route("/admin/audit", get(audit_page))
+        .route("/admin/reports", get(reports::reports_page))
+        .route(
+            "/admin/reports/watchlist",
+            axum::routing::post(reports::watchlist_save),
+        )
+        .route(
+            "/admin/reports/watchlist/add",
+            axum::routing::post(reports::watchlist_add_multi),
+        )
+        .route(
+            "/admin/reports/watchlist/{id}/delete",
+            axum::routing::post(reports::watchlist_delete),
+        )
+        .route(
+            "/admin/reports/generate",
+            axum::routing::post(reports::report_generate),
+        )
+        .route("/admin/reports/{id}", get(reports::report_view))
+        .route(
+            "/admin/reports/{id}/download",
+            get(reports::report_download),
+        )
+        .route(
+            "/admin/reports/{id}/send",
+            axum::routing::post(reports::report_send),
+        )
+        .route("/admin/backups", get(backups_page))
+        .route("/admin/backups/diff", get(backup_diff_page))
+        .route(
+            "/admin/backups/{device_id}/run",
+            axum::routing::post(backup_run_submit),
+        )
+        .route("/admin/backups/runs/{id}", get(backup_run_view))
+        .route("/admin/backups/runs/{id}/download", get(backup_download))
+        .route("/admin/poller", get(poller_page))
+        .route("/admin/data-cleanup", get(cleanup_page))
+        .route("/admin/monitor", get(monitor_page))
+        .route("/admin/aggregate", get(aggregate_page))
+        .route("/admin/realtime", get(realtime_page))
+        .route("/admin/users", get(users_page).post(user_create))
+        .route("/admin/users/roles", get(roles_page).post(roles_submit))
+        .route(
+            "/admin/users/{id}",
+            get(user_edit_page).post(user_edit_submit),
+        )
+        .route(
+            "/admin/users/{id}/{kind}",
+            axum::routing::post(user_acl_or_permissions),
+        )
+        .route("/health", get(health))
+        .route("/assets/logo.png", get(logo))
+        .route("/assets/uPlot.iife.min.js", get(uplot_js))
+        .route("/assets/uPlot.min.css", get(uplot_css))
+        .route("/assets/bidara-graph.js", get(bidara_graph_js))
+        .route("/assets/favicon.png", get(favicon))
+        .route("/favicon.ico", get(favicon))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .with_state(state)
+}
+
+async fn backup_download(
+    state: State<AppState>,
+    user: Extension<Option<CurrentUser>>,
+    Path(run_id): Path<i64>,
+) -> Response {
+    backup_run_view(
+        state,
+        user,
+        Path(run_id),
+        Query(HashMap::from([("download".to_owned(), "1".to_owned())])),
+    )
+    .await
+}
+
+async fn user_acl_or_permissions(
+    state: State<AppState>,
+    headers: HeaderMap,
+    user: Extension<Option<CurrentUser>>,
+    Path((user_id, kind)): Path<(i64, String)>,
+    form: Form<HashMap<String, String>>,
+) -> Response {
+    if kind == "permissions" {
+        user_permissions_submit(state, headers, user, Path(user_id), form).await
+    } else {
+        user_acl_submit(state, headers, user, Path((user_id, kind)), form).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_lists_exact_sidebar() {
+        let html = dashboard_html();
+        for section in [
+            "Create",
+            "Management",
+            "Collection Methods",
+            "Templates",
+            "Import/Export",
+            "Configuration",
+            "Utilities",
+        ] {
+            assert!(html.contains(section), "missing section {section}");
+        }
+        for item in [
+            "Mikrotik Users",
+            "SuperLinks Pages",
+            "Map Templates",
+            "---CDEFs",
+            "---RRAs",
+            "Router Backups",
+            "Reports",
+            "Telegram",
+            "Topologi",
+            "console",
+            "graphs",
+            "monitor",
+        ] {
+            assert!(html.contains(item), "missing {item}");
+        }
+    }
+
+    #[test]
+    fn client_menu_filtered() {
+        let client = CurrentUser {
+            id: 9,
+            username: "client-uji".into(),
+            role: "client".into(),
+            must_change_password: false,
+            permissions: auth::PERMISSIONS
+                .iter()
+                .filter(|p| auth::role_default("client", p))
+                .map(|p| (*p).to_owned())
+                .collect(),
+            device_acl: Some([1].into_iter().collect()),
+            tree_acl: Some(Default::default()),
+        };
+        let html = dashboard_html_counts(None, Some(&client));
+        assert!(html.contains("Logged in as client-uji"));
+        assert!(!html.contains("User Management"));
+        assert!(!html.contains("Settings"));
+        assert!(!html.contains("Topologi"));
+        assert!(html.contains("Devices"));
+    }
+
+    #[tokio::test]
+    async fn health_is_ok() {
+        let Json(h) = health().await;
+        assert_eq!(h.status, "ok");
+        assert_eq!(h.timezone, "Asia/Jakarta");
+        assert_eq!(h.migrations, 10);
+    }
+
+    #[test]
+    fn topology_example_counts() {
+        let topo: serde_json::Value = serde_json::from_str(TOPOLOGY_EXAMPLE_JSON).unwrap();
+        assert_eq!(topo["nodes"].as_array().unwrap().len(), 6);
+        assert_eq!(topo["edges"].as_array().unwrap().len(), 5);
+    }
+}

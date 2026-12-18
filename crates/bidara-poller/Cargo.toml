@@ -1,0 +1,15 @@
+[package]
+name = "bidara-poller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bidara poller: SNMP v1/v2c + native script inputs, TimescaleDB writer"
+
+[dependencies]
+bidara-core.workspace = true
+bidara-db.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "fs", "process"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+libc = "0.2"

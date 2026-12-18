@@ -1,0 +1,9 @@
+[package]
+name = "bidara-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bidara domain types, menu parity, and plugin API"
+
+[dependencies]
+serde.workspace = true
