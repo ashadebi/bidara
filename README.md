@@ -47,6 +47,12 @@ below the plot). Real deployments render live poller data the same way.*
   with 10 s refresh, native "errorimage" placeholder for empty ranges.
 - **Export PNG** for reports: server-side 1200×560 render with title,
   legend, range, and export timestamp (WIB), login + ACL enforced.
+- **Graph Trees fully customizable** (like Cacti): create, rename,
+  duplicate and delete trees; add/remove nested **Header / Host /
+  Graph** items, reorder them, move items to another parent, and
+  choose Manual / Alphabetic / Natural sort. The graphs tab reflects
+  changes immediately; deleting a tree or item never deletes the
+  graph or device itself. Client users only see trees in their ACL.
 
 ### Monitor & Topology
 - Monitor tab: host cards with live ping current/average/loss,
@@ -270,6 +276,9 @@ services are configured by environment variables:
   **Reports → Add Graphs to Watchlist**. Generate a report manually
   any time, or let the evaluator auto-generate at the threshold.
 - **Export a graph PNG**: Export PNG button on any graph card/detail.
+- **Customize graph trees**: Console → Graph Trees → Add Tree, then
+  *Edit Items* to add headers, hosts and graphs, reorder with ↑/↓,
+  or move items to another parent; the graphs tab updates at once.
 - **Client/support access**: User Management → role + permission
   matrix; assign devices/trees to clients so they only see their own
   traffic.

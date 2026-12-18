@@ -25,7 +25,7 @@ di-enforce server-side (default deny).
 | Create | New Graphs | `/graphs/new` | placeholder jujur, builder tahap 4 |
 | Management | Graph Management | `/admin/graphs` | list nyata + link Aggregate |
 | Management | ---CDEFs / ---Colors / ---GPRINT Presets | `/admin/cdefs` dll | list nyata, CDEF dievaluasi graph API |
-| Management | Graph Trees | `/admin/trees` | list nyata |
+| Management | Graph Trees | `/admin/trees` | full customize: add/rename/duplicate/delete tree, item header/host/graph bersarang, reorder, pindah parent, sort manual/alphabetic/natural |
 | Management | Data Sources | `/admin/data-sources` | list nyata, terfilter ACL client |
 | Management | ---RRAs | `/admin/retention` | retention profiles (cagg Timescale) |
 | Management | Devices | `/admin/devices` | list nyata + filter + availability poller |

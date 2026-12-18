@@ -26,6 +26,7 @@ pub mod graph;
 pub mod reports;
 pub mod secrets;
 pub mod telegram;
+pub mod trees;
 
 use auth::CurrentUser;
 
@@ -1633,6 +1634,10 @@ async fn graphs_page(
 ) -> Html<String> {
     let q = params.get("q").cloned().unwrap_or_default();
     let device_id: Option<i64> = params.get("device_id").and_then(|v| v.parse().ok());
+    let tree_id: Option<i64> = params.get("tree_id").and_then(|v| v.parse().ok());
+    // Item tree terpilih: untuk panel kiri + filter graph kanan.
+    let mut tree_graph_ids: Option<Vec<i64>> = None;
+    let mut tree_device_ids: Vec<i64> = Vec::new();
     let mut body = String::from("<div style=\"display:flex;gap:10px\">");
     // Tree kiri ~230px.
     body.push_str("<div class=\"tree\"><b>Graph Trees</b>");
@@ -1641,7 +1646,7 @@ async fn graphs_page(
             .as_ref()
             .and_then(|u| u.tree_acl.as_ref().map(|s| s.iter().copied().collect()));
         if let Ok(trees) = sqlx::query(
-            "SELECT id, name FROM graph_trees \
+            "SELECT id, name, sort_type FROM graph_trees \
              WHERE ($1::bigint[] IS NULL OR id=ANY($1)) ORDER BY name LIMIT 100",
         )
         .bind(&tree_acl)
@@ -1649,12 +1654,81 @@ async fn graphs_page(
         .await
         {
             for t in &trees {
+                let tid: i64 = t.get("id");
                 let _ = write!(
                     body,
-                    "<a href=\"/graphs?tree_id={}\">{}</a>",
-                    t.get::<i64, _>("id"),
+                    "<a href=\"/graphs?tree_id={tid}\"{}>{}</a>",
+                    if tree_id == Some(tid) {
+                        " style=\"font-weight:bold\""
+                    } else {
+                        ""
+                    },
                     esc(&t.get::<String, _>("name"))
                 );
+                if tree_id == Some(tid) {
+                    let items = trees::load_items(db, tid).await;
+                    let mut nodes = trees::build_tree(&items);
+                    trees::sort_nodes(&mut nodes, t.get::<i16, _>("sort_type"));
+                    let acl = acl_of(&user);
+                    fn render_left(
+                        nodes: &[trees::TreeNode],
+                        depth: usize,
+                        acl: &Option<Vec<i64>>,
+                        graph_ids: &mut Vec<i64>,
+                        device_ids: &mut Vec<i64>,
+                        body: &mut String,
+                    ) {
+                        for node in nodes {
+                            let item = &node.item;
+                            if let (Some(set), Some(dev)) = (acl, item.acl_device()) {
+                                if !set.contains(&dev) {
+                                    continue;
+                                }
+                            }
+                            if let Some(gid) = item.graph_id {
+                                graph_ids.push(gid);
+                            }
+                            if let Some(did) = item.device_id {
+                                device_ids.push(did);
+                            }
+                            let indent = depth * 14 + 10;
+                            match (item.graph_id, item.device_id) {
+                                (Some(gid), _) => {
+                                    let _ = write!(
+                                        body,
+                                        "<a href=\"/graphs/{gid}\" style=\"padding-left:{indent}px\">{}</a>",
+                                        esc(&item.label)
+                                    );
+                                }
+                                (None, Some(did)) => {
+                                    let _ = write!(
+                                        body,
+                                        "<a href=\"/graphs?device_id={did}\" style=\"padding-left:{indent}px\">{}</a>",
+                                        esc(&item.label)
+                                    );
+                                }
+                                _ => {
+                                    let _ = write!(
+                                        body,
+                                        "<div style=\"padding-left:{indent}px;font-weight:bold\">{}</div>",
+                                        esc(&item.label)
+                                    );
+                                }
+                            }
+                            render_left(
+                                &node.children,
+                                depth + 1,
+                                acl,
+                                graph_ids,
+                                device_ids,
+                                body,
+                            );
+                        }
+                    }
+                    let mut gids = Vec::new();
+                    render_left(&nodes, 0, &acl, &mut gids, &mut tree_device_ids, &mut body);
+                    tree_graph_ids = Some(gids);
+                }
             }
         }
     }
@@ -1681,6 +1755,11 @@ async fn graphs_page(
                 _ => true,
             };
             let pattern = format!("%{q}%");
+            // Tree terpilih: hanya graph item tree + graph device
+            // item tree (ACL client tetap berlaku di $1).
+            let tree_filter = tree_graph_ids
+                .as_ref()
+                .map(|gids| (gids.clone(), tree_device_ids.clone()));
             let recs = if device_ok {
                 sqlx::query(
                     "SELECT g.id, g.title, COALESCE(d.description,'') AS dev \
@@ -1688,11 +1767,15 @@ async fn graphs_page(
                      WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
                        AND ($2::bigint IS NULL OR g.device_id=$2) \
                        AND g.title ILIKE $3 \
+                       AND ($4::bigint[] IS NULL OR g.id=ANY($4) \
+                            OR g.device_id=ANY($5)) \
                      ORDER BY g.id LIMIT 60",
                 )
                 .bind(&acl)
                 .bind(device_id)
                 .bind(&pattern)
+                .bind(tree_filter.as_ref().map(|(g, _)| g.clone()))
+                .bind(tree_filter.as_ref().map(|(_, d)| d.clone()))
                 .fetch_all(db)
                 .await
                 .unwrap_or_default()
@@ -4094,14 +4177,6 @@ list_page!(
     false
 );
 list_page!(
-    trees_page,
-    "Graph Trees",
-    "Imported graph trees; also shown in the left panel of the graphs tab.",
-    &["Name", "ID"],
-    "SELECT name, id FROM graph_trees ORDER BY name LIMIT 300",
-    false
-);
-list_page!(
     data_sources_page,
     "Data Sources",
     "Imported data sources (the real poller reads their poller_items).",
@@ -4299,7 +4374,39 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/admin/cdefs", get(cdefs_page))
         .route("/admin/colors", get(colors_page))
         .route("/admin/gprints", get(gprints_page))
-        .route("/admin/trees", get(trees_page))
+        .route(
+            "/admin/trees",
+            get(trees::trees_page).post(trees::tree_create),
+        )
+        .route("/admin/trees/{id}", get(trees::tree_edit_page))
+        .route(
+            "/admin/trees/{id}/save",
+            axum::routing::post(trees::tree_save),
+        )
+        .route(
+            "/admin/trees/{id}/delete",
+            axum::routing::post(trees::tree_delete),
+        )
+        .route(
+            "/admin/trees/{id}/duplicate",
+            axum::routing::post(trees::tree_duplicate),
+        )
+        .route(
+            "/admin/trees/{id}/items",
+            axum::routing::post(trees::tree_item_add),
+        )
+        .route(
+            "/admin/trees/{id}/items/reparent",
+            axum::routing::post(trees::tree_item_reparent),
+        )
+        .route(
+            "/admin/trees/{id}/items/{item_id}/delete",
+            axum::routing::post(trees::tree_item_delete),
+        )
+        .route(
+            "/admin/trees/{id}/items/{item_id}/move",
+            axum::routing::post(trees::tree_item_move),
+        )
         .route("/admin/data-sources", get(data_sources_page))
         .route("/admin/retention", get(retention_page))
         .route("/admin/devices", get(devices_page))
@@ -4498,7 +4605,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 10);
+        assert_eq!(h.migrations, 11);
     }
 
     #[test]

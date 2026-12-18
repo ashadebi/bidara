@@ -85,6 +85,7 @@ pub fn role_default(role: &str, permission: &str) -> bool {
                 | "topology.view"
                 | "graph_management.view"
                 | "graph_trees.view"
+                | "graph_trees.edit"
                 | "data_sources.view"
                 | "devices.view"
                 | "mikrotik_users.view"
@@ -108,6 +109,7 @@ pub fn role_default(role: &str, permission: &str) -> bool {
                 | "graphs.view"
                 | "monitor.view"
                 | "devices.view"
+                | "graph_trees.view"
                 | "realtime.view"
                 | "reports.view"
         ),
@@ -175,7 +177,20 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         "/api/menu" => "console.view",
         "/admin/graphs" => "graph_management.view",
         "/admin/cdefs" | "/admin/colors" | "/admin/gprints" => "graph_management.view",
-        "/admin/trees" => "graph_trees.view",
+        "/admin/trees" => {
+            if post {
+                "graph_trees.edit"
+            } else {
+                "graph_trees.view"
+            }
+        }
+        p if p.starts_with("/admin/trees/") => {
+            if post {
+                "graph_trees.edit"
+            } else {
+                "graph_trees.view"
+            }
+        }
         "/admin/data-sources" | "/admin/retention" => "data_sources.view",
         "/admin/devices" => "devices.view",
         p if p.starts_with("/admin/devices/")
