@@ -1,7 +1,8 @@
 # Bidara — jalur install CONTAINER.
 # Salin .env.example ke .env, isi password DB, lalu:
 #   docker compose up -d --build
-# Dashboard bind LAN saja (BIDARA_BIND_IP), DB hanya loopback host.
+# Frontend (nginx) bind LAN saja (BIDARA_BIND_IP); backend + DB
+# hanya jaringan internal/loopback host.
 # Timezone Asia/Jakarta di host container + database (SOP).
 name: bidara
 
@@ -39,14 +40,34 @@ services:
       BIDARA_DATA_DIR: /var/lib/bidara
       BIDARA_BACKUP_DIR: /var/lib/bidara/backups
       DATABASE_URL: postgres://bidara:${BIDARA_DB_PASSWORD}@db:5432/bidara
-    ports:
-      # Bind IP LAN host saja, bukan publik. Ganti sesuai jaringan.
-      - "${BIDARA_BIND_IP:-127.0.0.1}:${BIDARA_PORT:-8383}:8180"
+    # Backend API + halaman terautentikasi: HANYA jaringan internal
+    # compose, tidak terjangkau langsung dari LAN. Pintu masuk tunggal
+    # adalah service frontend di bawah.
+    expose:
+      - "8180"
     volumes:
       - bidara-data:/var/lib/bidara
     depends_on:
       db:
         condition: service_healthy
+
+  # Frontend terpisah: nginx melayani aset statis + halaman login,
+  # mem-proxy /api/* dan halaman terautentikasi ke backend. Frontend
+  # down tidak menghentikan backend/poller; backend down halaman
+  # login statis tetap tampil dengan pesan error yang jelas.
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    image: bidara-frontend:0.1.0
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Jakarta
+    ports:
+      # Bind IP LAN host saja, bukan publik. Ganti sesuai jaringan.
+      - "${BIDARA_BIND_IP:-127.0.0.1}:${BIDARA_PORT:-8383}:80"
+    depends_on:
+      - server
 
   poller:
     image: bidara:0.1.0

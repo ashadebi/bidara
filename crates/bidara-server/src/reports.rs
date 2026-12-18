@@ -93,7 +93,7 @@ async fn load_entries(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<WatchEntry> {
         "{WATCH_SELECT} WHERE ($1::bigint[] IS NULL OR g.device_id = ANY($1)) \
          ORDER BY w.tag, g.title"
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(acl)
         .fetch_all(db)
         .await
@@ -105,7 +105,7 @@ async fn load_entries(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<WatchEntry> {
 
 async fn load_entry(db: &PgPool, id: i64) -> Option<WatchEntry> {
     let sql = format!("{WATCH_SELECT} WHERE w.id = $1");
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(db)
         .await
@@ -116,7 +116,7 @@ async fn load_entry(db: &PgPool, id: i64) -> Option<WatchEntry> {
 
 async fn entry_for_graph(db: &PgPool, graph_id: i64) -> Option<WatchEntry> {
     let sql = format!("{WATCH_SELECT} WHERE w.graph_id = $1");
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(graph_id)
         .fetch_optional(db)
         .await
@@ -1432,7 +1432,7 @@ pub async fn reports_page(
                 );
             }
             sql.push_str(" ORDER BY g.title LIMIT 40");
-            let mut query = sqlx::query(&sql).bind(&acl);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&acl);
             for w in &words {
                 query = query.bind(w);
             }

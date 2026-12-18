@@ -92,13 +92,16 @@ fn ds_type(id: i64) -> &'static str {
 }
 
 async fn fetch(my: &MySqlPool, sql: &str) -> Result<Vec<MySqlRow>, BoxErr> {
-    Ok(sqlx::query(sql).fetch_all(my).await?)
+    // SQL hanya dari konstanta internal importer; nilai selalu ter-bind.
+    Ok(sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_all(my)
+        .await?)
 }
 
 async fn load_map(pg: &PgPool, table: &str) -> Result<HashMap<i64, i64>, BoxErr> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT legacy_id, id FROM {table} WHERE legacy_id IS NOT NULL"
-    ))
+    )))
     .fetch_all(pg)
     .await?;
     Ok(rows
@@ -140,10 +143,10 @@ async fn main() -> Result<(), BoxErr> {
     ] {
         let rows = fetch(&my, &format!("SELECT id, name FROM {src}")).await?;
         for r in &rows {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {dst}(legacy_id,name) VALUES($1,$2) \
                  ON CONFLICT(legacy_id) DO UPDATE SET name=EXCLUDED.name"
-            ))
+            )))
             .bind(i(r, "id"))
             .bind(s(r, "name"))
             .execute(&pg)

@@ -7,4 +7,4 @@ description = "Bidara PostgreSQL + TimescaleDB schema and migrations"
 
 [dependencies]
 
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }

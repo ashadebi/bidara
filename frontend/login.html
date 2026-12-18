@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bidara — Login</title>
+<link rel="icon" type="image/png" href="/assets/favicon.png">
+<link rel="stylesheet" href="/assets/bidara.css">
+</head><body>
+<div class="landing">
+<button class="pill-btn" onclick="bidaraTheme()" title="Toggle light/dark">&#9790; Theme</button>
+<div class="landing-main"><div class="login-wrap">
+<img class="logo-badge" src="/assets/logo.png" alt="Bidara">
+<h1>Bidara</h1>
+<section class="login-card">
+<h2>Sign in</h2><p class="sub">Welcome back to Bidara.</p>
+<div class="error" id="login-error" hidden></div>
+<div class="error" id="backend-down" hidden>Backend is unreachable right now. This login page is served by the frontend service; please retry in a moment.</div>
+<div class="setup-box" id="setup-box" hidden>
+<h3>Initial setup</h3>
+<p style="font-size:13px;color:var(--ink-2);margin:0 0 8px">
+The admin has no password yet. Read the bootstrap token from the
+<code>bootstrap-token.txt</code> file in the server data directory
+(mode 600), then set the admin password below. This form is
+disabled automatically once the admin has a password.</p>
+<form method="post" action="/setup">
+<div class="row"><label>Admin username</label>
+<input name="username" value="admin" autocomplete="username"></div>
+<div class="row"><label>Bootstrap token</label>
+<input name="token" type="password" autocomplete="off"></div>
+<div class="row"><label>New password</label>
+<input name="password" type="password" autocomplete="new-password"></div>
+<input type="submit" value="Set Admin Password"></form></div>
+<form method="post" action="/login">
+<div class="row"><label>Username</label>
+<input name="username" autocomplete="username" autofocus></div>
+<div class="row"><label>Password</label>
+<input name="password" type="password" autocomplete="current-password"></div>
+<input type="submit" value="Login"></form>
+<p class="fine">Imported Cacti users must reset their password
+(old MD5 hashes were not imported) — ask an admin to set an initial
+password in User Management.</p>
+</section>
+</div></div>
+<footer class="landing-foot">Bidara — inspired by Cacti 0.8.8h
+(open-source, GPL). Rust + PostgreSQL/TimescaleDB, no RRD.</footer>
+</div>
+<script>
+(function(){try{var t=localStorage.getItem('bidara-theme');
+if(t)document.documentElement.dataset.theme=t;}catch(e){}})();
+function bidaraTheme(){var d=document.documentElement;
+var t=d.dataset.theme==='dark'?'light':'dark';d.dataset.theme=t;
+try{localStorage.setItem('bidara-theme',t)}catch(e){}}
+(function(){
+  var err=new URLSearchParams(location.search).get('error');
+  if(err){var e=document.getElementById('login-error');e.textContent=err;e.hidden=false;}
+  fetch('/api/auth/state',{headers:{'Accept':'application/json'}})
+    .then(function(r){if(!r.ok)throw new Error(r.status);return r.json();})
+    .then(function(s){if(s.needs_setup)document.getElementById('setup-box').hidden=false;})
+    .catch(function(){document.getElementById('backend-down').hidden=false;});
+})();
+</script>
+</body></html>

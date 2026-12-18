@@ -37,7 +37,7 @@ device --SNMP/script--> bidara-poller --rate--> metric_samples (hypertable)
                                                       |
                             continuous aggregates 5m/1h/1d
                                                       |
-browser <--uPlot-- JSON API <-- bidara-server <--------+
+browser <-- frontend nginx (statis+login, proxy) <-- bidara-server backend <--------+
                      ^
               metadata Postgres (devices, series, graphs, trees, users)
 ```

@@ -25,13 +25,28 @@ if [ ! -f /etc/bidara/bidara.env ]; then
     umask 027
     cat > /etc/bidara/bidara.env <<'EOF'
 # Bidara native — chmod 640, jangan commit.
-BIDARA_LISTEN=127.0.0.1:8383
+BIDARA_LISTEN=127.0.0.1:8180
 DATABASE_URL=postgres://bidara:GANTI_PASSWORD@127.0.0.1:5432/bidara
 # CACTI_DATABASE_URL=mysql://user:password@host-cacti:3306/newcacti88h
 EOF
     chown root:bidara /etc/bidara/bidara.env
     chmod 640 /etc/bidara/bidara.env
     echo ">> Edit /etc/bidara/bidara.env (password DB + bind LAN bila perlu)"
+fi
+
+# Frontend terpisah (nginx): aset statis + login, proxy ke backend
+# 127.0.0.1:8180. Backend tidak terjangkau langsung dari LAN.
+install -d -m 0755 /usr/share/bidara-frontend/assets
+install -m 0644 frontend/login.html frontend/backend-down.html /usr/share/bidara-frontend/
+install -m 0644 assets/bidara.css assets/bidara-graph.js assets/logo.png /usr/share/bidara-frontend/assets/
+install -m 0644 assets/favicon-64.png /usr/share/bidara-frontend/assets/favicon.png
+install -m 0644 assets/vendor/uPlot.iife.min.js assets/vendor/uPlot.min.css /usr/share/bidara-frontend/assets/
+if command -v nginx >/dev/null; then
+    install -m 0644 deploy/native/nginx-bidara.conf /etc/nginx/conf.d/bidara.conf
+    nginx -t && systemctl reload-or-restart nginx
+    echo ">> Frontend nginx aktif di port 8383 (sesuaikan listen/bind di /etc/nginx/conf.d/bidara.conf)"
+else
+    echo ">> nginx belum terpasang: install nginx lalu salin deploy/native/nginx-bidara.conf ke /etc/nginx/conf.d/bidara.conf"
 fi
 
 install -m 0644 deploy/native/bidara-server.service /etc/systemd/system/

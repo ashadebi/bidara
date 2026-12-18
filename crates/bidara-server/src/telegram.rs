@@ -207,7 +207,7 @@ pub async fn dispatch_alert(db: &PgPool, kind: &str, text: &str) {
         _ => return,
     };
     let sql = format!("SELECT chat_id FROM telegram_destinations WHERE enabled AND {column}");
-    let chat_ids: Vec<i64> = sqlx::query_scalar(&sql)
+    let chat_ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .fetch_all(db)
         .await
         .unwrap_or_default();

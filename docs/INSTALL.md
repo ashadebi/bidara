@@ -18,10 +18,13 @@ docker compose up -d --build
 # dashboard: http://<BIDARA_BIND_IP>:8383/
 ```
 
-- Service: `db` (timescale/timescaledb pg16, volume `bidara-db`
-  persisten, port host hanya `127.0.0.1:5432`), `server`
-  (bind `${BIDARA_BIND_IP}:8383`), `poller` (profile `poller`,
-  aktif tahap 3), `import` (profile `import`, sekali jalan).
+- Service: `frontend` (nginx, aset statis + login, bind
+  `${BIDARA_BIND_IP}:8383`, pintu masuk tunggal), `server`
+  (backend Axum, hanya jaringan internal compose), `db`
+  (timescale/timescaledb pg16, volume `bidara-db` persisten, port
+  host hanya `127.0.0.1:5432`), `poller` (profile `poller`),
+  `import` (profile `import`, sekali jalan). Frontend bukan React:
+  HTML/CSS/vanilla JS + uPlot vendored, tanpa Node/CDN.
 - Migrasi SQL jalan otomatis saat server/importer start
   (idempoten via tabel `schema_migrations`).
 - Import metadata Cacti lama (read-only):
@@ -44,7 +47,7 @@ Prasyarat:
 ```bash
 cargo build --release
 sudo bash deploy/native/install.sh
-sudoedit /etc/bidara/bidara.env   # DATABASE_URL, BIDARA_LISTEN (IP LAN:8383)
+sudoedit /etc/bidara/bidara.env   # DATABASE_URL, BIDARA_LISTEN=127.0.0.1:8180 (backend; frontend nginx di 8383)
 sudo systemctl restart bidara-server
 # poller (tahap 3): sudo systemctl enable --now bidara-poller
 # importer sekali jalan:
@@ -53,7 +56,10 @@ set -a; . /etc/bidara/bidara.env; bidara-import
 
 File native: `deploy/native/install.sh`,
 `deploy/native/bidara-server.service`,
-`deploy/native/bidara-poller.service`, env di `/etc/bidara/bidara.env`
+`deploy/native/bidara-poller.service`,
+`deploy/native/nginx-bidara.conf` (frontend nginx terpisah, aset di
+`/usr/share/bidara-frontend`, listen 8383 proxy ke backend
+127.0.0.1:8180), env di `/etc/bidara/bidara.env`
 (640 root:bidara), binary di `/usr/local/bin/bidara-*`, user sistem
 `bidara` tanpa shell.
 

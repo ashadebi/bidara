@@ -126,6 +126,19 @@ async fn health() -> Json<Health> {
     })
 }
 
+/// Status auth publik untuk halaman login statis frontend:
+/// hanya memberi tahu apakah form Initial setup perlu tampil.
+async fn auth_state(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let needs_setup = match &state.db {
+        Some(db) => admin_needs_setup(db).await,
+        None => false,
+    };
+    if needs_setup {
+        auth::ensure_bootstrap_token();
+    }
+    Json(serde_json::json!({ "needs_setup": needs_setup }))
+}
+
 async fn menu_api(Extension(user): Extension<Option<CurrentUser>>) -> Json<Vec<serde_json::Value>> {
     let items = bidara_core::MENU
         .iter()
@@ -416,20 +429,9 @@ async fn login_page(
          <style>{CSS}</style></head><body>\
          <div class=\"landing\">\
          <button class=\"pill-btn\" onclick=\"bidaraTheme()\" title=\"Toggle light/dark\">&#9790; Theme</button>\
-         <div class=\"landing-main\"><div class=\"landing-grid\">\
-         <section class=\"landing-hero\">\
+         <div class=\"landing-main\"><div class=\"login-wrap\">\
          <img class=\"logo-badge\" src=\"/assets/logo.png\" alt=\"Bidara\">\
          <h1>Bidara</h1>\
-         <p class=\"tagline\">Network monitoring, rebuilt in Rust — the familiar \
-         Cacti workflow with a modern graph engine and no RRD.</p>\
-         <div class=\"feature-grid\">\
-         <div class=\"feature\"><b>Real poller</b>SNMP + native scripts every 60 seconds</div>\
-         <div class=\"feature\"><b>Modern graphs</b>Gradient traffic charts, PNG export for reports</div>\
-         <div class=\"feature\"><b>Monitor &amp; topology</b>Live status, down alerts with sound</div>\
-         <div class=\"feature\"><b>Router backup</b>MikroTik, BSDRP, Linux &amp; FreeBSD configs</div>\
-         <div class=\"feature\"><b>Capacity reports</b>Upstream watchlist with 80% threshold alerts</div>\
-         <div class=\"feature\"><b>Telegram bot</b>Menus, alerts and reports to group or chat</div>\
-         </div></section>\
          <section class=\"login-card\">{card}</section>\
          </div></div>\
          <footer class=\"landing-foot\">Bidara — inspired by Cacti 0.8.8h \
@@ -657,6 +659,7 @@ async fn auth_middleware(
         path.as_str(),
         "/login"
             | "/setup"
+            | "/api/auth/state"
             | "/health"
             | "/assets/logo.png"
             | "/assets/favicon.png"
@@ -2078,7 +2081,7 @@ async fn table_page(
         None => body.push_str("<p><b>Database not connected.</b></p>"),
         Some(db) => {
             let acl = acl_of(user);
-            let mut query = sqlx::query(sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()));
             if acl_bind {
                 query = query.bind(&acl);
             }
@@ -3948,15 +3951,17 @@ async fn user_acl_submit(
         .split(',')
         .filter_map(|p| p.trim().parse::<i64>().ok())
         .collect();
-    let _ = sqlx::query(&format!("DELETE FROM {table} WHERE user_id=$1"))
-        .bind(user_id)
-        .execute(db)
-        .await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {table} WHERE user_id=$1"
+    )))
+    .bind(user_id)
+    .execute(db)
+    .await;
     for id in &ids {
-        let _ = sqlx::query(&format!(
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} (user_id, {column}) VALUES ($1,$2) \
              ON CONFLICT DO NOTHING"
-        ))
+        )))
         .bind(user_id)
         .bind(id)
         .execute(db)
@@ -4469,6 +4474,7 @@ pub fn router_with_state(state: AppState) -> Router {
             axum::routing::post(user_acl_or_permissions),
         )
         .route("/health", get(health))
+        .route("/api/auth/state", get(auth_state))
         .route("/assets/logo.png", get(logo))
         .route("/assets/uPlot.iife.min.js", get(uplot_js))
         .route("/assets/uPlot.min.css", get(uplot_css))

@@ -139,11 +139,12 @@ below the plot). Real deployments render live poller data the same way.*
 devices ──SNMP/script──▶ bidara-poller ──▶ metric_samples (hypertable)
                                               │ continuous aggregates
                                               ▼ 5m / 1h / 1d
-browser ◀── bidara-server (Axum) ◀── PostgreSQL + TimescaleDB
-              ├─ dashboard / graphs / monitor / topology
-              ├─ router backup scheduler + engine
-              ├─ Telegram bot daemon + alerts
-              └─ capacity evaluator + reports
+browser ◀── bidara-frontend (nginx) ◀── bidara-server (Axum backend)
+              │  static assets + login    ├─ dashboard / graphs / monitor
+              │  page, proxy /api/*       ├─ router backup scheduler
+              └─ single LAN entry point   ├─ Telegram bot + alerts
+                                          └─ capacity evaluator + reports
+                                  ◀── PostgreSQL + TimescaleDB
 bidara-import ──▶ metadata (one-shot, from legacy Cacti DB)
 ```
 
@@ -153,7 +154,20 @@ Cargo workspace:
 |---|---|
 | `bidara-core` | Domain model, rate/wrap math, menu parity, plugin base |
 | `bidara-db` | SQL migrations (applied automatically at startup) |
-| `bidara-server` | Axum dashboard, graph API, export PNG, auth/RBAC, backup, Telegram, reports |
+| `bidara-server` | Axum backend: dashboard pages, graph API, export PNG, auth/RBAC, backup, Telegram, reports |
+| `frontend/` | Separate nginx service: static assets + login page, reverse proxy to backend |
+
+**Frontend stack: no React, no Node, no build step.** Pages are
+server-rendered HTML from Rust (Axum) with vanilla JS and a vendored
+[uPlot](https://github.com/leeoniya/uPlot) 1.6.32 for graphs; CSS is
+hand-written, fonts are system fonts, and every asset is self-hosted
+(no CDN). Frontend and backend are separate services: if the frontend
+is down, backend + poller keep collecting; if the backend is down,
+the frontend still serves the login page with a clear error, and the
+poller keeps running. The backend port is not reachable from the LAN
+— the frontend is the only entry point. Authenticated pages are still
+server-rendered by the backend and proxied; static assets and the
+login page are served directly by the frontend.
 | `bidara-poller` | 60 s poller (SNMP + native script inputs) |
 | `bidara-import` | One-shot legacy Cacti metadata importer |
 
@@ -185,9 +199,11 @@ docker compose --profile poller up -d   # start the poller
 ```
 
 - Dashboard: `http://<BIDARA_BIND_IP>:8383/` (bind LAN only, not public).
-- Services: `db` (TimescaleDB pg16, volume `bidara-db`, host port
-  `127.0.0.1:5432`), `server` (dashboard), `poller` (profile
-  `poller`), `import` (profile `import`, one-shot).
+- Services: `frontend` (nginx, dashboard entry point on 8383),
+  `server` (Axum backend, internal compose network only, no host
+  port), `db` (TimescaleDB pg16, volume `bidara-db`, host port
+  `127.0.0.1:5432`), `poller` (profile `poller`), `import`
+  (profile `import`, one-shot).
 - Server data (bootstrap token, router backups, `topology.json`)
   lives in the `bidara-data` volume at `/var/lib/bidara`.
 - Migrations run automatically when the server/importer starts.
@@ -225,7 +241,11 @@ sudo systemctl enable --now bidara-poller
 Binaries land in `/usr/local/bin/bidara-*`, units in
 `deploy/native/bidara-{server,poller}.service`, env in
 `/etc/bidara/bidara.env` (640 root:bidara), data in `/var/lib/bidara`.
-First-run setup is the same bootstrap-token flow as above.
+The frontend is a separate nginx service: static files in
+`/usr/share/bidara-frontend`, config
+`/etc/nginx/conf.d/bidara.conf` (listens 8383, proxies to the backend
+on `127.0.0.1:8180`); install nginx first, or copy the config
+manually. First-run setup is the same bootstrap-token flow as above.
 
 ## Migrating from Cacti 0.8.8h
 
@@ -251,7 +271,7 @@ services are configured by environment variables:
 |---|---|---|
 | `DATABASE_URL` | server/poller/import | PostgreSQL connection string |
 | `CACTI_DATABASE_URL` | import | Legacy Cacti MariaDB (one-shot, then remove) |
-| `BIDARA_LISTEN` | server | Listen address, e.g. `127.0.0.1:8383` native |
+| `BIDARA_LISTEN` | server | Backend listen address, e.g. `127.0.0.1:8180` native (frontend proxies to it) |
 | `BIDARA_BIND_IP` / `BIDARA_PORT` | compose | Dashboard bind IP / host port (8383) |
 | `BIDARA_DB_PASSWORD` / `BIDARA_DB_PORT` | compose | Database password / host port (5432, loopback) |
 | `BIDARA_SECRET_KEY` | server | At-rest encryption key for backup credentials + Telegram token (`openssl rand -hex 32`) |
@@ -285,6 +305,9 @@ services are configured by environment variables:
 
 ## Security notes
 
+- Dependencies are audited with `cargo audit` (RustSec); the vendored
+  uPlot is kept on a CVE-fixed release. Frontend sends CSP,
+  `X-Content-Type-Options: nosniff`, and frame-deny headers.
 - Default deny RBAC; server-side enforcement on pages, APIs, exports,
   reports, and the Telegram bot.
 - Backup credentials and the Telegram bot token are encrypted at rest

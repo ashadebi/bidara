@@ -19,7 +19,9 @@ pub async fn migrate(pool: &sqlx::postgres::PgPool) -> Result<Vec<&'static str>,
                 .await?;
         if done.is_none() {
             // raw_sql: file migrasi berisi banyak statement + BEGIN/COMMIT
-            sqlx::raw_sql(sql).execute(pool).await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe((*sql).to_owned()))
+                .execute(pool)
+                .await?;
             sqlx::query("INSERT INTO schema_migrations(name) VALUES($1)")
                 .bind(name)
                 .execute(pool)

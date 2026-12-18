@@ -219,16 +219,11 @@ html[data-theme="dark"] .u-legend,html[data-theme="dark"] .u-axis{color:var(--in
              radial-gradient(800px 460px at 95% 0%,rgba(74,222,128,.28),transparent 55%),
              linear-gradient(160deg,var(--navy) 0%,var(--navy-2) 45%,var(--blue) 100%)}
 .landing-main{flex:1;display:flex;align-items:center;justify-content:center;padding:28px 16px}
-.landing-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:26px;max-width:1080px;width:100%;align-items:center}
-.landing-hero{color:#fff}
-.landing-hero .logo-badge{width:104px;height:104px;object-fit:contain;background:rgba(255,255,255,.96);
+.login-wrap{width:100%;max-width:420px;text-align:center}
+.login-wrap .logo-badge{width:96px;height:96px;object-fit:contain;background:rgba(255,255,255,.96);
   border-radius:24px;padding:10px;box-shadow:var(--shadow-lg)}
-.landing-hero h1{font-size:44px;margin:16px 0 4px;font-weight:800;letter-spacing:-.02em;color:#fff}
-.landing-hero .tagline{font-size:16.5px;color:#cfe4fb;max-width:520px;margin:0 0 20px}
-.feature-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;max-width:560px}
-.feature{background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.18);border-radius:12px;
-  padding:11px 13px;color:#eaf3fe;font-size:13px}
-.feature b{display:block;color:#fff;font-size:13.5px;margin-bottom:1px}
+.login-wrap h1{font-size:40px;margin:14px 0 18px;font-weight:800;letter-spacing:-.02em;color:#fff}
+.login-wrap .login-card{text-align:left}
 .login-card{background:var(--card);border-radius:18px;box-shadow:var(--shadow-lg);padding:26px 26px 20px}
 .login-card h2{margin:0 0 2px;font-size:21px}
 .login-card .sub{color:var(--ink-2);font-size:13px;margin:0 0 16px}
@@ -253,9 +248,7 @@ html[data-theme="dark"] .u-legend,html[data-theme="dark"] .u-axis{color:var(--in
   main{padding:14px 12px 8px}
   form label{width:100%;text-align:left}
   .tree{width:100%;margin:0 0 12px}
-  .landing-grid{grid-template-columns:1fr}
-  .landing-hero h1{font-size:34px}
-  .feature-grid{grid-template-columns:1fr}
+  .login-wrap h1{font-size:34px}
   .tabs{margin-left:0}
   .tab{padding:8px 13px}
 }
