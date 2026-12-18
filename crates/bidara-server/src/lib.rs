@@ -145,123 +145,36 @@ async fn menu_api(Extension(user): Extension<Option<CurrentUser>>) -> Json<Vec<s
 
 // ---------- Shell / theme persis tab Cacti ----------
 
-const CSS: &str = "\
-body,table,tr,td{font-family:Verdana,Arial,Helvetica,sans-serif;font-size:10px}\
-body{margin:0;background:#ffffff;color:#333333}\
-a{color:#0000cc;text-decoration:none}a:hover{text-decoration:underline;color:#333333}\
-.pageHead{background:#ffffff;padding:4px 8px 0;display:flex;align-items:flex-end;gap:12px}\
-.pageHead img{height:40px}\
-.tabs{display:flex;gap:3px;align-items:flex-end}\
-.tab{background:#00438c;color:#fff;padding:5px 18px;font-weight:bold;border-radius:8px 8px 0 0;font-size:11px}\
-.tab.active{background:#d94f04}\
-.breadcrumb{background:#e8e8e8;border-top:2px solid #00438c;border-bottom:1px solid #aaaaaa;\
-padding:3px 8px;display:flex;justify-content:space-between}\
-.layout{display:flex}nav{width:185px;background:#ffffff;border-right:#aaaaaa 1px solid;\
-padding:6px 0;min-height:calc(100vh - 80px);flex:none}\
-nav h3{margin:10px 0 0;font-size:10px;background:#9A9A9A;color:#fff;font-weight:bold;padding:3px 6px}\
-nav a{display:block;padding:2px 6px;border-bottom:1px solid #eeeeee;font-size:11px}\
-nav a:hover{background:#E7E9F2}\
-main{padding:8px 10px;flex:1;min-width:0}\
-h1{font-size:13px;color:#00438c;margin:2px 0 8px}\
-h2{font-size:11px;color:#00438c;margin:14px 0 4px}\
-table.data{border-collapse:collapse;width:100%}\
-table.data th{background:#00438C;color:#fff;text-align:left;padding:4px;font-weight:bold}\
-table.data tr:nth-child(odd){background:#ffffff}\
-table.data tr:nth-child(even){background:#F5F5F5}\
-table.data td{padding:3px 4px;border-bottom:1px solid #e5e5e5}\
-.filterbar{background:#B7C9D6;padding:5px 8px;margin-bottom:6px;display:flex;gap:10px;flex-wrap:wrap;align-items:center}\
-.pagination{background:#E7E9F2;padding:3px 8px;margin:4px 0}\
-.addlink{float:right;font-weight:bold}\
-.bulkbar{margin-top:6px;background:#F5F5F5;padding:5px 8px}\
-.status-up{color:green;font-weight:bold}.status-down{color:red;font-weight:bold}\
-.status-recovering{color:#cc6600;font-weight:bold}.status-disabled{color:#888888}\
-.status-unknown{color:#666666}\
-.cardgrid{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}\
-.hostcard{border:1px solid #aaaaaa;padding:6px;background:#F5F5F5}\
-.hostcard.down{background:#f8d7d7}.hostcard.recovering{background:#fdeeda}\
-.legend span{padding:2px 10px;margin-right:6px;border:1px solid #aaaaaa}\
-.settabs{margin-bottom:8px}.settabs a{padding:3px 10px;background:#E7E9F2;border:1px solid #aaaaaa;margin-right:2px}\
-.settabs a.active{background:#00438C;color:#fff;font-weight:bold}\
-form .row{display:flex;gap:8px;margin:4px 0;align-items:flex-start}\
-form label{width:220px;text-align:right;padding-top:2px}\
-input,select,textarea{font-family:Verdana,sans-serif;font-size:10px}\
-.notice{background:#E7E9F2;border:1px solid #6d88ad;padding:8px;margin:8px 0}\
-.error{background:#f8d7d7;border:1px solid #cc0000;padding:8px;margin:8px 0}\
-pre.diff{background:#F5F5F5;padding:8px;overflow:auto;max-height:500px}\
-.graphgrid{display:grid;grid-template-columns:1fr 1fr;gap:14px;background:#f4f7fb;\
-padding:14px;border-radius:16px}\
-.graphcard{min-width:0}\
-.tree{width:230px;flex:none;border-right:1px solid #aaaaaa;padding-right:8px}\
-.tree a{display:block;padding:2px 4px}.tree a:hover{background:#E7E9F2}\
-@keyframes blinkred{0%,100%{fill:#ef4444;opacity:1}50%{fill:#7f1d1d;opacity:.35}}\
-@keyframes pulseyellow{0%,100%{fill:#facc15;opacity:1}50%{fill:#a16207;opacity:.55}}\
-@keyframes cardblink{0%,100%{background:#f8d7d7}50%{background:#ef4444;color:#ffffff}}\
-.node-down{animation:blinkred 1s step-start infinite;stroke:#ffffff;stroke-width:3}\
-.node-recovering{animation:pulseyellow 2.4s ease-in-out infinite;stroke:#ffffff;stroke-width:3}\
-.node-up{stroke:#22c55e;stroke-width:3}\
-.hostcard.down{animation:cardblink 1.6s step-start infinite}\
-.hostcard.down a{color:inherit}\
-.alertbar{background:#E7E9F2;border:1px solid #6d88ad;padding:6px 8px;margin:6px 0;\
-display:flex;gap:10px;align-items:center;flex-wrap:wrap}\
-.alertbar .downcount{font-weight:bold;color:#cc0000}\
-.bg-card{background:#ffffff;border:1px solid #dbe4f0;border-radius:16px;\
-box-shadow:0 1px 3px rgba(15,42,80,.06);padding:18px 20px 12px;margin:0 0 14px;\
-font-family:Inter,system-ui,'Segoe UI',Roboto,Arial,sans-serif;color:#0f2a50}\
-.bg-card.compact{padding:12px 14px 8px;margin:0}\
-.bg-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}\
-.bg-title{font-size:17px;font-weight:700;color:#0f2a50;line-height:1.25}\
-.bg-card.compact .bg-title{font-size:13px}\
-.bg-title a{color:#0f2a50}\
-.bg-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}\
-.bg-range{display:inline-flex;border:1px solid #dbe4f0;border-radius:999px;overflow:hidden;background:#fff}\
-.bg-range button{border:0;background:#fff;color:#64748b;font:inherit;font-size:12px;\
-padding:5px 11px;cursor:pointer}\
-.bg-range button:hover{background:#eef4fb}\
-.bg-range button.active{background:#2563eb;color:#fff;font-weight:600}\
-.bg-btn{border:1px solid #dbe4f0;border-radius:999px;padding:5px 11px;font-size:12px;\
-color:#2563eb;background:#fff}\
-.bg-btn:hover{background:#eef4fb;text-decoration:none}\
-.bg-legend{display:flex;flex-wrap:wrap;gap:4px 18px;margin:8px 0 2px;font-size:12.5px;color:#334155}\
-.bg-card.compact .bg-legend{font-size:11px;gap:2px 10px;margin:6px 0 2px}\
-.bg-leg-marker{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:6px;\
-vertical-align:-1px}\
-.bg-leg-name{font-weight:600;color:#0f2a50}\
-.bg-leg-label{color:#94a3b8}\
-.bg-legend b{color:#1e293b}\
-.bg-hint{color:#94a3b8;font-size:11px;margin:8px 0 4px}\
-.bg-card.compact .bg-hint{display:none}\
-.bg-card.compact .bg-btn:not(.bg-export){display:none}\
-.bg-card.compact .bg-range button{padding:3px 8px;font-size:11px}\
-.bg-plot{position:relative}\
-.bg-empty{display:none;border:1px dashed #cbd5e1;border-radius:12px;background:#f8fafc;\
-padding:28px;text-align:center;color:#64748b;font-size:12px}\
-.bg-peak{position:absolute;display:none;background:#16a34a;color:#fff;font-weight:700;\
-font-size:12px;padding:3px 10px;border-radius:999px;white-space:nowrap;pointer-events:none;\
-box-shadow:0 2px 6px rgba(249,115,22,.35);z-index:5}\
-.bg-peak::after{content:'';position:absolute;left:var(--stem-x,50%);top:100%;width:2px;height:12px;\
-background:var(--peak-color,#16a34a);transform:translateX(-1px)}\
-.bg-tooltip{position:absolute;display:none;background:#fff;border:1px solid #e2e8f0;\
-border-radius:10px;box-shadow:0 6px 18px rgba(15,42,80,.14);padding:8px 11px;z-index:6;\
-pointer-events:none;font-size:12px;white-space:nowrap}\
-.bg-tip-head{font-weight:700;color:#0f2a50;margin-bottom:3px}\
-.bg-tip-row{font-weight:600}\
-.watchform{border:1px solid #dbe4f0;border-radius:12px;padding:8px 12px;margin:8px 0;background:#f8fafc}\
-.watchform summary{cursor:pointer;font-size:11px;color:#0f2a50}\
-.bg-card .u-cursor-x{border-right:1px dashed #94a3b8}\
-.bg-card .u-select{background:rgba(37,99,235,.12)}\
-.u-axis{font-family:Inter,system-ui,sans-serif;font-size:11px}\
-";
+const CSS: &str = include_str!("../../../assets/bidara.css");
+
+const THEME_JS: &str = "<script>(function(){try{var t=localStorage.getItem('bidara-theme');\
+if(t)document.documentElement.dataset.theme=t;\
+if(localStorage.getItem('bidara-side')==='collapsed')document.body.classList.add('side-collapsed');}catch(e){}})();\
+function bidaraTheme(){var d=document.documentElement;\
+var t=d.dataset.theme==='dark'?'light':'dark';d.dataset.theme=t;\
+try{localStorage.setItem('bidara-theme',t)}catch(e){}}\
+function bidaraSide(){if(window.innerWidth<=860){document.body.classList.toggle('side-open');return;}\
+var c=document.body.classList.toggle('side-collapsed');\
+try{localStorage.setItem('bidara-side',c?'collapsed':'open')}catch(e){}}\
+document.addEventListener('DOMContentLoaded',function(){\
+var p=location.pathname;document.querySelectorAll('.menu a').forEach(function(a){\
+if(a.getAttribute('href')===p)a.classList.add('active');});});</script>";
 
 fn shell(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> String {
     let mut html = String::new();
     let _ = write!(
         html,
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>Bidara — {}</title>\
          <link rel=\"icon\" type=\"image/png\" href=\"/assets/favicon.png\">\
          <style>{CSS}</style></head><body>\
-         <div class=\"pageHead\"><img src=\"/assets/logo.png\" alt=\"Bidara\">\
-         <div class=\"tabs\">",
+         <header class=\"topbar\"><div class=\"topbar-in\">\
+         <button class=\"burger\" onclick=\"bidaraSide()\" aria-label=\"Menu\">&#9776;</button>\
+         <a class=\"brand\" href=\"/\"><img src=\"/assets/logo.png\" alt=\"Bidara\">\
+         <span><span class=\"name\">Bidara</span>\
+         <div class=\"brand-tag\">Network Monitoring</div></span></a>\
+         <nav class=\"tabs\">",
         esc(title)
     );
     for (name, route, perm) in [
@@ -278,9 +191,14 @@ fn shell(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> Stri
         let class = if tab == name { "tab active" } else { "tab" };
         let _ = write!(html, "<a class=\"{class}\" href=\"{route}\">{name}</a>");
     }
-    html.push_str("</div></div><div class=\"breadcrumb\"><span>");
-    let _ = write!(html, "Bidara &gt; {}", esc(title));
-    html.push_str("</span><span>");
+    html.push_str(
+        "</nav><div class=\"top-right\">\
+         <button class=\"pill-btn\" onclick=\"bidaraTheme()\" title=\"Toggle light/dark\">&#9790; Theme</button>\
+         </div></div></header>\
+         <div class=\"crumbbar\"><div class=\"crumbbar-in\"><span>",
+    );
+    let _ = write!(html, "Bidara &gt; <b>{}</b>", esc(title));
+    html.push_str("</span><span class=\"who\">");
     match user {
         Some(u) => {
             let _ = write!(
@@ -292,7 +210,13 @@ fn shell(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> Stri
         }
         None => html.push_str("<a href=\"/login\">Login</a>"),
     }
-    html.push_str("</span></div><div class=\"layout\"><nav>");
+    html.push_str(
+        "</span></div></div><div class=\"layout\">\
+         <aside class=\"sidebar\"><div class=\"side-card\">\
+         <div class=\"side-head\"><span>Menu</span>\
+         <button onclick=\"bidaraSide()\" aria-label=\"Collapse sidebar\">&#171;</button></div>\
+         <nav class=\"menu\">",
+    );
     let mut current_section = "";
     for item in bidara_core::MENU {
         if let Some(u) = user {
@@ -308,15 +232,16 @@ fn shell(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> Stri
         }
         let _ = write!(
             html,
-            "<a href=\"{}\" title=\"replaces {}\">{}</a>",
+            "<a href=\"{}\" title=\"replaces {}\"><span class=\"dot\"></span>{}</a>",
             item.route, item.legacy_file, item.title
         );
     }
     let _ = write!(
         html,
-        "</nav><main>{body}<p style=\"color:#94a3b8;font-size:10px;margin-top:18px\">\
-         Bidara — inspired by Cacti 0.8.8h (open-source, GPL). Rust + \
-         PostgreSQL/TimescaleDB, no RRD.</p></main></div></body></html>"
+        "</nav></div></aside><main>{body}</main></div>\
+         <footer class=\"footer\"><span>Bidara — inspired by Cacti 0.8.8h \
+         (open-source, GPL). Rust + PostgreSQL/TimescaleDB, no RRD.</span></footer>\
+         {THEME_JS}</body></html>"
     );
     html
 }
@@ -339,37 +264,51 @@ pub fn dashboard_html() -> String {
 #[must_use]
 pub fn dashboard_html_counts(counts: Option<Counts>, user: Option<&CurrentUser>) -> String {
     let mut body = String::from(
-        "<div style=\"float:right;text-align:right\"><b>Version 0.1.0</b><br>\
-         Cacti 0.8.8h replacement</div>\
-         <h1>Console</h1>\
+        "<h1>Console</h1>\
          <p>Welcome to <b>Bidara</b> — network monitoring replacing \
          Cacti 0.8.8h, Rust + PostgreSQL/TimescaleDB backend (no RRD), \
-         uPlot graphs, real poller every 60 seconds.</p>\
-         <p>Getting started:</p><ul>\
-         <li>Create graphs for your devices (<a href=\"/graphs/new\">New Graphs</a>)</li>\
-         <li>View existing graphs (<a href=\"/graphs\">graphs tab</a>)</li>\
-         <li>Manage devices &amp; router backups (<a href=\"/admin/devices\">Devices</a>)</li></ul>",
+         modern graphs, real poller every 60 seconds. \
+         <span style=\"color:var(--ink-3)\">Version 0.1.0</span></p>",
     );
     match counts {
         Some(c) => {
+            let down_class = if c.devices_down > 0 { "bad" } else { "good" };
             let _ = write!(
                 body,
-                "<table class=\"data\"><tr><th>Entity</th><th>Count</th></tr>\
+                "<div class=\"kpis\">\
+                 <div class=\"kpi\"><div class=\"k-label\">Devices</div>\
+                 <div class=\"k-value\">{}</div><div class=\"k-sub\">\
+                 <a href=\"/admin/devices\">manage devices</a></div></div>\
+                 <div class=\"kpi good\"><div class=\"k-label\">Up</div>\
+                 <div class=\"k-value\">{}</div><div class=\"k-sub\">\
+                 <a href=\"/admin/monitor\">open monitor</a></div></div>\
+                 <div class=\"kpi {down_class}\"><div class=\"k-label\">Down</div>\
+                 <div class=\"k-value\">{}</div><div class=\"k-sub\">\
+                 <a href=\"/topology\">open topology</a></div></div>\
+                 <div class=\"kpi\"><div class=\"k-label\">Graphs</div>\
+                 <div class=\"k-value\">{}</div><div class=\"k-sub\">{} graph items</div></div>\
+                 <div class=\"kpi\"><div class=\"k-label\">Poller Items</div>\
+                 <div class=\"k-value\">{}</div><div class=\"k-sub\">60s cycle</div></div>\
+                 <div class=\"kpi\"><div class=\"k-label\">Data Sources</div>\
+                 <div class=\"k-value\">{}</div><div class=\"k-sub\">{} series</div></div>\
+                 </div>\
+                 <div class=\"panel\"><h2 style=\"margin-top:0\">Getting started</h2><ul>\
+                 <li>Create graphs for your devices (<a href=\"/graphs/new\">New Graphs</a>)</li>\
+                 <li>View existing graphs (<a href=\"/graphs\">graphs tab</a>)</li>\
+                 <li>Manage devices &amp; router backups (<a href=\"/admin/devices\">Devices</a>)</li>\
+                 <li>Capacity reports for upstream links (<a href=\"/admin/reports\">Reports</a>)</li></ul>\
+                 <table class=\"data\"><tr><th>Entity</th><th>Count</th></tr>\
                  <tr><td><a href=\"/admin/devices\">Devices</a></td><td>{} (up {}, down {})</td></tr>\
-                 <tr><td>Data Sources</td><td>{}</td></tr>\
-                 <tr><td>Series (DS)</td><td>{}</td></tr>\
-                 <tr><td>Graphs</td><td>{}</td></tr>\
-                 <tr><td>Graph Items</td><td>{}</td></tr>\
-                 <tr><td>Poller Items</td><td>{}</td></tr>\
                  <tr><td>Graph Trees</td><td>{}</td></tr>\
-                 <tr><td>Users</td><td>{}</td></tr></table>",
-                c.devices, c.devices_up, c.devices_down, c.data_sources, c.series,
-                c.graphs, c.graph_items, c.poller_items, c.trees, c.users
+                 <tr><td>Users</td><td>{}</td></tr></table></div>",
+                c.devices, c.devices_up, c.devices_down, c.graphs, c.graph_items,
+                c.poller_items, c.data_sources, c.series,
+                c.devices, c.devices_up, c.devices_down, c.trees, c.users
             );
         }
         None => body.push_str(
-            "<p>Database not connected (DATABASE_URL empty) — skeleton, \
-             Cacti 0.8.8h menu parity.</p>",
+            "<div class=\"notice\">Database not connected (DATABASE_URL empty) — skeleton, \
+             Cacti 0.8.8h menu parity.</div>",
         ),
     }
     shell("Console", "console", user, &body)
@@ -433,40 +372,70 @@ async fn login_page(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
-    let mut body = String::new();
+    let mut card = String::from("<h2>Sign in</h2><p class=\"sub\">Welcome back to Bidara.</p>");
     if let Some(err) = params.get("error") {
-        let _ = write!(body, "<div class=\"error\">{}</div>", esc(err));
+        let _ = write!(card, "<div class=\"error\">{}</div>", esc(err));
     }
     if let Some(db) = &state.db {
         if admin_needs_setup(db).await {
             auth::ensure_bootstrap_token();
-            body.push_str(
-                "<div class=\"notice\"><b>Initial setup:</b> the admin has no password yet. \
-                 Read the bootstrap token from the <code>bootstrap-token.txt</code> file in the \
-                 server data directory (mode 600), then set the admin password below. \
-                 This form is disabled automatically once the admin has a password.</div>\
+            card.push_str(
+                "<div class=\"setup-box\"><h3>Initial setup</h3>\
+                 <p style=\"font-size:13px;color:var(--ink-2);margin:0 0 8px\">\
+                 The admin has no password yet. Read the bootstrap token from the \
+                 <code>bootstrap-token.txt</code> file in the server data directory \
+                 (mode 600), then set the admin password below. This form is \
+                 disabled automatically once the admin has a password.</p>\
                  <form method=\"post\" action=\"/setup\">\
                  <div class=\"row\"><label>Admin username</label>\
-                 <input name=\"username\" value=\"admin\"></div>\
+                 <input name=\"username\" value=\"admin\" autocomplete=\"username\"></div>\
                  <div class=\"row\"><label>Bootstrap token</label>\
-                 <input name=\"token\" type=\"password\" size=\"40\"></div>\
+                 <input name=\"token\" type=\"password\" autocomplete=\"off\"></div>\
                  <div class=\"row\"><label>New password</label>\
-                 <input name=\"password\" type=\"password\"></div>\
-                 <div class=\"row\"><label></label>\
-                 <input type=\"submit\" value=\"Set Admin Password\"></div></form><hr>",
+                 <input name=\"password\" type=\"password\" autocomplete=\"new-password\"></div>\
+                 <input type=\"submit\" value=\"Set Admin Password\"></form></div>",
             );
         }
     }
-    body.push_str(
+    card.push_str(
         "<form method=\"post\" action=\"/login\">\
-         <div class=\"row\"><label>Username</label><input name=\"username\"></div>\
+         <div class=\"row\"><label>Username</label>\
+         <input name=\"username\" autocomplete=\"username\" autofocus></div>\
          <div class=\"row\"><label>Password</label>\
-         <input name=\"password\" type=\"password\"></div>\
-         <div class=\"row\"><label></label><input type=\"submit\" value=\"Login\"></div></form>\
-         <p>Imported Cacti users must reset their password (old MD5 hashes were not imported) — \
-         ask an admin to set an initial password in User Management.</p>",
+         <input name=\"password\" type=\"password\" autocomplete=\"current-password\"></div>\
+         <input type=\"submit\" value=\"Login\"></form>\
+         <p class=\"fine\">Imported Cacti users must reset their password \
+         (old MD5 hashes were not imported) — ask an admin to set an initial \
+         password in User Management.</p>",
     );
-    page("Login", "console", None, &body)
+    Html(format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Bidara — Login</title>\
+         <link rel=\"icon\" type=\"image/png\" href=\"/assets/favicon.png\">\
+         <style>{CSS}</style></head><body>\
+         <div class=\"landing\">\
+         <button class=\"pill-btn\" onclick=\"bidaraTheme()\" title=\"Toggle light/dark\">&#9790; Theme</button>\
+         <div class=\"landing-main\"><div class=\"landing-grid\">\
+         <section class=\"landing-hero\">\
+         <img class=\"logo-badge\" src=\"/assets/logo.png\" alt=\"Bidara\">\
+         <h1>Bidara</h1>\
+         <p class=\"tagline\">Network monitoring, rebuilt in Rust — the familiar \
+         Cacti workflow with a modern graph engine and no RRD.</p>\
+         <div class=\"feature-grid\">\
+         <div class=\"feature\"><b>Real poller</b>SNMP + native scripts every 60 seconds</div>\
+         <div class=\"feature\"><b>Modern graphs</b>Gradient traffic charts, PNG export for reports</div>\
+         <div class=\"feature\"><b>Monitor &amp; topology</b>Live status, down alerts with sound</div>\
+         <div class=\"feature\"><b>Router backup</b>MikroTik, BSDRP, Linux &amp; FreeBSD configs</div>\
+         <div class=\"feature\"><b>Capacity reports</b>Upstream watchlist with 80% threshold alerts</div>\
+         <div class=\"feature\"><b>Telegram bot</b>Menus, alerts and reports to group or chat</div>\
+         </div></section>\
+         <section class=\"login-card\">{card}</section>\
+         </div></div>\
+         <footer class=\"landing-foot\">Bidara — inspired by Cacti 0.8.8h \
+         (open-source, GPL). Rust + PostgreSQL/TimescaleDB, no RRD.</footer>\
+         </div>{THEME_JS}</body></html>"
+    ))
 }
 
 async fn login_submit(
