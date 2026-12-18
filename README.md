@@ -62,6 +62,16 @@ below the plot). Real deployments render live poller data the same way.*
   `assets/topology.example.json`), live status from Monitor —
   **down nodes blink red with an audible alert** (Enable Sound / Mute
   controls), recovering blinks yellow, click a node to open its graphs.
+- **Interactive topology**: drag routers to rearrange (positions
+  auto-save to the database and are written back to the canonical
+  JSON; Reset layout restores it), wheel/pinch zoom, pan, fit and a
+  minimap. **Clicking a link opens a pop-up with the facing-interface
+  traffic graphs** — side A's interface toward B and side B's toward
+  A — auto-suggested from graph titles with a confidence score, and
+  assignable per link end by Admin/Support (`topology.edit`); clients
+  view only their ACL devices.
+- Sidebar menu has an explicit **☰ Hide menu / Show menu** button in
+  the header on every page (state persists; content widens).
 
 ### User management, RBAC & ACL
 - Argon2id passwords, hashed session tokens, audit log.

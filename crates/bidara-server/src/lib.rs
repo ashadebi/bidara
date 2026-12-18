@@ -26,6 +26,7 @@ pub mod graph;
 pub mod reports;
 pub mod secrets;
 pub mod telegram;
+pub mod topology;
 pub mod trees;
 
 use auth::CurrentUser;
@@ -161,17 +162,8 @@ async fn menu_api(Extension(user): Extension<Option<CurrentUser>>) -> Json<Vec<s
 const CSS: &str = include_str!("../../../assets/bidara.css");
 
 const THEME_JS: &str = "<script>(function(){try{var t=localStorage.getItem('bidara-theme');\
-if(t)document.documentElement.dataset.theme=t;\
-if(localStorage.getItem('bidara-side')==='collapsed')document.body.classList.add('side-collapsed');}catch(e){}})();\
-function bidaraTheme(){var d=document.documentElement;\
-var t=d.dataset.theme==='dark'?'light':'dark';d.dataset.theme=t;\
-try{localStorage.setItem('bidara-theme',t)}catch(e){}}\
-function bidaraSide(){if(window.innerWidth<=860){document.body.classList.toggle('side-open');return;}\
-var c=document.body.classList.toggle('side-collapsed');\
-try{localStorage.setItem('bidara-side',c?'collapsed':'open')}catch(e){}}\
-document.addEventListener('DOMContentLoaded',function(){\
-var p=location.pathname;document.querySelectorAll('.menu a').forEach(function(a){\
-if(a.getAttribute('href')===p)a.classList.add('active');});});</script>";
+if(t)document.documentElement.dataset.theme=t;}catch(e){}})();\
+function bidaraTheme(){var d=document.documentElement;var t=d.dataset.theme==='dark'?'light':'dark';d.dataset.theme=t;try{localStorage.setItem('bidara-theme',t)}catch(e){}}function bidaraSideLabel(){var hidden=window.innerWidth<=860?!document.body.classList.contains('side-open'):document.body.classList.contains('side-collapsed');var label=hidden?'Show menu':'Hide menu';document.querySelectorAll('.side-toggle-label').forEach(function(el){el.textContent=label;});document.querySelectorAll('.side-toggle').forEach(function(el){el.setAttribute('aria-expanded',hidden?'false':'true');el.title=label;});}function bidaraSide(){if(window.innerWidth<=860){document.body.classList.toggle('side-open');}else{var c=document.body.classList.toggle('side-collapsed');try{localStorage.setItem('bidara-side',c?'collapsed':'open')}catch(e){}}bidaraSideLabel();}document.addEventListener('DOMContentLoaded',function(){try{if(window.innerWidth>860&&localStorage.getItem('bidara-side')==='collapsed')document.body.classList.add('side-collapsed');}catch(e){}bidaraSideLabel();var p=location.pathname;document.querySelectorAll('.menu a').forEach(function(a){if(a.getAttribute('href')===p)a.classList.add('active');});});window.addEventListener('resize',bidaraSideLabel);</script>";
 
 fn shell(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> String {
     let mut html = String::new();
@@ -183,7 +175,7 @@ fn shell(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> Stri
          <link rel=\"icon\" type=\"image/png\" href=\"/assets/favicon.png\">\
          <style>{CSS}</style></head><body>\
          <header class=\"topbar\"><div class=\"topbar-in\">\
-         <button class=\"burger\" onclick=\"bidaraSide()\" aria-label=\"Menu\">&#9776;</button>\
+         <button type=\"button\" class=\"burger side-toggle\" onclick=\"bidaraSide()\" aria-label=\"Hide or show menu\" aria-expanded=\"true\" title=\"Hide menu\">&#9776; <span class=\"side-toggle-label\">Hide menu</span></button>\
          <a class=\"brand\" href=\"/\"><img src=\"/assets/logo.png\" alt=\"Bidara\">\
          <span><span class=\"name\">Bidara</span>\
          <div class=\"brand-tag\">Network Monitoring</div></span></a>\
@@ -227,7 +219,7 @@ fn shell(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> Stri
         "</span></div></div><div class=\"layout\">\
          <aside class=\"sidebar\"><div class=\"side-card\">\
          <div class=\"side-head\"><span>Menu</span>\
-         <button onclick=\"bidaraSide()\" aria-label=\"Collapse sidebar\">&#171;</button></div>\
+         <button type=\"button\" class=\"side-toggle\" onclick=\"bidaraSide()\" aria-label=\"Hide menu\" aria-expanded=\"true\" title=\"Hide menu\">&#171; <span class=\"side-toggle-label\">Hide menu</span></button></div>\
          <nav class=\"menu\">",
     );
     let mut current_section = "";
@@ -1197,7 +1189,7 @@ async fn device_new_submit(
 
 /// Kontrol suara alert (WebAudio) + status down. Browser memblokir
 /// autoplay: suara hanya bunyi setelah user klik Enable Sound.
-fn alert_controls_html() -> &'static str {
+pub(crate) fn alert_controls_html() -> &'static str {
     r##"<div class="alertbar" id="alertbar">
 <span id="alertdown">Checking status…</span>
 <button type="button" id="soundbtn">Enable Sound</button>
@@ -1263,7 +1255,7 @@ window.BidaraAlert = (function() {
 
 /// Status monitor per device dari poller + Advanced Ping terakhir.
 /// Dipakai halaman Monitor, API status, dan tab Topologi.
-async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<serde_json::Value> {
+pub(crate) async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<serde_json::Value> {
     let rows = sqlx::query(
         "SELECT d.id, d.description, d.hostname, d.status, d.disabled, \
                 count(pi.id) FILTER (WHERE pi.last_status='ok') AS items_ok, \
@@ -2344,168 +2336,6 @@ async fn topology_status_api(
     }
     Json(serde_json::json!({ "nodes": nodes })).into_response()
 }
-
-async fn topology_page(
-    State(state): State<AppState>,
-    Extension(user): Extension<Option<CurrentUser>>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Html<String> {
-    let topo: serde_json::Value =
-        serde_json::from_str(&topology_json()).unwrap_or(serde_json::Value::Null);
-    let nodes = topo["nodes"].as_array().cloned().unwrap_or_default();
-    let edges = topo["edges"].as_array().cloned().unwrap_or_default();
-    // Status live dari Monitor, difilter ACL user login.
-    let mut live: HashMap<String, (String, i64)> = HashMap::new();
-    if let Some(db) = &state.db {
-        for d in monitor_rows(db, &acl_of(&user)).await {
-            if let Some(host) = d["hostname"].as_str() {
-                live.insert(
-                    host.to_string(),
-                    (
-                        d["status"].as_str().unwrap_or("unknown").to_string(),
-                        d["id"].as_i64().unwrap_or(0),
-                    ),
-                );
-            }
-        }
-    }
-    // Simulasi node down untuk uji alert: hanya bila env mengizinkan
-    // (default mati di produksi).
-    let simulate_down = if std::env::var("BIDARA_ALLOW_SIMULATE").is_ok_and(|v| v == "1") {
-        params.get("simulate_down").cloned().unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let pos: HashMap<String, (f64, f64)> = nodes
-        .iter()
-        .map(|n| {
-            (
-                n["id"].as_str().unwrap_or("").to_owned(),
-                (
-                    n["x"].as_f64().unwrap_or(0.0),
-                    n["y"].as_f64().unwrap_or(0.0),
-                ),
-            )
-        })
-        .collect();
-    let mut svg = String::from(
-        "<svg viewBox=\"0 0 1000 700\" style=\"width:100%;background:#1e293b;border:1px solid #aaaaaa\">",
-    );
-    for e in &edges {
-        let (a, b) = (e["a"].as_str().unwrap_or(""), e["b"].as_str().unwrap_or(""));
-        if let (Some((x1, y1)), Some((x2, y2))) = (pos.get(a), pos.get(b)) {
-            let width = if e["confidence"].as_str() == Some("low") {
-                1
-            } else {
-                2
-            };
-            let dash = if e["confidence"].as_str() == Some("manual") {
-                " stroke-dasharray=\"5,4\""
-            } else {
-                ""
-            };
-            let _ = write!(
-                svg,
-                "<line x1=\"{x1}\" y1=\"{y1}\" x2=\"{x2}\" y2=\"{y2}\" \
-                 stroke=\"#64748b\" stroke-width=\"{width}\"{dash}/>"
-            );
-        }
-    }
-    for n in &nodes {
-        let ip = n["ip"].as_str().unwrap_or("");
-        let hostname = n["hostname"].as_str().unwrap_or("");
-        let x = n["x"].as_f64().unwrap_or(0.0);
-        let y = n["y"].as_f64().unwrap_or(0.0);
-        let base_color = match n["color"].as_str().unwrap_or("blue") {
-            "red" => "#ef4444",
-            "orange" => "#f97316",
-            _ => "#3b82f6",
-        };
-        let (status, device_id) =
-            if !simulate_down.is_empty() && (simulate_down == hostname || simulate_down == ip) {
-                ("down".to_string(), 0)
-            } else {
-                live.get(ip)
-                    .cloned()
-                    .unwrap_or_else(|| ("unknown".to_string(), 0))
-            };
-        let class = match status.as_str() {
-            "down" => "node-down",
-            "recovering" => "node-recovering",
-            "up" => "node-up",
-            _ => "",
-        };
-        let href = if device_id > 0 {
-            format!("/graphs?device_id={device_id}")
-        } else {
-            "/admin/monitor".to_string()
-        };
-        let _ = write!(
-            svg,
-            "<a href=\"{href}\"><circle class=\"toponode {class}\" data-ip=\"{ip}\" \
-             data-hostname=\"{}\" data-status=\"{status}\" cx=\"{x}\" cy=\"{y}\" r=\"9\" \
-             fill=\"{base_color}\"><title>{} ({ip}) status: {status}</title></circle>\
-             <text x=\"{x}\" y=\"{}\" fill=\"#e2e8f0\" font-size=\"9\" \
-             text-anchor=\"middle\">{}</text></a>",
-            esc(hostname),
-            esc(hostname),
-            y - 13.0,
-            esc(hostname)
-        );
-    }
-    svg.push_str("</svg>");
-    let sim_note = if simulate_down.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "<div class=\"error\">Simulation: node {} forced DOWN for alert testing.</div>",
-            esc(&simulate_down)
-        )
-    };
-    let body = format!(
-        "<p>Network topology — {} routers, {} links. Source: one canonical JSON \
-         on the server (<code>topology.json</code> in the data directory, see \
-         <code>assets/topology.example.json</code>). Node status is live from \
-         Monitor/poller and refreshes every 20 s without reload: \
-         <b>blinking red = DOWN</b>, blinking yellow = recovering, green ring = up. \
-         Click a node to open its device graphs.</p>{sim_note}{}{svg}\
-         <script>{}</script>",
-        nodes.len(),
-        edges.len(),
-        alert_controls_html(),
-        TOPOLOGY_JS
-    );
-    page("Topologi", "Topologi", user_of(&user), &body)
-}
-
-const TOPOLOGY_JS: &str = r##"
-async function refreshTopology() {
-  try {
-    const resp = await fetch("/api/topology/status");
-    if (!resp.ok) return;
-    const data = await resp.json();
-    let down = 0;
-    document.querySelectorAll(".toponode").forEach(c => {
-      const info = data.nodes[c.dataset.ip];
-      // Node simulasi (data-status down tanpa device) dipertahankan.
-      if (!info) {
-        if (c.dataset.status === "down") down++;
-        return;
-      }
-      c.dataset.status = info.status;
-      c.setAttribute("class", "toponode" + (info.status === "down" ? " node-down"
-        : info.status === "recovering" ? " node-recovering"
-        : info.status === "up" ? " node-up" : ""));
-      const t = c.querySelector("title");
-      if (t) t.textContent = c.dataset.hostname + " (" + c.dataset.ip + ") status: " + info.status;
-      if (info.status === "down") down++;
-    });
-    window.BidaraAlert.setDown(down, "nodes");
-  } catch (e) { /* keep last state */ }
-}
-refreshTopology();
-setInterval(refreshTopology, 20000);
-"##;
 
 async fn poller_page(
     State(state): State<AppState>,
@@ -4337,10 +4167,28 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/graphs", get(graphs_page))
         .route("/graphs/new", get(new_graphs_page))
         .route("/graphs/{id}", get(graph_page))
-        .route("/topology", get(topology_page))
+        .route("/topology", get(topology::topology_page))
         .route("/api/graphs/{id}/series", get(graph_series_api))
         .route("/api/graphs/{id}/export.png", get(graph_export_png))
         .route("/api/topology/status", get(topology_status_api))
+        .route("/api/topology/data", get(topology::topology_data_api))
+        .route(
+            "/api/topology/layout",
+            axum::routing::post(topology::topology_layout_save),
+        )
+        .route(
+            "/api/topology/layout/reset",
+            axum::routing::post(topology::topology_layout_reset),
+        )
+        .route("/api/topology/link", get(topology::topology_link_api))
+        .route(
+            "/api/topology/link/mapping",
+            axum::routing::post(topology::topology_link_mapping_save),
+        )
+        .route(
+            "/api/topology/graph-search",
+            get(topology::topology_graph_search_api),
+        )
         .route("/api/monitor/status", get(monitor_status_api))
         .route("/api/poller/status", get(poller_status_api))
         .route("/api/menu", get(menu_api))
@@ -4571,7 +4419,9 @@ mod tests {
         assert!(html.contains("Logged in as client-uji"));
         assert!(!html.contains("User Management"));
         assert!(!html.contains("Settings"));
-        assert!(!html.contains("Topologi"));
+        // Client boleh lihat Topologi (ACL-filtered), tanpa edit.
+        assert!(html.contains("Topologi"));
+        assert!(html.contains("Hide menu"));
         assert!(html.contains("Devices"));
     }
 
@@ -4580,7 +4430,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 11);
+        assert_eq!(h.migrations, 12);
     }
 
     #[test]

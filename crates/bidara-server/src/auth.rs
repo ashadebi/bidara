@@ -26,6 +26,7 @@ pub const PERMISSIONS: &[&str] = &[
     "graphs.view",
     "monitor.view",
     "topology.view",
+    "topology.edit",
     "new_graphs.view",
     "new_graphs.create",
     "graph_management.view",
@@ -83,6 +84,7 @@ pub fn role_default(role: &str, permission: &str) -> bool {
                 | "graphs.view"
                 | "monitor.view"
                 | "topology.view"
+                | "topology.edit"
                 | "graph_management.view"
                 | "graph_trees.view"
                 | "graph_trees.edit"
@@ -108,6 +110,7 @@ pub fn role_default(role: &str, permission: &str) -> bool {
             "console.view"
                 | "graphs.view"
                 | "monitor.view"
+                | "topology.view"
                 | "devices.view"
                 | "graph_trees.view"
                 | "realtime.view"
@@ -171,7 +174,11 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
             }
         }
         p if p.starts_with("/api/graphs/") => "graphs.view",
-        "/api/topology/status" => "topology.view",
+        "/api/topology/status"
+        | "/api/topology/data"
+        | "/api/topology/link"
+        | "/api/topology/graph-search" => "topology.view",
+        p if p.starts_with("/api/topology/") && post => "topology.edit",
         "/api/monitor/status" => "monitor.view",
         "/api/poller/status" => "poller.view",
         "/api/menu" => "console.view",
@@ -514,7 +521,9 @@ mod tests {
         assert!(!role_default("client", "reports.manage"));
         assert!(!role_default("client", "reports.send"));
         assert!(role_default("client", "graphs.view"));
-        assert!(!role_default("client", "topology.view"));
+        assert!(role_default("client", "topology.view"));
+        assert!(!role_default("client", "topology.edit"));
+        assert!(role_default("support", "topology.edit"));
         assert!(!role_default("client", "router_backups.view"));
         assert!(!role_default("ngawur", "console.view"));
         assert!(!role_default("admin", "permission.ngawur"));
