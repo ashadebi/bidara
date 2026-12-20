@@ -143,11 +143,41 @@ pub(crate) async fn device_community(db: &PgPool, id: i64) -> String {
     }
 }
 
+/// Bar Create Graphs di bagian bawah form Add/Edit Device.
+/// Device belum tersimpan (`None`): tombol nonaktif + keterangan
+/// "Save the device first". Device sudah tersimpan: tombol aktif
+/// mengarah ke discovery OID device itu. Tanpa permission
+/// `new_graphs.create` bar tidak ditampilkan sama sekali.
+fn create_graphs_bar(device_id: Option<i64>, can_create_graphs: bool) -> String {
+    if !can_create_graphs {
+        return String::new();
+    }
+    match device_id {
+        Some(id) => format!(
+            "<section class=\"create-graphs-bar\" aria-label=\"Create Graphs\">\
+             <div><h2>Create Graphs</h2>\
+             <p>Choose interfaces and system items (CPU, RAM, storage, …) \
+             discovered via SNMP for this host.</p></div>\
+             <a id=\"create-graphs-btn\" class=\"btn-create-graphs\" \
+             href=\"/admin/devices/{id}/create-graphs\">Create Graphs</a></section>"
+        ),
+        None => "<section class=\"create-graphs-bar\" aria-label=\"Create Graphs\">\
+             <div><h2>Create Graphs</h2>\
+             <p>Save the device first — Create Graphs becomes active here \
+             once this host is saved.</p></div>\
+             <button id=\"create-graphs-btn\" class=\"btn-create-graphs\" \
+             type=\"button\" disabled aria-disabled=\"true\" \
+             title=\"Save the device first\">Create Graphs</button></section>"
+            .to_string(),
+    }
+}
+
 fn device_form_html(
     dev: Option<&DeviceRow>,
     templates: &[(i64, String)],
     msg: &str,
     advanced_ping: bool,
+    can_create_graphs: bool,
 ) -> String {
     let d = dev.cloned().unwrap_or(DeviceRow {
         snmp_version: 2,
@@ -206,9 +236,7 @@ fn device_form_html(
             .to_string()
     } else {
         format!(
-            "<p>Router Backup config: <a href=\"/admin/devices/{}/backup\">open backup section</a> · \
-             <a href=\"/admin/devices/{}/create-graphs\">Create Graphs for this host</a></p>             <p><button type=\"submit\" formaction=\"/admin/devices/{}/duplicate\" formmethod=\"post\">Duplicate device</button>              <button type=\"submit\" formaction=\"/admin/devices/{}/toggle-disabled\" formmethod=\"post\">{}</button>              <a href=\"/admin/devices/{}/delete\">Delete device…</a></p>",
-            d.id,
+            "<p>Router Backup config: <a href=\"/admin/devices/{}/backup\">open backup section</a></p>             <p><button type=\"submit\" formaction=\"/admin/devices/{}/duplicate\" formmethod=\"post\">Duplicate device</button>              <button type=\"submit\" formaction=\"/admin/devices/{}/toggle-disabled\" formmethod=\"post\">{}</button>              <a href=\"/admin/devices/{}/delete\">Delete device…</a></p>",
             d.id,
             d.id,
             d.id,
@@ -216,6 +244,7 @@ fn device_form_html(
             d.id
         )
     };
+    let create_graphs = create_graphs_bar(dev.map(|v| v.id), can_create_graphs);
     format!(
         "{msg}\
         <form method=\"post\" action=\"{action}\" id=\"device-form\">\
@@ -298,6 +327,7 @@ fn device_form_html(
         {backup_section}\
         <div class=\"row\"><label></label><input type=\"submit\" value=\"Save\"> \
         <a href=\"/admin/devices\">Cancel</a></div></form>\
+        {create_graphs}\
         <script>{test_js}</script>",
         device_id = d.id,
         desc = esc(&d.description),
@@ -388,7 +418,13 @@ pub async fn device_new_page(
         "Devices (Add)",
         "console",
         user_of(&user),
-        &device_form_html(None, &tpl, "", false),
+        &device_form_html(
+            None,
+            &tpl,
+            "",
+            false,
+            user.as_ref().is_some_and(|u| u.can("new_graphs.create")),
+        ),
     )
 }
 
@@ -419,7 +455,13 @@ pub async fn device_edit_page(
         "Devices (Edit)",
         "console",
         user_of(&user),
-        &device_form_html(Some(&dev), &templates(db).await, &msg, has_ping),
+        &device_form_html(
+            Some(&dev),
+            &templates(db).await,
+            &msg,
+            has_ping,
+            user.as_ref().is_some_and(|u| u.can("new_graphs.create")),
+        ),
     )
     .into_response()
 }
@@ -581,7 +623,7 @@ pub async fn device_new_submit(
             )
             .await;
             Redirect::to(&format!(
-                "/admin/devices/{device_id}/create-graphs?msg=Device+created+-+choose+graphs+to+create"
+                "/admin/devices/{device_id}/edit?msg=Device+saved+-+Create+Graphs+is+now+active+below"
             ))
             .into_response()
         }
@@ -594,6 +636,7 @@ pub async fn device_new_submit(
                 &templates(db).await,
                 &format!("<div class=\"error\">{}</div>", esc(&e)),
                 false,
+                user.as_ref().is_some_and(|u| u.can("new_graphs.create")),
             ),
         )
         .into_response(),
@@ -2005,5 +2048,31 @@ pub fn acl_allows(user: &Option<CurrentUser>, device_id: i64) -> bool {
     match acl_of(user) {
         None => true,
         Some(ids) => ids.contains(&device_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_graphs_bar;
+
+    #[test]
+    fn create_graphs_disabled_before_save() {
+        let html = create_graphs_bar(None, true);
+        assert!(html.contains("disabled"));
+        assert!(html.contains("Save the device first"));
+        assert!(!html.contains("/create-graphs\""));
+    }
+
+    #[test]
+    fn create_graphs_active_after_save() {
+        let html = create_graphs_bar(Some(42), true);
+        assert!(html.contains("href=\"/admin/devices/42/create-graphs\""));
+        assert!(!html.contains("disabled"));
+    }
+
+    #[test]
+    fn create_graphs_hidden_without_permission() {
+        assert!(create_graphs_bar(Some(42), false).is_empty());
+        assert!(create_graphs_bar(None, false).is_empty());
     }
 }

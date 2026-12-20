@@ -352,7 +352,10 @@ services are configured by environment variables:
   **Test SNMP** (sysName/sysDescr/uptime) and **Test Ping** buttons.
   Devices support full CRUD: edit, duplicate (disabled copy),
   disable/enable, delete with impact confirmation, and bulk
-  disable/enable/delete. After saving, **Create Graphs** discovers
+  disable/enable/delete. The **Create Graphs** button at the bottom of
+  the Add/Edit Device form is disabled until the device is saved
+  ("Save the device first") and becomes active right after saving;
+  it discovers
   the host's real OIDs (interfaces with traffic + errors/discards,
   CPU, RAM/storage, load, processes/users, uptime, temperature)
   and creates the selected data sources/series/poller items/graphs

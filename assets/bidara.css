@@ -149,6 +149,17 @@ fieldset{border:1px solid var(--line);border-radius:var(--r);background:var(--ca
 legend{font-weight:700;padding:0 6px}
 .watchform{border:1px solid var(--line);border-radius:12px;padding:8px 12px;margin:8px 0;background:var(--card-2)}
 .watchform summary{cursor:pointer;font-size:13px;color:var(--ink);font-weight:600}
+.create-graphs-bar{display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap;
+  background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);
+  padding:14px 16px;margin:16px 0 8px}
+.create-graphs-bar h2{margin:0 0 4px}
+.create-graphs-bar p{margin:0;color:var(--ink-2);font-size:13px}
+.btn-create-graphs{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;
+  background:linear-gradient(90deg,var(--blue),var(--blue-2));color:#fff;border:0;border-radius:9px;
+  padding:11px 22px;min-height:42px;font-size:14px;font-weight:800;cursor:pointer;text-decoration:none}
+.btn-create-graphs:hover{filter:brightness(1.12);text-decoration:none}
+.btn-create-graphs:disabled{background:var(--card-2);color:var(--ink-3);border:1px solid var(--line);
+  cursor:not-allowed;filter:none;opacity:.75}
 
 /* Monitor / topology */
 .cardgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}
