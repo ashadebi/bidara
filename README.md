@@ -82,7 +82,26 @@ below the plot). Real deployments render live poller data the same way.*
   traffic graphs** — side A's interface toward B and side B's toward
   A — auto-suggested from graph titles with a confidence score, and
   assignable per link end by Admin/Support (`topology.edit`); clients
-  view only their ACL devices.
+  view only their ACL devices. **Hovering a link** shows a traffic
+  preview pop-up (mini 1-hour sparkline + current in/out for both
+  facing interfaces; on touch devices the first tap previews, the
+  second opens the full pop-up).
+- **Topology editor** (✎ Edit topology, `topology.edit`): add, edit
+  and delete routers and links as the network changes, with
+  searchable router/link lists and forms. Routers are picked from
+  **registered Devices first** (search hostname/IP with live
+  up/down status; hostname + IP fill in automatically and the node
+  stays linked to the device for Monitor status) — manual entry is
+  the fallback and can optionally register the router as a Device.
+  The link form lists each router's **SNMP interfaces** (live
+  ifTable/ifXTable walk with the stored community, cached 5 minutes
+  with a Refresh button, merged with polled traffic graphs and
+  current rates; unreachable SNMP falls back to poller data with a
+  note). Picking the facing interfaces stores them on the link and
+  automatically sets its traffic-graph mapping for hover/click.
+  Duplicate and self links are rejected, deletes warn about removed
+  links/mappings, and every change is audit-logged and written back
+  to the canonical JSON.
 - Sidebar menu has an explicit **☰ Hide menu / Show menu** button in
   the header on every page (state persists; content widens).
 

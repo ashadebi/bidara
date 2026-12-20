@@ -177,6 +177,9 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         "/api/topology/status"
         | "/api/topology/data"
         | "/api/topology/link"
+        | "/api/topology/link-preview"
+        | "/api/topology/device-search"
+        | "/api/topology/interfaces"
         | "/api/topology/graph-search" => "topology.view",
         p if p.starts_with("/api/topology/") && post => "topology.edit",
         "/api/monitor/status" => "monitor.view",

@@ -8,6 +8,7 @@ description = "Bidara web server (Axum): dashboard with Cacti-parity menus"
 [dependencies]
 bidara-core.workspace = true
 bidara-db.workspace = true
+bidara-poller.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -32,6 +32,8 @@ struct Node {
     region: String,
     /// Status verifikasi data Space: verified/manual/unverified.
     verify: String,
+    /// Device Bidara terkait (opsional, dari form editor).
+    device_id: Option<i64>,
     x: f64,
     y: f64,
 }
@@ -43,6 +45,11 @@ struct Edge {
     b: String,
     kind: String,
     confidence: String,
+    note: String,
+    interface_a: String,
+    interface_b: String,
+    ifindex_a: Option<i64>,
+    ifindex_b: Option<i64>,
 }
 
 fn parse_topology() -> (Vec<Node>, Vec<Edge>) {
@@ -59,6 +66,7 @@ fn parse_topology() -> (Vec<Node>, Vec<Edge>) {
                     color: n["color"].as_str().unwrap_or("blue").to_owned(),
                     region: n["region"].as_str().unwrap_or("").to_owned(),
                     verify: n["status"].as_str().unwrap_or("verified").to_owned(),
+                    device_id: n["device_id"].as_i64(),
                     x: n["x"].as_f64().unwrap_or(0.0),
                     y: n["y"].as_f64().unwrap_or(0.0),
                 })
@@ -77,6 +85,11 @@ fn parse_topology() -> (Vec<Node>, Vec<Edge>) {
                     b: e["b"].as_str().unwrap_or("").to_owned(),
                     kind: e["type"].as_str().unwrap_or("physical").to_owned(),
                     confidence: e["confidence"].as_str().unwrap_or("ok").to_owned(),
+                    note: e["note"].as_str().unwrap_or("").to_owned(),
+                    interface_a: e["interface_a"].as_str().unwrap_or("").to_owned(),
+                    interface_b: e["interface_b"].as_str().unwrap_or("").to_owned(),
+                    ifindex_a: e["ifindex_a"].as_i64(),
+                    ifindex_b: e["ifindex_b"].as_i64(),
                 })
                 .filter(|e| !e.a.is_empty() && !e.b.is_empty())
                 .collect()
@@ -363,6 +376,7 @@ async fn topology_data(
     let (mut nodes, edges) = parse_topology();
     let acl = acl_of(user);
     let mut live: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut live_by_id: HashMap<i64, serde_json::Value> = HashMap::new();
     if let Some(db) = db {
         let saved = saved_positions(db).await;
         for n in nodes.iter_mut() {
@@ -372,6 +386,9 @@ async fn topology_data(
             }
         }
         for d in monitor_rows(db, &acl).await {
+            if let Some(id) = d["id"].as_i64() {
+                live_by_id.insert(id, d.clone());
+            }
             if let Some(host) = d["hostname"].as_str() {
                 live.insert(host.to_owned(), d);
             }
@@ -385,7 +402,10 @@ async fn topology_data(
     let node_json: Vec<serde_json::Value> = nodes
         .iter()
         .map(|n| {
-            let info = live.get(&n.ip);
+            let info = n
+                .device_id
+                .and_then(|id| live_by_id.get(&id))
+                .or_else(|| live.get(&n.ip));
             let simulated =
                 !simulate_down.is_empty() && (simulate_down == n.hostname || simulate_down == n.ip);
             serde_json::json!({
@@ -396,7 +416,7 @@ async fn topology_data(
                 "status": if simulated { "down" } else {
                     info.and_then(|d| d["status"].as_str()).unwrap_or("unknown")
                 },
-                "device_id": info.and_then(|d| d["id"].as_i64()),
+                "device_id": n.device_id.or_else(|| info.and_then(|d| d["id"].as_i64())),
                 "description": info.and_then(|d| d["description"].as_str()),
                 "ping_cur_ms": info.and_then(|d| d["ping_cur_ms"].as_f64()),
                 "ping_loss_pct": info.and_then(|d| d["ping_loss_pct"].as_f64()),
@@ -408,7 +428,9 @@ async fn topology_data(
         .map(|e| {
             serde_json::json!({
                 "id": e.id, "a": e.a, "b": e.b,
-                "type": e.kind, "confidence": e.confidence,
+                "type": e.kind, "confidence": e.confidence, "note": e.note,
+                "interface_a": e.interface_a, "interface_b": e.interface_b,
+                "ifindex_a": e.ifindex_a, "ifindex_b": e.ifindex_b,
             })
         })
         .collect();
@@ -726,6 +748,1344 @@ pub async fn topology_graph_search_api(
     Json(serde_json::json!({ "graphs": graphs })).into_response()
 }
 
+// ---------- Editor topologi: CRUD node/link ----------
+//
+// Sumber kebenaran struktur = JSON kanonik server (sama dengan yang
+// dibaca Space lewat sinkron chat). Editor mengubah file itu secara
+// atomik (tmp+rename, backup .bak-canonical sekali), membersihkan
+// overlay DB terkait (posisi + mapping graph), dan mencatat audit.
+// RBAC: middleware mewajibkan topology.edit untuk semua POST
+// /api/topology/*; handler tidak perlu cek ulang.
+
+fn err_json(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
+}
+
+fn load_canonical() -> serde_json::Value {
+    serde_json::from_str(&topology_json())
+        .unwrap_or_else(|_| serde_json::json!({ "version": 1, "nodes": [], "edges": [] }))
+}
+
+fn canonical_write_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("BIDARA_TOPOLOGY_FILE") {
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    if let Ok(d) = std::env::var("BIDARA_DATA_DIR") {
+        if !d.is_empty() {
+            return std::path::PathBuf::from(d).join("topology.json");
+        }
+    }
+    std::path::PathBuf::from("/var/lib/bidara/topology.json")
+}
+
+/// Simpan JSON kanonik: hitung ulang degree, cap waktu WIB, tulis
+/// atomik. Err berisi pesan untuk ditampilkan ke user.
+fn save_canonical(value: &mut serde_json::Value) -> Result<(), String> {
+    let mut degree: HashMap<String, i64> = HashMap::new();
+    if let Some(edges) = value["edges"].as_array() {
+        for e in edges {
+            if let Some(a) = e["a"].as_str() {
+                *degree.entry(a.to_owned()).or_default() += 1;
+            }
+            if let Some(b) = e["b"].as_str() {
+                *degree.entry(b.to_owned()).or_default() += 1;
+            }
+        }
+    }
+    if let Some(nodes) = value["nodes"].as_array_mut() {
+        for n in nodes.iter_mut() {
+            let d = n["id"]
+                .as_str()
+                .and_then(|id| degree.get(id).copied())
+                .unwrap_or(0);
+            n["degree"] = serde_json::json!(d);
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64 + 7 * 3600)
+        .unwrap_or(0);
+    value["updated_at_epoch_wib"] = serde_json::json!(secs);
+    let path = canonical_write_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let backup = path.with_extension("json.bak-canonical");
+    if path.exists() && !backup.exists() {
+        let _ = std::fs::copy(&path, &backup);
+    }
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("cannot serialize topology: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    Ok(())
+}
+
+#[must_use]
+pub fn valid_ip(ip: &str) -> bool {
+    ip.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Pasangan link yang sama (urutan bebas) sudah ada? Murni, teruji.
+#[must_use]
+pub fn duplicate_link(edges: &[(String, String)], a: &str, b: &str, except: Option<usize>) -> bool {
+    edges
+        .iter()
+        .enumerate()
+        .any(|(i, (x, y))| Some(i) != except && ((x == a && y == b) || (x == b && y == a)))
+}
+
+fn clean(s: &str, max: usize) -> String {
+    s.trim().chars().take(max).collect()
+}
+
+#[derive(Deserialize)]
+pub struct NodeIn {
+    /// Id node lama (khusus update/delete).
+    pub id: Option<String>,
+    pub hostname: Option<String>,
+    pub ip: Option<String>,
+    pub region: Option<String>,
+    pub color: Option<String>,
+    pub verify: Option<String>,
+    pub device_id: Option<i64>,
+    /// Daftarkan node manual sekalian sebagai device Bidara.
+    pub register_device: Option<bool>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+}
+
+fn validate_node_fields(
+    hostname: &str,
+    ip: &str,
+    color: &str,
+    verify: &str,
+) -> Result<(), Response> {
+    if hostname.is_empty() || hostname.len() > 120 {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "Hostname is required (max 120 characters).",
+        ));
+    }
+    if !valid_ip(ip) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!("IP address '{ip}' is not a valid IPv4/IPv6 address."),
+        ));
+    }
+    if !["orange", "red", "blue"].contains(&color) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "Category must be special (orange), Jakarta (red) or auto (blue).",
+        ));
+    }
+    if !["verified", "unverified", "manual"].contains(&verify) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "Verification status must be verified, unverified or manual.",
+        ));
+    }
+    Ok(())
+}
+
+async fn audit_edit(db: Option<&PgPool>, user: &Option<CurrentUser>, action: &str, detail: &str) {
+    if let (Some(db), Some(u)) = (db, user) {
+        crate::auth::audit(db, Some(u), "", action, detail, "").await;
+    }
+}
+
+pub async fn topology_node_create(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Json(body): Json<NodeIn>,
+) -> Response {
+    let mut hostname = clean(body.hostname.as_deref().unwrap_or(""), 120);
+    let mut ip = clean(body.ip.as_deref().unwrap_or(""), 64);
+    let region = clean(body.region.as_deref().unwrap_or(""), 80);
+    let color = clean(body.color.as_deref().unwrap_or("blue"), 16);
+    let verify = clean(body.verify.as_deref().unwrap_or("manual"), 16);
+    // Device-first: node dari device terdaftar mengisi hostname/IP
+    // otomatis dari device itu bila form mengosongkannya.
+    let mut device_id = body.device_id;
+    if let Some(did) = device_id {
+        let Some(db) = &state.db else {
+            return err_json(StatusCode::SERVICE_UNAVAILABLE, "database not connected");
+        };
+        let dev = sqlx::query("SELECT description, hostname FROM devices WHERE id=$1")
+            .bind(did)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+        let Some(dev) = dev else {
+            return err_json(StatusCode::BAD_REQUEST, format!("Device #{did} not found."));
+        };
+        if hostname.is_empty() {
+            hostname = clean(&dev.get::<String, _>("description"), 120);
+        }
+        if ip.is_empty() {
+            ip = clean(&dev.get::<String, _>("hostname"), 64);
+        }
+    }
+    if let Err(resp) = validate_node_fields(&hostname, &ip, &color, &verify) {
+        return resp;
+    }
+    let mut value = load_canonical();
+    let nodes = value["nodes"].as_array().cloned().unwrap_or_default();
+    if nodes.iter().any(|n| n["id"].as_str() == Some(ip.as_str())) {
+        return err_json(
+            StatusCode::CONFLICT,
+            format!("A router with IP/id {ip} already exists in the topology."),
+        );
+    }
+    if nodes.iter().any(|n| {
+        n["hostname"]
+            .as_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&hostname))
+    }) {
+        return err_json(
+            StatusCode::CONFLICT,
+            format!("A router named {hostname} already exists in the topology."),
+        );
+    }
+    // Node manual boleh sekalian didaftarkan sebagai device
+    // (tanpa poller item; SNMP/graph dilengkapi di menu Devices).
+    if device_id.is_none() && body.register_device.unwrap_or(false) {
+        let Some(db) = &state.db else {
+            return err_json(StatusCode::SERVICE_UNAVAILABLE, "database not connected");
+        };
+        match sqlx::query_scalar::<_, i64>(
+            "INSERT INTO devices (description, hostname) VALUES ($1,$2) RETURNING id",
+        )
+        .bind(&hostname)
+        .bind(&ip)
+        .fetch_one(db)
+        .await
+        {
+            Ok(id) => {
+                device_id = Some(id);
+                audit_edit(
+                    state.db.as_ref(),
+                    &user,
+                    "device_create",
+                    &format!("{hostname} ({ip}) id={id} via topology editor"),
+                )
+                .await;
+            }
+            Err(e) => {
+                return err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("cannot register device: {e}"),
+                );
+            }
+        }
+    }
+    // Posisi awal: form, atau tengah peta bergeser per jumlah node.
+    let (x, y) = match (body.x, body.y) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
+            (x.clamp(-2000.0, 4000.0), y.clamp(-2000.0, 4000.0))
+        }
+        _ => {
+            let n = nodes.len() as f64;
+            (500.0 + (n % 5.0) * 60.0, 300.0 + (n % 3.0) * 60.0)
+        }
+    };
+    let mut node = serde_json::json!({
+        "id": ip, "hostname": hostname, "ip": ip, "region": region,
+        "color": color, "status": verify, "degree": 0, "x": x, "y": y,
+    });
+    if let Some(did) = device_id {
+        node["device_id"] = serde_json::json!(did);
+    }
+    if !value["nodes"].is_array() {
+        value["nodes"] = serde_json::json!([]);
+    }
+    value["nodes"].as_array_mut().expect("array").push(node);
+    if let Err(msg) = save_canonical(&mut value) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, msg);
+    }
+    audit_edit(
+        state.db.as_ref(),
+        &user,
+        "topology.node_create",
+        &format!("{hostname} ({ip})"),
+    )
+    .await;
+    Json(serde_json::json!({ "ok": true, "id": ip, "device_id": device_id })).into_response()
+}
+
+pub async fn topology_node_update(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Json(body): Json<NodeIn>,
+) -> Response {
+    let Some(old_id) = body.id.clone().filter(|s| !s.is_empty()) else {
+        return err_json(StatusCode::BAD_REQUEST, "Node id is required.");
+    };
+    let hostname = clean(body.hostname.as_deref().unwrap_or(""), 120);
+    let ip = clean(body.ip.as_deref().unwrap_or(""), 64);
+    let region = clean(body.region.as_deref().unwrap_or(""), 80);
+    let color = clean(body.color.as_deref().unwrap_or("blue"), 16);
+    let verify = clean(body.verify.as_deref().unwrap_or("manual"), 16);
+    let mut value = load_canonical();
+    let nodes = value["nodes"].as_array().cloned().unwrap_or_default();
+    let Some(idx) = nodes
+        .iter()
+        .position(|n| n["id"].as_str() == Some(old_id.as_str()))
+    else {
+        return err_json(StatusCode::NOT_FOUND, format!("Router {old_id} not found."));
+    };
+    // Id node = IP: IP berubah berarti id ikut berubah, semua
+    // referensi (link, posisi, mapping) dipindah.
+    let new_id = ip.clone();
+    if new_id != old_id
+        && nodes
+            .iter()
+            .any(|n| n["id"].as_str() == Some(new_id.as_str()))
+    {
+        return err_json(
+            StatusCode::CONFLICT,
+            format!("A router with IP/id {new_id} already exists in the topology."),
+        );
+    }
+    if nodes.iter().enumerate().any(|(i, n)| {
+        i != idx
+            && n["hostname"]
+                .as_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&hostname))
+    }) {
+        return err_json(
+            StatusCode::CONFLICT,
+            format!("A router named {hostname} already exists in the topology."),
+        );
+    }
+    {
+        let node = &mut value["nodes"].as_array_mut().expect("array")[idx];
+        node["id"] = serde_json::json!(new_id);
+        node["hostname"] = serde_json::json!(hostname);
+        node["ip"] = serde_json::json!(ip);
+        node["region"] = serde_json::json!(region);
+        node["color"] = serde_json::json!(color);
+        node["status"] = serde_json::json!(verify);
+        match body.device_id {
+            Some(did) => node["device_id"] = serde_json::json!(did),
+            None => {
+                if let Some(obj) = node.as_object_mut() {
+                    obj.remove("device_id");
+                }
+            }
+        }
+        if let (Some(x), Some(y)) = (body.x, body.y) {
+            if x.is_finite() && y.is_finite() {
+                node["x"] = serde_json::json!(x.clamp(-2000.0, 4000.0));
+                node["y"] = serde_json::json!(y.clamp(-2000.0, 4000.0));
+            }
+        }
+    }
+    if new_id != old_id {
+        if let Some(edges) = value["edges"].as_array_mut() {
+            for e in edges.iter_mut() {
+                if e["a"].as_str() == Some(old_id.as_str()) {
+                    e["a"] = serde_json::json!(new_id);
+                }
+                if e["b"].as_str() == Some(old_id.as_str()) {
+                    e["b"] = serde_json::json!(new_id);
+                }
+            }
+        }
+    }
+    if let Err(msg) = save_canonical(&mut value) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, msg);
+    }
+    if new_id != old_id {
+        if let Some(db) = &state.db {
+            rekey_node_db(db, &old_id, &new_id).await;
+        }
+    }
+    audit_edit(
+        state.db.as_ref(),
+        &user,
+        "topology.node_update",
+        &format!("{old_id} -> {hostname} ({new_id})"),
+    )
+    .await;
+    Json(serde_json::json!({ "ok": true, "id": new_id })).into_response()
+}
+
+/// Pindah overlay DB (posisi + mapping) saat id node berubah.
+async fn rekey_node_db(db: &PgPool, old_id: &str, new_id: &str) {
+    let _ = sqlx::query("UPDATE topology_node_positions SET node_id=$2 WHERE node_id=$1")
+        .bind(old_id)
+        .bind(new_id)
+        .execute(db)
+        .await;
+    let rows = sqlx::query(
+        "SELECT link_key, a_node, b_node, graph_a_id, graph_b_id, updated_by \
+         FROM topology_link_graphs WHERE a_node=$1 OR b_node=$1",
+    )
+    .bind(old_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    for r in rows {
+        let old_key: String = r.get("link_key");
+        let a: String = r.get("a_node");
+        let b: String = r.get("b_node");
+        let ga: Option<i64> = r.get("graph_a_id");
+        let gb: Option<i64> = r.get("graph_b_id");
+        let by: Option<i64> = r.get("updated_by");
+        let na = if a == old_id { new_id.to_owned() } else { a };
+        let nb = if b == old_id { new_id.to_owned() } else { b };
+        // graph_a milik a_node lama; urutan key baru bisa membaliknya.
+        let (key, swapped) = link_key(&na, &nb);
+        let (ca, cb, cga, cgb) = if swapped {
+            (nb.clone(), na.clone(), gb, ga)
+        } else {
+            (na.clone(), nb.clone(), ga, gb)
+        };
+        let _ = sqlx::query("DELETE FROM topology_link_graphs WHERE link_key=$1")
+            .bind(&old_key)
+            .execute(db)
+            .await;
+        let _ = sqlx::query(
+            "INSERT INTO topology_link_graphs \
+                (link_key, a_node, b_node, graph_a_id, graph_b_id, updated_by) \
+             VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (link_key) DO NOTHING",
+        )
+        .bind(&key)
+        .bind(&ca)
+        .bind(&cb)
+        .bind(cga)
+        .bind(cgb)
+        .bind(by)
+        .execute(db)
+        .await;
+    }
+}
+
+pub async fn topology_node_delete(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Json(body): Json<NodeIn>,
+) -> Response {
+    let Some(id) = body.id.clone().filter(|s| !s.is_empty()) else {
+        return err_json(StatusCode::BAD_REQUEST, "Node id is required.");
+    };
+    let mut value = load_canonical();
+    let nodes = value["nodes"].as_array().cloned().unwrap_or_default();
+    let Some(node) = nodes.iter().find(|n| n["id"].as_str() == Some(id.as_str())) else {
+        return err_json(StatusCode::NOT_FOUND, format!("Router {id} not found."));
+    };
+    let hostname = node["hostname"].as_str().unwrap_or("").to_owned();
+    let edges_before = value["edges"].as_array().map_or(0, Vec::len);
+    if let Some(arr) = value["nodes"].as_array_mut() {
+        arr.retain(|n| n["id"].as_str() != Some(id.as_str()));
+    }
+    if let Some(arr) = value["edges"].as_array_mut() {
+        arr.retain(|e| {
+            e["a"].as_str() != Some(id.as_str()) && e["b"].as_str() != Some(id.as_str())
+        });
+    }
+    let links_removed = edges_before - value["edges"].as_array().map_or(0, Vec::len);
+    if let Err(msg) = save_canonical(&mut value) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, msg);
+    }
+    let mut mappings_removed = 0i64;
+    if let Some(db) = &state.db {
+        let _ = sqlx::query("DELETE FROM topology_node_positions WHERE node_id=$1")
+            .bind(&id)
+            .execute(db)
+            .await;
+        if let Ok(res) =
+            sqlx::query("DELETE FROM topology_link_graphs WHERE a_node=$1 OR b_node=$1")
+                .bind(&id)
+                .execute(db)
+                .await
+        {
+            mappings_removed = res.rows_affected() as i64;
+        }
+    }
+    audit_edit(
+        state.db.as_ref(),
+        &user,
+        "topology.node_delete",
+        &format!("{hostname} ({id}), {links_removed} links, {mappings_removed} mappings removed"),
+    )
+    .await;
+    Json(serde_json::json!({
+        "ok": true, "links_removed": links_removed, "mappings_removed": mappings_removed,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct LinkIn {
+    pub id: Option<i64>,
+    pub a: Option<String>,
+    pub b: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub confidence: Option<String>,
+    pub note: Option<String>,
+    pub interface_a: Option<String>,
+    pub interface_b: Option<String>,
+    pub ifindex_a: Option<i64>,
+    pub ifindex_b: Option<i64>,
+}
+
+fn validate_link_fields(
+    value: &serde_json::Value,
+    a: &str,
+    b: &str,
+    kind: &str,
+    confidence: &str,
+    except_edge_id: Option<i64>,
+) -> Result<(), Response> {
+    if a.is_empty() || b.is_empty() {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "Choose both routers for the link.",
+        ));
+    }
+    if a == b {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "A link cannot connect a router to itself.",
+        ));
+    }
+    let nodes = value["nodes"].as_array().cloned().unwrap_or_default();
+    for id in [a, b] {
+        if !nodes.iter().any(|n| n["id"].as_str() == Some(id)) {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                format!("Router {id} is not in the topology."),
+            ));
+        }
+    }
+    if !["physical", "vlan"].contains(&kind) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "Link type must be physical or vlan.",
+        ));
+    }
+    if !["ok", "low"].contains(&confidence) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "Confidence must be ok or low.",
+        ));
+    }
+    let edges = value["edges"].as_array().cloned().unwrap_or_default();
+    let pairs: Vec<(String, String)> = edges
+        .iter()
+        .map(|e| {
+            (
+                e["a"].as_str().unwrap_or("").to_owned(),
+                e["b"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    let except_idx =
+        except_edge_id.and_then(|eid| edges.iter().position(|e| e["id"].as_i64() == Some(eid)));
+    if duplicate_link(&pairs, a, b, except_idx) {
+        return Err(err_json(
+            StatusCode::CONFLICT,
+            "A link between these two routers already exists.",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn topology_link_create(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Json(body): Json<LinkIn>,
+) -> Response {
+    let a = clean(body.a.as_deref().unwrap_or(""), 64);
+    let b = clean(body.b.as_deref().unwrap_or(""), 64);
+    let kind = clean(body.kind.as_deref().unwrap_or("physical"), 16);
+    let confidence = clean(body.confidence.as_deref().unwrap_or("ok"), 16);
+    let note = clean(body.note.as_deref().unwrap_or(""), 200);
+    let mut value = load_canonical();
+    if let Err(resp) = validate_link_fields(&value, &a, &b, &kind, &confidence, None) {
+        return resp;
+    }
+    let interface_a = clean(body.interface_a.as_deref().unwrap_or(""), 80);
+    let interface_b = clean(body.interface_b.as_deref().unwrap_or(""), 80);
+    let next_id = value["edges"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e["id"].as_i64())
+                .max()
+                .unwrap_or(0)
+                + 1
+        })
+        .unwrap_or(1);
+    if !value["edges"].is_array() {
+        value["edges"] = serde_json::json!([]);
+    }
+    value["edges"]
+        .as_array_mut()
+        .expect("array")
+        .push(serde_json::json!({
+            "id": next_id, "a": a, "b": b, "type": kind,
+            "confidence": confidence, "status": "active", "note": note,
+            "interface_a": interface_a, "interface_b": interface_b,
+            "ifindex_a": body.ifindex_a, "ifindex_b": body.ifindex_b,
+        }));
+    if let Err(msg) = save_canonical(&mut value) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, msg);
+    }
+    let (nodes_now, _) = parse_topology();
+    let (map_a, map_b) = match &state.db {
+        Some(db) => {
+            auto_map_link_interfaces(db, &nodes_now, &a, &b, &interface_a, &interface_b, &user)
+                .await
+        }
+        None => (None, None),
+    };
+    audit_edit(
+        state.db.as_ref(),
+        &user,
+        "topology.link_create",
+        &format!("#{next_id} {a} [{interface_a}] <-> {b} [{interface_b}] ({kind})"),
+    )
+    .await;
+    Json(serde_json::json!({
+        "ok": true, "id": next_id, "graph_a_id": map_a, "graph_b_id": map_b,
+    }))
+    .into_response()
+}
+
+pub async fn topology_link_update(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Json(body): Json<LinkIn>,
+) -> Response {
+    let Some(eid) = body.id else {
+        return err_json(StatusCode::BAD_REQUEST, "Link id is required.");
+    };
+    let a = clean(body.a.as_deref().unwrap_or(""), 64);
+    let b = clean(body.b.as_deref().unwrap_or(""), 64);
+    let kind = clean(body.kind.as_deref().unwrap_or("physical"), 16);
+    let confidence = clean(body.confidence.as_deref().unwrap_or("ok"), 16);
+    let note = clean(body.note.as_deref().unwrap_or(""), 200);
+    let mut value = load_canonical();
+    let edges = value["edges"].as_array().cloned().unwrap_or_default();
+    let Some(idx) = edges.iter().position(|e| e["id"].as_i64() == Some(eid)) else {
+        return err_json(StatusCode::NOT_FOUND, format!("Link #{eid} not found."));
+    };
+    if let Err(resp) = validate_link_fields(&value, &a, &b, &kind, &confidence, Some(eid)) {
+        return resp;
+    }
+    let interface_a = clean(body.interface_a.as_deref().unwrap_or(""), 80);
+    let interface_b = clean(body.interface_b.as_deref().unwrap_or(""), 80);
+    let old_a = edges[idx]["a"].as_str().unwrap_or("").to_owned();
+    let old_b = edges[idx]["b"].as_str().unwrap_or("").to_owned();
+    let endpoints_changed = !((old_a == a && old_b == b) || (old_a == b && old_b == a));
+    {
+        let edge = &mut value["edges"].as_array_mut().expect("array")[idx];
+        edge["a"] = serde_json::json!(a);
+        edge["b"] = serde_json::json!(b);
+        edge["type"] = serde_json::json!(kind);
+        edge["confidence"] = serde_json::json!(confidence);
+        edge["note"] = serde_json::json!(note);
+        edge["interface_a"] = serde_json::json!(interface_a);
+        edge["interface_b"] = serde_json::json!(interface_b);
+        edge["ifindex_a"] = serde_json::json!(body.ifindex_a);
+        edge["ifindex_b"] = serde_json::json!(body.ifindex_b);
+    }
+    if let Err(msg) = save_canonical(&mut value) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, msg);
+    }
+    // Ujung berubah: mapping graph pasangan lama tidak berlaku lagi.
+    let mut mapping_cleared = false;
+    if endpoints_changed {
+        if let Some(db) = &state.db {
+            let (key, _) = link_key(&old_a, &old_b);
+            if let Ok(res) = sqlx::query("DELETE FROM topology_link_graphs WHERE link_key=$1")
+                .bind(&key)
+                .execute(db)
+                .await
+            {
+                mapping_cleared = res.rows_affected() > 0;
+            }
+        }
+    }
+    let (nodes_now, _) = parse_topology();
+    let (map_a, map_b) = match &state.db {
+        Some(db) => {
+            auto_map_link_interfaces(db, &nodes_now, &a, &b, &interface_a, &interface_b, &user)
+                .await
+        }
+        None => (None, None),
+    };
+    audit_edit(
+        state.db.as_ref(),
+        &user,
+        "topology.link_update",
+        &format!("#{eid} {old_a}<->{old_b} -> {a} [{interface_a}]<->{b} [{interface_b}] ({kind})"),
+    )
+    .await;
+    Json(serde_json::json!({
+        "ok": true, "mapping_cleared": mapping_cleared,
+        "graph_a_id": map_a, "graph_b_id": map_b,
+    }))
+    .into_response()
+}
+
+pub async fn topology_link_delete(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Json(body): Json<LinkIn>,
+) -> Response {
+    let Some(eid) = body.id else {
+        return err_json(StatusCode::BAD_REQUEST, "Link id is required.");
+    };
+    let mut value = load_canonical();
+    let edges = value["edges"].as_array().cloned().unwrap_or_default();
+    let Some(edge) = edges.iter().find(|e| e["id"].as_i64() == Some(eid)) else {
+        return err_json(StatusCode::NOT_FOUND, format!("Link #{eid} not found."));
+    };
+    let a = edge["a"].as_str().unwrap_or("").to_owned();
+    let b = edge["b"].as_str().unwrap_or("").to_owned();
+    if let Some(arr) = value["edges"].as_array_mut() {
+        arr.retain(|e| e["id"].as_i64() != Some(eid));
+    }
+    if let Err(msg) = save_canonical(&mut value) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, msg);
+    }
+    let mut mapping_cleared = false;
+    if let Some(db) = &state.db {
+        let (key, _) = link_key(&a, &b);
+        if let Ok(res) = sqlx::query("DELETE FROM topology_link_graphs WHERE link_key=$1")
+            .bind(&key)
+            .execute(db)
+            .await
+        {
+            mapping_cleared = res.rows_affected() > 0;
+        }
+    }
+    audit_edit(
+        state.db.as_ref(),
+        &user,
+        "topology.link_delete",
+        &format!("#{eid} {a} <-> {b}"),
+    )
+    .await;
+    Json(serde_json::json!({ "ok": true, "mapping_cleared": mapping_cleared })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct DeviceSearchQuery {
+    pub q: Option<String>,
+}
+
+/// Cari device Bidara untuk form node (ACL client tetap berlaku).
+pub async fn topology_device_search_api(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(q): Query<DeviceSearchQuery>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Json(serde_json::json!({ "devices": [] })).into_response();
+    };
+    let acl = acl_of(&user);
+    let pattern = format!("%{}%", q.q.unwrap_or_default());
+    let rows = sqlx::query(
+        "SELECT id, description, hostname, status, disabled FROM devices \
+         WHERE (description ILIKE $1 OR hostname ILIKE $1) \
+           AND ($2::bigint[] IS NULL OR id=ANY($2)) \
+         ORDER BY description LIMIT 20",
+    )
+    .bind(&pattern)
+    .bind(&acl)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    let devices: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "description": r.get::<String, _>("description"),
+                "hostname": r.get::<String, _>("hostname"),
+                "status": match r.get::<i16, _>("status") {
+                    3 => "up", 1 => "down", 2 => "recovering", _ => "unknown",
+                },
+                "disabled": r.get::<bool, _>("disabled"),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "devices": devices })).into_response()
+}
+
+// ---------- Hover link: preview traffic mini ----------
+
+/// Preview hover: dua sisi interface berhadapan, sparkline 1 jam
+/// (diturunkan ke ~31 titik) + nilai current. Belum termapping:
+/// kandidat auto-suggest teratas ditampilkan jujur. Klien meng-cache
+/// 60 dtk per link supaya hover tidak membebani DB.
+pub async fn topology_link_preview_api(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(q): Query<LinkQuery>,
+) -> Response {
+    let (nodes, _) = parse_topology();
+    let find = |id: &str| nodes.iter().find(|n| n.id == id).cloned();
+    let (Some(na), Some(nb)) = (find(&q.a), find(&q.b)) else {
+        return err_json(StatusCode::NOT_FOUND, "link node not found");
+    };
+    let acl = acl_of(&user);
+    let mut sides = Vec::new();
+    if let Some(db) = &state.db {
+        let dev_a = device_for_node(db, &na).await;
+        let dev_b = device_for_node(db, &nb).await;
+        let (key, swapped) = link_key(&na.id, &nb.id);
+        let mapping = sqlx::query(
+            "SELECT graph_a_id, graph_b_id FROM topology_link_graphs WHERE link_key=$1",
+        )
+        .bind(&key)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten();
+        let (mut graph_a, mut graph_b) = (None::<i64>, None::<i64>);
+        if let Some(m) = &mapping {
+            let ga: Option<i64> = m.get("graph_a_id");
+            let gb: Option<i64> = m.get("graph_b_id");
+            if swapped {
+                graph_a = gb;
+                graph_b = ga;
+            } else {
+                graph_a = ga;
+                graph_b = gb;
+            }
+        }
+        for (node, peer, dev, peer_dev, gid) in [
+            (&na, &nb, &dev_a, &dev_b, graph_a),
+            (&nb, &na, &dev_b, &dev_a, graph_b),
+        ] {
+            sides.push(preview_side(&state, &user, db, &acl, node, peer, dev, peer_dev, gid).await);
+        }
+    }
+    Json(serde_json::json!({
+        "a": { "hostname": na.hostname, "ip": na.ip },
+        "b": { "hostname": nb.hostname, "ip": nb.ip },
+        "can_edit": user.as_ref().is_some_and(|u| u.can("topology.edit")),
+        "sides": sides,
+    }))
+    .into_response()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn preview_side(
+    state: &AppState,
+    user: &Option<CurrentUser>,
+    db: &PgPool,
+    acl: &Option<Vec<i64>>,
+    node: &Node,
+    peer: &Node,
+    dev: &Option<(i64, String, String)>,
+    peer_dev: &Option<(i64, String, String)>,
+    gid: Option<i64>,
+) -> serde_json::Value {
+    // ACL client: graph di luar ACL tidak ditampilkan.
+    let visible = match (acl, dev) {
+        (None, _) => gid,
+        (Some(ids), Some((did, _, _))) if ids.contains(did) => gid,
+        _ => None,
+    };
+    if let Some(graph_id) = visible {
+        if let Ok(resp) =
+            crate::fetch_graph_response(state, user, graph_id, crate::graph::range_spec("1h")).await
+        {
+            let series: Vec<serde_json::Value> = resp
+                .series
+                .iter()
+                .filter(|s| s.current.is_some())
+                .take(2)
+                .map(|s| {
+                    let points: Vec<Option<f64>> = s.values.iter().step_by(2).copied().collect();
+                    serde_json::json!({
+                        "name": s.name, "current": s.current,
+                        "average": s.average, "points": points,
+                    })
+                })
+                .collect();
+            return serde_json::json!({
+                "node": node.hostname, "peer": peer.hostname,
+                "mapped": true, "graph_id": graph_id,
+                "title": resp.title,
+                "interface": interface_label(&resp.title),
+                "unit": resp.unit, "series": series,
+            });
+        }
+    }
+    // Belum termapping (atau di luar ACL): kandidat teratas jujur.
+    let cand = candidates_for_side(
+        db,
+        acl,
+        dev.as_ref().map(|d| d.0),
+        peer,
+        peer_dev.as_ref().map(|d| d.1.as_str()).unwrap_or(""),
+    )
+    .await;
+    let top = cand.first().cloned();
+    serde_json::json!({
+        "node": node.hostname, "peer": peer.hostname,
+        "mapped": false, "graph_id": null,
+        "candidate": top.map(|c| serde_json::json!({
+            "graph_id": c["graph_id"], "title": c["title"],
+            "interface": c["interface"], "score": c["score"],
+            "confident": confident(&cand).is_some(),
+        })),
+    })
+}
+
+// ---------- Interface router dari SNMP + data poller ----------
+//
+// Form link memilih interface kedua ujung dari daftar nyata router:
+// walk SNMP ifTable/ifXTable memakai community device tersimpan
+// (tidak pernah dikirim ke frontend), digabung graph traffic yang
+// sudah dipoll Bidara (graph_id + traffic current). SNMP tidak
+// terjangkau -> daftar dari data poller terakhir + keterangan jujur.
+// Hasil di-cache 5 menit per device; ?refresh=1 memaksa walk ulang.
+
+#[derive(Deserialize)]
+pub struct InterfacesQuery {
+    pub node: String,
+    pub refresh: Option<String>,
+}
+
+fn iface_cache() -> &'static std::sync::Mutex<HashMap<i64, (std::time::Instant, serde_json::Value)>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<i64, (std::time::Instant, serde_json::Value)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+struct PollerIface {
+    label: String,
+    graph_id: i64,
+    title: String,
+    current: Vec<Option<f64>>,
+}
+
+/// Interface dari graph traffic device yang sudah dipoll + nilai
+/// current dua series pertama (in/out).
+async fn poller_interfaces(db: &PgPool, device_id: i64) -> Vec<PollerIface> {
+    let rows = sqlx::query(
+        "SELECT g.id, g.title FROM graphs g WHERE g.device_id=$1 \
+         AND g.title ILIKE '%traffic%' ORDER BY g.title, g.id LIMIT 400",
+    )
+    .bind(device_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    let mut out: Vec<PollerIface> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for r in rows {
+        let title: String = r.get("title");
+        if !seen.insert(title.to_lowercase()) {
+            continue;
+        }
+        out.push(PollerIface {
+            label: interface_label(&title),
+            graph_id: r.get("id"),
+            title,
+            current: Vec::new(),
+        });
+    }
+    // Nilai current: latest rate per series graph-graph itu, satu query.
+    let graph_ids: Vec<i64> = out.iter().map(|p| p.graph_id).collect();
+    if !graph_ids.is_empty() {
+        let vals = sqlx::query(
+            "SELECT gi.graph_id, l.rate FROM graph_items gi \
+             CROSS JOIN LATERAL (SELECT m.rate FROM metric_samples m \
+               WHERE m.series_id=gi.series_id AND m.rate IS NOT NULL \
+               ORDER BY m.ts DESC LIMIT 1) l \
+             WHERE gi.graph_id=ANY($1) AND gi.item_type IN (4,5,6,7,8) \
+             ORDER BY gi.graph_id, gi.sequence, gi.id",
+        )
+        .bind(&graph_ids)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+        let mut by_graph: HashMap<i64, Vec<Option<f64>>> = HashMap::new();
+        for v in vals {
+            let entry = by_graph.entry(v.get::<i64, _>("graph_id")).or_default();
+            if entry.len() < 2 {
+                entry.push(v.get::<Option<f64>, _>("rate"));
+            }
+        }
+        for p in out.iter_mut() {
+            if let Some(c) = by_graph.remove(&p.graph_id) {
+                p.current = c;
+            }
+        }
+    }
+    out
+}
+
+struct SnmpIface {
+    if_index: i64,
+    name: String,
+    alias: String,
+    descr: String,
+    oper: Option<i64>,
+    admin: Option<i64>,
+    speed_mbps: Option<i64>,
+}
+
+/// Walk ifXTable/ifTable langsung ke router. Err = alasan jujur
+/// (timeout/error SNMP), community tidak pernah masuk pesan/log.
+async fn snmp_interfaces(db: &PgPool, device_id: i64) -> Result<Vec<SnmpIface>, String> {
+    let row = sqlx::query(
+        "SELECT hostname, snmp_version, COALESCE(snmp_community,'') AS community, \
+                snmp_port, snmp_timeout_ms FROM devices WHERE id=$1",
+    )
+    .bind(device_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| "device not found".to_string())?;
+    let version: i16 = row.get("snmp_version");
+    if version == 0 {
+        return Err("SNMP is disabled on this device".to_string());
+    }
+    if version == 3 {
+        return Err("SNMPv3 walk is not supported yet".to_string());
+    }
+    let hostname: String = row.get("hostname");
+    let port: i32 = row.get("snmp_port");
+    let timeout_ms: i32 = row.get("snmp_timeout_ms");
+    let addr: std::net::SocketAddr = format!("{hostname}:{port}")
+        .parse()
+        .map_err(|_| format!("device hostname {hostname} is not an IP address"))?;
+    let target = bidara_poller::snmp::SnmpTarget {
+        addr,
+        version: version as u8,
+        community: row.get::<String, _>("community"),
+        timeout: std::time::Duration::from_millis(timeout_ms.clamp(500, 3000) as u64),
+        retries: 1,
+    };
+    let walk = |base: &'static [u32]| {
+        let target = target.clone();
+        async move { target.walk(base).await }
+    };
+    let collect = async {
+        let names = walk(&[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1]).await?;
+        let aliases = walk(&[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 18])
+            .await
+            .unwrap_or_default();
+        let descrs = walk(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 2])
+            .await
+            .unwrap_or_default();
+        let oper = walk(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 8])
+            .await
+            .unwrap_or_default();
+        let admin = walk(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 7])
+            .await
+            .unwrap_or_default();
+        let speed = walk(&[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 15])
+            .await
+            .unwrap_or_default();
+        Ok::<_, String>((names, aliases, descrs, oper, admin, speed))
+    };
+    let (names, aliases, descrs, oper, admin, speed) =
+        tokio::time::timeout(std::time::Duration::from_secs(8), collect)
+            .await
+            .map_err(|_| "SNMP walk timed out after 8s".to_string())??;
+    let text_of = |rows: &[(Vec<u32>, bidara_poller::snmp::SnmpValue)]| {
+        rows.iter()
+            .filter_map(|(oid, v)| match v {
+                bidara_poller::snmp::SnmpValue::OctetString(s) => {
+                    oid.last().map(|idx| (*idx as i64, s.trim().to_owned()))
+                }
+                _ => None,
+            })
+            .collect::<HashMap<i64, String>>()
+    };
+    let int_of = |rows: &[(Vec<u32>, bidara_poller::snmp::SnmpValue)]| {
+        rows.iter()
+            .filter_map(|(oid, v)| {
+                oid.last()
+                    .and_then(|idx| v.as_f64().map(|n| (*idx as i64, n as i64)))
+            })
+            .collect::<HashMap<i64, i64>>()
+    };
+    let alias_map = text_of(&aliases);
+    let descr_map = text_of(&descrs);
+    let oper_map = int_of(&oper);
+    let admin_map = int_of(&admin);
+    let speed_map = int_of(&speed);
+    let mut out: Vec<SnmpIface> = text_of(&names)
+        .into_iter()
+        .map(|(idx, name)| SnmpIface {
+            if_index: idx,
+            alias: alias_map.get(&idx).cloned().unwrap_or_default(),
+            descr: descr_map.get(&idx).cloned().unwrap_or_default(),
+            oper: oper_map.get(&idx).copied(),
+            admin: admin_map.get(&idx).copied(),
+            speed_mbps: speed_map.get(&idx).copied().filter(|s| *s > 0),
+            name,
+        })
+        .collect();
+    if out.is_empty() {
+        // ifName kosong (device tua): pakai ifDescr sebagai nama.
+        out = descr_map
+            .into_iter()
+            .map(|(idx, name)| SnmpIface {
+                if_index: idx,
+                alias: alias_map.get(&idx).cloned().unwrap_or_default(),
+                descr: name.clone(),
+                oper: oper_map.get(&idx).copied(),
+                admin: admin_map.get(&idx).copied(),
+                speed_mbps: speed_map.get(&idx).copied().filter(|s| *s > 0),
+                name,
+            })
+            .collect();
+    }
+    out.sort_by_key(|i| i.if_index);
+    Ok(out)
+}
+
+/// Cocokkan label graph poller ke nama interface SNMP: label diawali
+/// nama interface (mis. "ether3.PEER" ~ "ether3") atau sama persis.
+#[must_use]
+pub fn iface_label_matches(label: &str, if_name: &str) -> bool {
+    let l = label.trim().to_lowercase();
+    let n = if_name.trim().to_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    // MikroTik ifName sering membawa alias ("ether3.PEER.ROCKET-Lite")
+    // sementara label graph berhenti di nama interface-nya, jadi
+    // prefix dua arah dengan pemisah diterima.
+    l == n
+        || l.strip_prefix(&n)
+            .is_some_and(|rest| rest.starts_with(['.', '-', '_', ' ', '/']))
+        || n.strip_prefix(&l)
+            .is_some_and(|rest| rest.starts_with(['.', '-', '_', ' ', '/']))
+}
+
+pub async fn topology_interfaces_api(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(q): Query<InterfacesQuery>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return err_json(StatusCode::SERVICE_UNAVAILABLE, "database not connected");
+    };
+    let (nodes, edges) = parse_topology();
+    let Some(node) = nodes.iter().find(|n| n.id == q.node) else {
+        return err_json(
+            StatusCode::NOT_FOUND,
+            format!("Router {} not found.", q.node),
+        );
+    };
+    let device = match node.device_id {
+        Some(did) => {
+            let row = sqlx::query("SELECT id, description, hostname FROM devices WHERE id=$1")
+                .bind(did)
+                .fetch_optional(db)
+                .await
+                .ok()
+                .flatten();
+            row.map(|r| {
+                (
+                    r.get::<i64, _>("id"),
+                    r.get::<String, _>("description"),
+                    r.get::<String, _>("hostname"),
+                )
+            })
+        }
+        None => device_for_node(db, node).await,
+    };
+    let Some((device_id, device_desc, _)) = device else {
+        return Json(serde_json::json!({
+            "node": node.hostname, "device_id": null, "interfaces": [],
+            "source_note": "This router is not linked to a registered Device yet — \
+                            link it in Edit router first, then its SNMP interfaces appear here.",
+        }))
+        .into_response();
+    };
+    if let Some(ids) = acl_of(&user) {
+        if !ids.contains(&device_id) {
+            return err_json(StatusCode::FORBIDDEN, "device out of scope");
+        }
+    }
+    let refresh = q.refresh.as_deref() == Some("1");
+    if !refresh {
+        if let Ok(cache) = iface_cache().lock() {
+            if let Some((at, value)) = cache.get(&device_id) {
+                if at.elapsed() < std::time::Duration::from_secs(300) {
+                    let mut value = value.clone();
+                    value["cached"] = serde_json::json!(true);
+                    return Json(value).into_response();
+                }
+            }
+        }
+    }
+    let poller = poller_interfaces(db, device_id).await;
+    let snmp = snmp_interfaces(db, device_id).await;
+    // Interface yang sudah dipakai link lain dari node ini.
+    let mut used: HashMap<String, i64> = HashMap::new();
+    for e in &edges {
+        if e.a == node.id && !e.interface_a.is_empty() {
+            used.insert(e.interface_a.to_lowercase(), e.id);
+        }
+        if e.b == node.id && !e.interface_b.is_empty() {
+            used.insert(e.interface_b.to_lowercase(), e.id);
+        }
+    }
+    let (interfaces, source_note) = match &snmp {
+        Ok(list) if !list.is_empty() => {
+            let items: Vec<serde_json::Value> = list
+                .iter()
+                .map(|i| {
+                    let graph = poller
+                        .iter()
+                        .find(|p| iface_label_matches(&p.label, &i.name));
+                    serde_json::json!({
+                        "if_index": i.if_index, "name": i.name,
+                        "alias": i.alias, "descr": i.descr,
+                        "oper_status": match i.oper { Some(1) => "up", Some(2) => "down", _ => "unknown" },
+                        "admin_status": match i.admin { Some(1) => "up", Some(2) => "down", _ => "unknown" },
+                        "speed_mbps": i.speed_mbps,
+                        "graph_id": graph.map(|g| g.graph_id),
+                        "graph_title": graph.map(|g| g.title.clone()),
+                        "current": graph.map(|g| g.current.clone()).unwrap_or_default(),
+                        "used_by_link": used.get(&i.name.to_lowercase()),
+                        "source": if graph.is_some() { "snmp+poller" } else { "snmp" },
+                    })
+                })
+                .collect();
+            (
+                items,
+                format!(
+                    "Interfaces from live SNMP walk of device #{device_id} ({device_desc}), \
+                     matched to Bidara traffic graphs where available."
+                ),
+            )
+        }
+        Ok(_) => (
+            poller.iter().map(|p| poller_iface_json(p, &used)).collect(),
+            "SNMP answered but returned no interfaces — showing interfaces from poller data."
+                .to_string(),
+        ),
+        Err(reason) => (
+            poller.iter().map(|p| poller_iface_json(p, &used)).collect(),
+            format!("SNMP unreachable ({reason}) — showing interfaces from the last poller data."),
+        ),
+    };
+    let value = serde_json::json!({
+        "node": node.hostname, "device_id": device_id,
+        "device_description": device_desc,
+        "interfaces": interfaces, "source_note": source_note,
+        "cached": false,
+    });
+    if let Ok(mut cache) = iface_cache().lock() {
+        cache.insert(device_id, (std::time::Instant::now(), value.clone()));
+    }
+    Json(value).into_response()
+}
+
+fn poller_iface_json(p: &PollerIface, used: &HashMap<String, i64>) -> serde_json::Value {
+    // Nama interface = token pertama label ("ether3.PEER" -> "ether3"
+    // hanya bila label memang berpola itu; selain itu label utuh).
+    let name = p
+        .label
+        .split([' ', '\t'])
+        .next()
+        .unwrap_or(&p.label)
+        .to_owned();
+    serde_json::json!({
+        "if_index": null, "name": name, "alias": p.label, "descr": "",
+        "oper_status": "unknown", "admin_status": "unknown",
+        "speed_mbps": null,
+        "graph_id": p.graph_id, "graph_title": p.title,
+        "current": p.current,
+        "used_by_link": used.get(&name.to_lowercase())
+            .or_else(|| used.get(&p.label.to_lowercase())),
+        "source": "poller",
+    })
+}
+
+/// Graph traffic device yang cocok dengan interface terpilih.
+async fn graph_for_interface(db: &PgPool, device_id: i64, iface: &str) -> Option<i64> {
+    if iface.is_empty() {
+        return None;
+    }
+    poller_interfaces(db, device_id)
+        .await
+        .into_iter()
+        .find(|p| iface_label_matches(&p.label, iface) || p.label.eq_ignore_ascii_case(iface))
+        .map(|p| p.graph_id)
+}
+
+/// Sesudah link disimpan dengan interface terpilih: mapping graph
+/// pop-up/hover otomatis mengikuti interface itu.
+async fn auto_map_link_interfaces(
+    db: &PgPool,
+    nodes: &[Node],
+    a: &str,
+    b: &str,
+    interface_a: &str,
+    interface_b: &str,
+    user: &Option<CurrentUser>,
+) -> (Option<i64>, Option<i64>) {
+    let mut graph_a = None;
+    let mut graph_b = None;
+    for (id, iface, slot) in [
+        (a, interface_a, &mut graph_a),
+        (b, interface_b, &mut graph_b),
+    ] {
+        if let Some(node) = nodes.iter().find(|n| n.id == id) {
+            let did = match node.device_id {
+                Some(did) => Some(did),
+                None => device_for_node(db, node).await.map(|d| d.0),
+            };
+            if let Some(did) = did {
+                *slot = graph_for_interface(db, did, iface).await;
+            }
+        }
+    }
+    if graph_a.is_none() && graph_b.is_none() {
+        return (None, None);
+    }
+    let (key, swapped) = link_key(a, b);
+    let (ca, cb, ga, gb) = if swapped {
+        (b, a, graph_b, graph_a)
+    } else {
+        (a, b, graph_a, graph_b)
+    };
+    let _ = sqlx::query(
+        "INSERT INTO topology_link_graphs \
+            (link_key, a_node, b_node, graph_a_id, graph_b_id, updated_by) \
+         VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (link_key) DO UPDATE SET \
+            graph_a_id=COALESCE(EXCLUDED.graph_a_id, topology_link_graphs.graph_a_id), \
+            graph_b_id=COALESCE(EXCLUDED.graph_b_id, topology_link_graphs.graph_b_id), \
+            updated_by=EXCLUDED.updated_by, updated_at=now()",
+    )
+    .bind(&key)
+    .bind(ca)
+    .bind(cb)
+    .bind(ga)
+    .bind(gb)
+    .bind(user.as_ref().map(|u| u.id))
+    .execute(db)
+    .await;
+    (graph_a, graph_b)
+}
+
 pub async fn topology_page(
     State(state): State<AppState>,
     Extension(user): Extension<Option<CurrentUser>>,
@@ -749,7 +2109,7 @@ pub async fn topology_page(
         )
     };
     let edit_note = if can_edit {
-        "Drag routers to rearrange — positions auto-save. "
+        "Drag routers to rearrange — positions auto-save. Use <b>Edit topology</b> to add, change or remove routers and links as the network changes. "
     } else {
         "View only for your role. "
     };
@@ -757,21 +2117,23 @@ pub async fn topology_page(
     let mut body = String::new();
     let _ = write!(
         body,
-        "<p>Network topology — {node_count} routers, {edge_count} links,          styled like the Topologi Router Turbo Space: circle size and the          number inside follow link degree, name + IP sit below each router,          every link has its own colour and number pill. Source: one canonical          JSON on the server (shared with the Space via chat sync). Status is          live from Monitor/poller, refreshed every 20 s — a <b>pulsing red          halo + DOWN badge</b> means down (fill colour itself is the Space          category). {edit_note}Scroll or pinch to zoom, drag the background          to pan, click a router for its graphs,          <b>click a link for the facing-interface traffic graphs</b>.</p>\
+        "<p>Network topology — {node_count} routers, {edge_count} links,          styled like the Topologi Router Turbo Space: circle size and the          number inside follow link degree, name + IP sit below each router,          every link has its own colour and number pill. Source: one canonical          JSON on the server (shared with the Space via chat sync). Status is          live from Monitor/poller, refreshed every 20 s — a <b>pulsing red          halo + DOWN badge</b> means down (fill colour itself is the Space          category). {edit_note}Scroll or pinch to zoom, drag the background          to pan, click a router for its graphs,          <b>hover a link for a traffic preview, click it for the facing-interface traffic graphs</b>.</p>\
          {sim_note}{alert}\
          <div class=\"topo-toolbar\">\
            <button type=\"button\" id=\"topo-zoom-out\" aria-label=\"Zoom out\">−</button>\
            <button type=\"button\" id=\"topo-reset-view\">Reset view</button>\
            <button type=\"button\" id=\"topo-zoom-in\" aria-label=\"Zoom in\">+</button>\
            <button type=\"button\" id=\"topo-fit\">Fit</button>\
-           {reset_btn}\
+           {reset_btn}{edit_btn}\
            <span id=\"topo-save-state\" class=\"topo-save-state\"></span>\
-           <span class=\"topo-hint\">Drag router = move · drag background = pan · wheel/pinch = zoom · click link = interface graphs</span>\
+           <span class=\"topo-hint\">Drag router = move · drag background = pan · wheel/pinch = zoom · hover link = traffic preview · click link = interface graphs</span>\
          </div>\
+         {editor_panel}\
          <div class=\"topo-wrap\" id=\"topo-wrap\">\
            <svg id=\"topo-svg\" role=\"img\" aria-label=\"Network topology\"></svg>\
            <svg id=\"topo-minimap\" aria-hidden=\"true\"></svg>\
            <div id=\"topo-tip\" class=\"topo-tip\" style=\"display:none\"></div>\
+           <div id=\"topo-hover\" class=\"topo-hover\" style=\"display:none\"></div>\
          </div>\
          <div class=\"topo-legend\" aria-label=\"Topology legend\">\
            <span><i class=\"dot\" style=\"background:#f97316\"></i>Special node</span>\
@@ -796,6 +2158,37 @@ pub async fn topology_page(
          <script>window.BIDARA_TOPOLOGY = {data_json};</script>\
          <script>{TOPOLOGY_JS}</script>",
         alert = alarm::alert_controls_html(&alarm_prefs),
+        edit_btn = if can_edit {
+            "<button type=\"button\" id=\"topo-edit-toggle\" aria-pressed=\"false\">✎ Edit topology</button>"
+        } else {
+            ""
+        },
+        editor_panel = if can_edit {
+            "<section id=\"topo-editor\" class=\"topo-editor\" style=\"display:none\" aria-label=\"Topology editor\">\
+               <div class=\"topo-editor-head\"><b>Topology editor</b>\
+               <span class=\"topo-hint\">Routers come from registered Devices first; manual entry is the fallback. Changes save to the canonical topology JSON and are audit-logged. In edit mode, clicking a router or link opens its form.</span></div>\
+               <div id=\"topo-editor-msg\"></div>\
+               <div class=\"topo-editor-grid\">\
+                 <div class=\"topo-editor-col\">\
+                   <div class=\"topo-editor-bar\"><b>Routers</b>\
+                   <input type=\"search\" id=\"topo-node-search\" placeholder=\"Search router / IP…\">\
+                   <button type=\"button\" id=\"topo-add-node\">+ Add router</button></div>\
+                   <div id=\"topo-node-list\" class=\"topo-editor-list\"></div>\
+                 </div>\
+                 <div class=\"topo-editor-col\">\
+                   <div class=\"topo-editor-bar\"><b>Links</b>\
+                   <input type=\"search\" id=\"topo-link-search\" placeholder=\"Search link…\">\
+                   <button type=\"button\" id=\"topo-add-link\">+ Add link</button></div>\
+                   <div id=\"topo-link-list\" class=\"topo-editor-list\"></div>\
+                 </div>\
+                 <div class=\"topo-editor-col topo-editor-formcol\">\
+                   <div id=\"topo-editor-form\"><p class=\"topo-hint\">Pick <b>Add router</b>, <b>Add link</b>, or Edit on a row — the form appears here.</p></div>\
+                 </div>\
+               </div>\
+             </section>"
+        } else {
+            ""
+        },
         reset_btn = if can_edit {
             "<button type=\"button\" id=\"topo-reset\">Reset layout</button>"
         } else {
@@ -836,6 +2229,40 @@ mod tests {
             "Artorius Lontar Router",
         );
         assert!(hit > miss + 20, "hit={hit} miss={miss}");
+    }
+
+    #[test]
+    fn valid_ip_accepts_v4_v6_rejects_junk() {
+        assert!(valid_ip("192.0.2.1"));
+        assert!(valid_ip("2001:db8::1"));
+        assert!(!valid_ip("router-1"));
+        assert!(!valid_ip("999.1.1.1"));
+        assert!(!valid_ip(""));
+    }
+
+    #[test]
+    fn duplicate_link_is_order_free_and_except_self() {
+        let edges = vec![
+            ("a".to_string(), "b".to_string()),
+            ("b".to_string(), "c".to_string()),
+        ];
+        assert!(duplicate_link(&edges, "b", "a", None));
+        assert!(!duplicate_link(&edges, "a", "b", Some(0)));
+        assert!(!duplicate_link(&edges, "a", "c", None));
+    }
+
+    #[test]
+    fn iface_label_matches_interface_names() {
+        assert!(iface_label_matches("ether3.PEER", "ether3"));
+        assert!(iface_label_matches("xe2.112 500M", "xe2.112"));
+        assert!(iface_label_matches("ether3", "Ether3"));
+        assert!(!iface_label_matches("ether30.PEER", "ether3"));
+        assert!(iface_label_matches(
+            "ether3.PEER.ROCKET",
+            "ether3.PEER.ROCKET-Lite"
+        ));
+        assert!(!iface_label_matches("vlan24-LIDAH", "ether5"));
+        assert!(!iface_label_matches("ether3", ""));
     }
 
     #[test]

@@ -4193,6 +4193,42 @@ pub fn router_with_state(state: AppState) -> Router {
             "/api/topology/graph-search",
             get(topology::topology_graph_search_api),
         )
+        .route(
+            "/api/topology/device-search",
+            get(topology::topology_device_search_api),
+        )
+        .route(
+            "/api/topology/link-preview",
+            get(topology::topology_link_preview_api),
+        )
+        .route(
+            "/api/topology/interfaces",
+            get(topology::topology_interfaces_api),
+        )
+        .route(
+            "/api/topology/nodes",
+            axum::routing::post(topology::topology_node_create),
+        )
+        .route(
+            "/api/topology/nodes/update",
+            axum::routing::post(topology::topology_node_update),
+        )
+        .route(
+            "/api/topology/nodes/delete",
+            axum::routing::post(topology::topology_node_delete),
+        )
+        .route(
+            "/api/topology/links",
+            axum::routing::post(topology::topology_link_create),
+        )
+        .route(
+            "/api/topology/links/update",
+            axum::routing::post(topology::topology_link_update),
+        )
+        .route(
+            "/api/topology/links/delete",
+            axum::routing::post(topology::topology_link_delete),
+        )
         .route("/api/monitor/status", get(monitor_status_api))
         .route("/api/poller/status", get(poller_status_api))
         .route("/api/menu", get(menu_api))

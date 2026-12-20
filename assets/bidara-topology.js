@@ -95,14 +95,38 @@
       "class": "topo-pill-text", "text-anchor": "middle", y: 3.5
     }, pill);
     pillText.textContent = e.id;
-    g.addEventListener("click", function (ev) { ev.stopPropagation(); openLink(e); });
+    g.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      hideHover();
+      if (editMode) { openLinkForm(e); return; }
+      // Sentuh (tanpa hover): tap pertama = preview, tap lagi = pop-up besar.
+      if (window.matchMedia && window.matchMedia("(hover: none)").matches &&
+          touchPreviewEdge !== e) {
+        touchPreviewEdge = e;
+        scheduleHover(e, ev);
+        return;
+      }
+      touchPreviewEdge = null;
+      openLink(e);
+    });
     g.addEventListener("keydown", function (ev) {
-      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openLink(e); }
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        if (editMode) openLinkForm(e); else openLink(e);
+      }
+    });
+    g.addEventListener("pointerenter", function (ev) {
+      if (ev.pointerType === "mouse" || ev.pointerType === "pen") scheduleHover(e, ev);
     });
     g.addEventListener("pointermove", function (ev) {
-      showTip(ev, "<b>Link " + e.id + "</b> " + esc(label) + "<br>Click for interface graphs");
+      if ((ev.pointerType === "mouse" || ev.pointerType === "pen") &&
+          hoverBox && hoverBox.style.display !== "none" && hoverEdge === e) {
+        positionHover(ev.clientX, ev.clientY);
+      }
     });
-    g.addEventListener("pointerleave", hideTip);
+    g.addEventListener("pointerleave", function () {
+      if (touchPreviewEdge !== e) hideHover();
+    });
     linkEls.push({ edge: e, path: path, hit: hit, pill: pill });
   });
 
@@ -265,6 +289,8 @@
   svg.addEventListener("pointerdown", function (ev) {
     if (ev.target !== svg && ev.target !== root && ev.target !== gridRect) return;
     selectNode(null);
+    touchPreviewEdge = null;
+    hideHover();
     pointers.set(ev.pointerId, svgPoint(ev));
     svg.setPointerCapture(ev.pointerId);
     if (pointers.size === 1) {
@@ -347,6 +373,8 @@
       target.removeEventListener("pointercancel", up);
       if (moved && canEdit) {
         scheduleSave(n);
+      } else if (!moved && editMode) {
+        openNodeForm(n);
       } else if (!moved) {
         location.href = n.device_id ? "/graphs?device_id=" + n.device_id : "/admin/monitor";
       }
@@ -637,6 +665,531 @@
       }
     });
   }
+
+
+  /* ---------- Hover link: preview traffic mini ---------- */
+  var hoverBox = document.getElementById("topo-hover");
+  var hoverTimer = null, hoverEdge = null, hoverCache = {};
+  var touchPreviewEdge = null;
+  function fmtBps(v) {
+    if (v == null || !isFinite(v)) return "—";
+    var abs = Math.abs(v);
+    if (abs >= 1e9) return (v / 1e9).toFixed(2) + " Gbps";
+    if (abs >= 1e6) return (v / 1e6).toFixed(1) + " Mbps";
+    if (abs >= 1e3) return (v / 1e3).toFixed(1) + " kbps";
+    return v.toFixed(0) + " bps";
+  }
+  function sparkline(series, w, h) {
+    var max = 0;
+    series.forEach(function (s) {
+      (s.points || []).forEach(function (v) { if (v != null && v > max) max = v; });
+    });
+    if (!max) max = 1;
+    var colors = ["#16a34a", "#2563eb"];
+    var paths = series.map(function (s, si) {
+      var pts = s.points || [], d = "", started = false;
+      pts.forEach(function (v, i) {
+        if (v == null) { started = false; return; }
+        var x = (i / Math.max(1, pts.length - 1)) * (w - 4) + 2;
+        var y = h - 3 - (v / max) * (h - 8);
+        d += (started ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1) + " ";
+        started = true;
+      });
+      return '<path d="' + d + '" fill="none" stroke="' + colors[si % 2] +
+        '" stroke-width="1.8" stroke-linejoin="round"/>';
+    }).join("");
+    return '<svg width="' + w + '" height="' + h + '" class="topo-spark">' + paths + "</svg>";
+  }
+  function renderHover(edge, out) {
+    var html = '<div class="topo-hover-head"><b>Link ' + edge.id + "</b> " +
+      esc(out.a.hostname) + " ↔ " + esc(out.b.hostname) +
+      '<span class="topo-hint"> last 1h · click for full graphs</span></div>';
+    (out.sides || []).forEach(function (side) {
+      html += '<div class="topo-hover-side"><b>' + esc(shortName(side.node)) + "</b> ";
+      if (side.mapped) {
+        html += '<span class="topo-iface">' + esc(side.interface || "") + "</span> → " +
+          esc(shortName(side.peer));
+        if (side.series && side.series.length) {
+          html += sparkline(side.series, 272, 44);
+          html += '<div class="topo-hover-vals">' + side.series.map(function (s, i) {
+            return '<span class="' + (i === 0 ? "val-down" : "val-up") + '">' +
+              esc(s.name) + " <b>" + fmtBps(s.current) + "</b></span>";
+          }).join(" · ") + "</div>";
+        } else {
+          html += '<div class="topo-hint">No samples in the last hour.</div>';
+        }
+      } else if (side.candidate) {
+        html += '<span class="topo-hint">not mapped yet — top candidate</span><br>' +
+          '<span class="topo-iface">' + esc(side.candidate.interface || "") + "</span> " +
+          esc(side.candidate.title || "") +
+          ' <span class="topo-hint">(score ' + side.candidate.score +
+          (side.candidate.confident ? ", confident" : "") + ")</span>" +
+          '<div class="topo-hint">Click the link to assign the interface graph.</div>';
+      } else {
+        html += '<span class="topo-hint">no interface graph candidate on the matched device — click to assign.</span>';
+      }
+      html += "</div>";
+    });
+    hoverBox.innerHTML = html;
+  }
+  function positionHover(clientX, clientY) {
+    var r = wrap.getBoundingClientRect();
+    hoverBox.style.display = "block";
+    var w = hoverBox.offsetWidth, h = hoverBox.offsetHeight;
+    var x = clientX - r.left + 16, y = clientY - r.top + 16;
+    if (x + w > r.width - 6) x = clientX - r.left - w - 12;
+    if (y + h > r.height - 6) y = clientY - r.top - h - 12;
+    hoverBox.style.left = Math.max(6, x) + "px";
+    hoverBox.style.top = Math.max(6, y) + "px";
+  }
+  function hideHover() {
+    clearTimeout(hoverTimer);
+    hoverEdge = null;
+    if (hoverBox) hoverBox.style.display = "none";
+  }
+  function scheduleHover(edge, ev) {
+    if (!hoverBox || editMode) return;
+    hoverEdge = edge;
+    clearTimeout(hoverTimer);
+    var cx = ev.clientX, cy = ev.clientY;
+    hoverTimer = setTimeout(async function () {
+      if (hoverEdge !== edge) return;
+      var key = edge.a + "|" + edge.b;
+      var cached = hoverCache[key];
+      if (cached && Date.now() - cached.at < 60000) {
+        renderHover(edge, cached.out);
+        positionHover(cx, cy);
+        return;
+      }
+      hoverBox.innerHTML = '<div class="topo-hover-head">Loading traffic…</div>';
+      positionHover(cx, cy);
+      try {
+        var resp = await fetch("/api/topology/link-preview?a=" +
+          encodeURIComponent(edge.a) + "&b=" + encodeURIComponent(edge.b));
+        if (!resp.ok) throw new Error("http " + resp.status);
+        var out = await resp.json();
+        hoverCache[key] = { at: Date.now(), out: out };
+        if (hoverEdge !== edge) return;
+        renderHover(edge, out);
+        positionHover(cx, cy);
+      } catch (e) {
+        if (hoverEdge === edge) {
+          hoverBox.innerHTML = '<div class="topo-hover-head">Preview failed: ' +
+            esc(e.message) + "</div>";
+          positionHover(cx, cy);
+        }
+      }
+    }, 350);
+  }
+
+  /* ---------- Editor topologi (form CRUD) ---------- */
+  var editMode = false;
+  var editorEl = document.getElementById("topo-editor");
+  var editToggle = document.getElementById("topo-edit-toggle");
+  function editorMsg(html, isError) {
+    var m = document.getElementById("topo-editor-msg");
+    if (m) m.innerHTML = html ? '<div class="' + (isError ? "error" : "notice") + '">' + html + "</div>" : "";
+  }
+  async function editorPost(url, payload) {
+    var resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    var out = {};
+    try { out = await resp.json(); } catch (e) { /* empty */ }
+    if (!resp.ok) throw new Error(out.error || ("http " + resp.status));
+    return out;
+  }
+  function nodeOptions(selected) {
+    return nodes.slice().sort(function (x, y) {
+      return x.hostname.localeCompare(y.hostname);
+    }).map(function (n) {
+      return '<option value="' + esc(n.id) + '"' +
+        (n.id === selected ? " selected" : "") + ">" +
+        esc(n.hostname) + " (" + esc(n.ip) + ")</option>";
+    }).join("");
+  }
+  function renderEditorLists() {
+    if (!editorEl) return;
+    var nq = (document.getElementById("topo-node-search").value || "").toLowerCase();
+    var lq = (document.getElementById("topo-link-search").value || "").toLowerCase();
+    var nlist = document.getElementById("topo-node-list");
+    nlist.innerHTML = nodes.filter(function (n) {
+      return !nq || (n.hostname + " " + n.ip + " " + (n.region || "")).toLowerCase().includes(nq);
+    }).sort(function (x, y) { return x.hostname.localeCompare(y.hostname); })
+      .map(function (n) {
+        var linked = !!n.device_id;
+        return '<div class="topo-editor-row"><div class="topo-editor-row-main">' +
+          "<b>" + esc(shortName(n.hostname)) + '</b> <span class="mono">' + esc(n.ip) + "</span><br>" +
+          '<span class="topo-hint">' + esc(n.status) + " · degree " + degree(n) +
+          (n.region ? " · " + esc(n.region) : "") + "</span> " +
+          (linked
+            ? '<span class="topo-badge topo-badge-device">device #' + n.device_id + "</span>"
+            : '<span class="topo-badge topo-badge-manual">manual node</span>') +
+          '</div><div class="topo-editor-row-btns">' +
+          '<button type="button" data-edit-node="' + esc(n.id) + '">Edit</button>' +
+          '<button type="button" class="danger" data-del-node="' + esc(n.id) + '">Delete</button>' +
+          "</div></div>";
+      }).join("") || '<p class="topo-hint">No routers match.</p>';
+    var llist = document.getElementById("topo-link-list");
+    llist.innerHTML = edges.filter(function (e) {
+      var a = byId[e.a], b = byId[e.b];
+      var text = ("#" + e.id + " " + (a ? a.hostname : e.a) + " " +
+        (b ? b.hostname : e.b) + " " + e.type + " " + (e.note || "")).toLowerCase();
+      return !lq || text.includes(lq);
+    }).map(function (e) {
+      var a = byId[e.a], b = byId[e.b];
+      return '<div class="topo-editor-row"><div class="topo-editor-row-main">' +
+        "<b>#" + e.id + "</b> " + esc(a ? shortName(a.hostname) : e.a) + " ↔ " +
+        esc(b ? shortName(b.hostname) : e.b) + "<br>" +
+        '<span class="topo-hint">' + esc(e.type) + " · confidence " + esc(e.confidence) +
+        (e.interface_a || e.interface_b
+          ? " · " + esc(e.interface_a || "?") + " ↔ " + esc(e.interface_b || "?")
+          : "") +
+        (e.note ? " · " + esc(e.note) : "") + "</span></div>" +
+        '<div class="topo-editor-row-btns">' +
+        '<button type="button" data-graphs-link="' + e.id + '">Graphs</button>' +
+        '<button type="button" data-edit-link="' + e.id + '">Edit</button>' +
+        '<button type="button" class="danger" data-del-link="' + e.id + '">Delete</button>' +
+        "</div></div>";
+    }).join("") || '<p class="topo-hint">No links match.</p>';
+    nlist.querySelectorAll("[data-edit-node]").forEach(function (btn) {
+      btn.addEventListener("click", function () { openNodeForm(byId[btn.dataset.editNode]); });
+    });
+    nlist.querySelectorAll("[data-del-node]").forEach(function (btn) {
+      btn.addEventListener("click", function () { deleteNode(byId[btn.dataset.delNode]); });
+    });
+    llist.querySelectorAll("[data-edit-link]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        openLinkForm(edges.filter(function (e) { return e.id === Number(btn.dataset.editLink); })[0]);
+      });
+    });
+    llist.querySelectorAll("[data-del-link]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        deleteLink(edges.filter(function (e) { return e.id === Number(btn.dataset.delLink); })[0]);
+      });
+    });
+    llist.querySelectorAll("[data-graphs-link]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        openLink(edges.filter(function (e) { return e.id === Number(btn.dataset.graphsLink); })[0]);
+      });
+    });
+  }
+  function formField(label, inner) {
+    return '<label class="topo-form-field"><span>' + label + "</span>" + inner + "</label>";
+  }
+  function openNodeForm(node) {
+    var isNew = !node;
+    node = node || { hostname: "", ip: "", region: "", color: "blue", verify: "manual", device_id: null, x: "", y: "" };
+    var box = document.getElementById("topo-editor-form");
+    box.innerHTML =
+      "<h3>" + (isNew ? "Add router" : "Edit router — " + esc(shortName(node.hostname))) + "</h3>" +
+      '<div class="topo-form-source">' +
+      '<label><input type="radio" name="topo-src" value="device"' + (node.device_id || isNew ? " checked" : "") +
+      "> From registered Device</label>" +
+      '<label><input type="radio" name="topo-src" value="manual"' + (!node.device_id && !isNew ? " checked" : "") +
+      "> Manual (not a device yet)</label></div>" +
+      '<div id="topo-device-picker">' +
+      formField("Registered device (search hostname / IP)",
+        '<input type="search" id="nf-device-search" placeholder="Type to search devices…" autocomplete="off">') +
+      '<div id="nf-device-results" class="topo-device-results"></div>' +
+      '<p class="topo-hint" id="nf-device-chosen">' +
+      (node.device_id
+        ? "Linked to device #" + node.device_id + " — live status follows that device."
+        : "Pick a device: hostname + IP fill in automatically and live status follows it.") +
+      "</p></div>" +
+      formField("Hostname", '<input id="nf-hostname" value="' + esc(node.hostname) + '" maxlength="120">') +
+      formField("IP address", '<input id="nf-ip" value="' + esc(node.ip) + '" placeholder="10.0.0.1">') +
+      formField("Region", '<input id="nf-region" value="' + esc(node.region || "") + '" maxlength="80">') +
+      formField("Category", '<select id="nf-color">' +
+        '<option value="blue"' + (node.color === "blue" ? " selected" : "") + ">Auto (hub/router/leaf by degree)</option>" +
+        '<option value="orange"' + (node.color === "orange" ? " selected" : "") + ">Special (orange)</option>" +
+        '<option value="red"' + (node.color === "red" ? " selected" : "") + ">Jakarta (red)</option></select>") +
+      formField("Verification", '<select id="nf-verify">' +
+        ["verified", "manual", "unverified"].map(function (v) {
+          return '<option value="' + v + '"' + (node.verify === v ? " selected" : "") + ">" + v + "</option>";
+        }).join("") + "</select>") +
+      '<div class="topo-form-xy">' +
+      formField("Position X", '<input id="nf-x" type="number" step="1" value="' + (node.x === "" ? "" : Math.round(node.x)) + '">') +
+      formField("Position Y", '<input id="nf-y" type="number" step="1" value="' + (node.y === "" ? "" : Math.round(node.y)) + '">') +
+      "</div>" +
+      '<label class="topo-form-check" id="nf-register-wrap"><input type="checkbox" id="nf-register"> ' +
+      "Also register as a Bidara Device (SNMP/graphs completed later in Devices)</label>" +
+      '<div class="topo-form-btns"><button type="button" id="nf-save" class="addlink" style="float:none">' +
+      (isNew ? "Add router" : "Save router") + "</button>" +
+      '<button type="button" id="nf-cancel">Cancel</button></div>' +
+      '<div id="nf-error"></div>';
+    var chosenDevice = node.device_id || null;
+    var srcRadios = box.querySelectorAll('input[name="topo-src"]');
+    function applySource() {
+      var src = box.querySelector('input[name="topo-src"]:checked').value;
+      document.getElementById("topo-device-picker").style.display = src === "device" ? "" : "none";
+      document.getElementById("nf-register-wrap").style.display =
+        src === "manual" && isNew ? "" : "none";
+      if (src === "manual") chosenDevice = null;
+    }
+    srcRadios.forEach(function (r) { r.addEventListener("change", applySource); });
+    applySource();
+    var search = document.getElementById("nf-device-search");
+    var timer = null;
+    search.addEventListener("input", function () {
+      clearTimeout(timer);
+      timer = setTimeout(async function () {
+        var q = search.value.trim();
+        var results = document.getElementById("nf-device-results");
+        if (q.length < 2) { results.innerHTML = ""; return; }
+        try {
+          var resp = await fetch("/api/topology/device-search?q=" + encodeURIComponent(q));
+          if (!resp.ok) throw new Error("http " + resp.status);
+          var out = await resp.json();
+          results.innerHTML = out.devices.map(function (d) {
+            return '<button type="button" class="topo-device-opt" data-id="' + d.id +
+              '" data-desc="' + esc(d.description) + '" data-host="' + esc(d.hostname) + '">' +
+              '<span class="topo-status-dot status-' + esc(d.status) + '"></span><b>' +
+              esc(d.description) + '</b> <span class="mono">' + esc(d.hostname) + "</span> " +
+              '<span class="topo-hint">' + esc(d.status) + (d.disabled ? " · disabled" : "") +
+              " · device #" + d.id + "</span></button>";
+          }).join("") || '<p class="topo-hint">No registered devices match.</p>';
+          results.querySelectorAll(".topo-device-opt").forEach(function (btn) {
+            btn.addEventListener("click", function () {
+              chosenDevice = Number(btn.dataset.id);
+              document.getElementById("nf-hostname").value = btn.dataset.desc;
+              if (/^[0-9.]+$/.test(btn.dataset.host) || btn.dataset.host.includes(":")) {
+                document.getElementById("nf-ip").value = btn.dataset.host;
+              }
+              document.getElementById("nf-device-chosen").textContent =
+                "Linked to device #" + chosenDevice + " (" + btn.dataset.desc +
+                ") — hostname/IP filled from the device, edit if needed.";
+              results.innerHTML = "";
+              search.value = btn.dataset.desc;
+            });
+          });
+        } catch (e) {
+          results.innerHTML = '<p class="topo-hint">Device search failed: ' + esc(e.message) + "</p>";
+        }
+      }, 300);
+    });
+    document.getElementById("nf-cancel").addEventListener("click", function () {
+      box.innerHTML = '<p class="topo-hint">Cancelled.</p>';
+    });
+    document.getElementById("nf-save").addEventListener("click", async function () {
+      var src = box.querySelector('input[name="topo-src"]:checked').value;
+      var payload = {
+        hostname: document.getElementById("nf-hostname").value.trim(),
+        ip: document.getElementById("nf-ip").value.trim(),
+        region: document.getElementById("nf-region").value.trim(),
+        color: document.getElementById("nf-color").value,
+        verify: document.getElementById("nf-verify").value,
+        device_id: src === "device" ? chosenDevice : null,
+        register_device: src === "manual" &&
+          document.getElementById("nf-register").checked,
+        x: document.getElementById("nf-x").value === "" ? null
+          : Number(document.getElementById("nf-x").value),
+        y: document.getElementById("nf-y").value === "" ? null
+          : Number(document.getElementById("nf-y").value)
+      };
+      var errBox = document.getElementById("nf-error");
+      if (src === "device" && !chosenDevice) {
+        errBox.innerHTML = '<div class="error">Pick a registered device first, or switch to Manual.</div>';
+        return;
+      }
+      try {
+        if (isNew) {
+          await editorPost("/api/topology/nodes", payload);
+        } else {
+          payload.id = node.id;
+          await editorPost("/api/topology/nodes/update", payload);
+        }
+        location.reload();
+      } catch (e) {
+        errBox.innerHTML = '<div class="error">' + esc(e.message) + "</div>";
+      }
+    });
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  async function deleteNode(node) {
+    if (!node) return;
+    var linkCount = edges.filter(function (e) { return e.a === node.id || e.b === node.id; }).length;
+    if (!confirm("Delete router " + node.hostname + " (" + node.ip + ")?\n" +
+      linkCount + " link(s) connected to it will also be removed, " +
+      "including their interface-graph mappings. The Bidara Device itself is NOT deleted.")) return;
+    try {
+      var out = await editorPost("/api/topology/nodes/delete", { id: node.id });
+      editorMsg("Router deleted (" + out.links_removed + " links, " +
+        out.mappings_removed + " mappings removed). Reloading…");
+      setTimeout(function () { location.reload(); }, 600);
+    } catch (e) { editorMsg(esc(e.message), true); }
+  }
+  function openLinkForm(edge) {
+    var isNew = !edge;
+    edge = edge || { id: null, a: nodes[0] && nodes[0].id, b: nodes[1] && nodes[1].id, type: "physical", confidence: "ok", note: "" };
+    var box = document.getElementById("topo-editor-form");
+    box.innerHTML =
+      "<h3>" + (isNew ? "Add link" : "Edit link #" + edge.id) + "</h3>" +
+      formField("Router A", '<select id="lf-a">' + nodeOptions(edge.a) + "</select>") +
+      '<div class="topo-iface-picker" id="lf-iface-a"></div>' +
+      formField("Router B", '<select id="lf-b">' + nodeOptions(edge.b) + "</select>") +
+      '<div class="topo-iface-picker" id="lf-iface-b"></div>' +
+      formField("Type", '<select id="lf-type">' +
+        '<option value="physical"' + (edge.type === "physical" ? " selected" : "") + ">physical</option>" +
+        '<option value="vlan"' + (edge.type === "vlan" ? " selected" : "") + ">vlan</option></select>") +
+      formField("Confidence", '<select id="lf-confidence">' +
+        '<option value="ok"' + (edge.confidence === "ok" ? " selected" : "") + ">ok</option>" +
+        '<option value="low"' + (edge.confidence === "low" ? " selected" : "") + ">low (thin line)</option></select>") +
+      formField("Note", '<input id="lf-note" value="' + esc(edge.note || "") + '" maxlength="200" placeholder="e.g. ether3 ↔ ether5, AF60 radio">') +
+      '<p class="topo-hint">Pick the SNMP interface on each router that connects to the other side — ' +
+      "the chosen interfaces become the link's traffic-graph mapping for hover preview and the click pop-up. " +
+      "Changing the endpoints clears the previous mapping.</p>" +
+      '<div class="topo-form-btns"><button type="button" id="lf-save" class="addlink" style="float:none">' +
+      (isNew ? "Add link" : "Save link") + "</button>" +
+      '<button type="button" id="lf-cancel">Cancel</button></div>' +
+      '<div id="lf-error"></div>';
+    document.getElementById("lf-cancel").addEventListener("click", function () {
+      box.innerHTML = '<p class="topo-hint">Cancelled.</p>';
+    });
+    var chosenIface = {
+      a: edge.interface_a ? { name: edge.interface_a, if_index: edge.ifindex_a || null } : null,
+      b: edge.interface_b ? { name: edge.interface_b, if_index: edge.ifindex_b || null } : null
+    };
+    function loadInterfaces(side, refresh) {
+      var nodeId = document.getElementById("lf-" + side).value;
+      var node = byId[nodeId];
+      var picker = document.getElementById("lf-iface-" + side);
+      picker.innerHTML = '<p class="topo-hint">Loading SNMP interfaces of ' +
+        esc(node ? shortName(node.hostname) : nodeId) + "…</p>";
+      fetch("/api/topology/interfaces?node=" + encodeURIComponent(nodeId) +
+        (refresh ? "&refresh=1" : ""))
+        .then(function (resp) {
+          if (!resp.ok) throw new Error("http " + resp.status);
+          return resp.json();
+        })
+        .then(function (out) {
+          var list = out.interfaces || [];
+          var html = '<div class="topo-iface-head"><b>Interface on ' +
+            esc(node ? shortName(node.hostname) : nodeId) + "</b>" +
+            '<button type="button" class="topo-iface-refresh">↻ Refresh interfaces</button></div>' +
+            '<input type="search" class="topo-iface-search" placeholder="Filter interface / alias…">' +
+            '<div class="topo-iface-list">';
+          if (!list.length) {
+            html += '<p class="topo-hint">No interfaces found.</p>';
+          }
+          list.forEach(function (i) {
+            var selected = chosenIface[side] && chosenIface[side].name === i.name;
+            var cur = (i.current || []).filter(function (v) { return v != null; });
+            html += '<button type="button" class="topo-iface-opt' +
+              (selected ? " selected" : "") + '" data-name="' + esc(i.name) +
+              '" data-ifindex="' + (i.if_index == null ? "" : i.if_index) + '">' +
+              '<span class="topo-status-dot status-' + esc(i.oper_status) + '"></span>' +
+              "<b>" + esc(i.name) + "</b>" +
+              (i.alias && i.alias !== i.name ? ' <span class="topo-hint">' + esc(i.alias) + "</span>" : "") +
+              '<br><span class="topo-hint">' + esc(i.oper_status) +
+              (i.speed_mbps ? " · " + i.speed_mbps + " Mbps" : "") +
+              (cur.length ? " · now " + cur.map(fmtBps).join(" / ") : "") +
+              (i.graph_id ? " · graph #" + i.graph_id : " · no traffic graph") +
+              (i.used_by_link && i.used_by_link !== edge.id
+                ? ' · <b class="topo-used">used by link #' + i.used_by_link + "</b>" : "") +
+              "</span></button>";
+          });
+          html += "</div>" +
+            '<p class="topo-hint">' + esc(out.source_note || "") +
+            (out.cached ? " (cached, Refresh re-walks SNMP)" : "") + "</p>" +
+            '<p class="topo-iface-chosen">' +
+            (chosenIface[side]
+              ? "Selected: <b>" + esc(chosenIface[side].name) + "</b>"
+              : "No interface selected for this side.") + "</p>";
+          picker.innerHTML = html;
+          picker.querySelector(".topo-iface-refresh").addEventListener("click", function () {
+            loadInterfaces(side, true);
+          });
+          var filter = picker.querySelector(".topo-iface-search");
+          filter.addEventListener("input", function () {
+            var q = filter.value.toLowerCase();
+            picker.querySelectorAll(".topo-iface-opt").forEach(function (btn) {
+              btn.style.display = btn.textContent.toLowerCase().includes(q) ? "" : "none";
+            });
+          });
+          picker.querySelectorAll(".topo-iface-opt").forEach(function (btn) {
+            btn.addEventListener("click", function () {
+              chosenIface[side] = {
+                name: btn.dataset.name,
+                if_index: btn.dataset.ifindex === "" ? null : Number(btn.dataset.ifindex)
+              };
+              picker.querySelectorAll(".topo-iface-opt").forEach(function (x) {
+                x.classList.toggle("selected", x === btn);
+              });
+              picker.querySelector(".topo-iface-chosen").innerHTML =
+                "Selected: <b>" + esc(chosenIface[side].name) + "</b>";
+            });
+          });
+        })
+        .catch(function (e) {
+          picker.innerHTML = '<p class="topo-hint">Interfaces failed to load: ' +
+            esc(e.message) + "</p>";
+        });
+    }
+    ["a", "b"].forEach(function (side) {
+      document.getElementById("lf-" + side).addEventListener("change", function () {
+        chosenIface[side] = null;
+        loadInterfaces(side, false);
+      });
+      loadInterfaces(side, false);
+    });
+    document.getElementById("lf-save").addEventListener("click", async function () {
+      var payload = {
+        a: document.getElementById("lf-a").value,
+        b: document.getElementById("lf-b").value,
+        type: document.getElementById("lf-type").value,
+        confidence: document.getElementById("lf-confidence").value,
+        note: document.getElementById("lf-note").value.trim(),
+        interface_a: chosenIface.a ? chosenIface.a.name : "",
+        interface_b: chosenIface.b ? chosenIface.b.name : "",
+        ifindex_a: chosenIface.a ? chosenIface.a.if_index : null,
+        ifindex_b: chosenIface.b ? chosenIface.b.if_index : null
+      };
+      try {
+        if (isNew) {
+          await editorPost("/api/topology/links", payload);
+        } else {
+          payload.id = edge.id;
+          await editorPost("/api/topology/links/update", payload);
+        }
+        location.reload();
+      } catch (e) {
+        document.getElementById("lf-error").innerHTML =
+          '<div class="error">' + esc(e.message) + "</div>";
+      }
+    });
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  async function deleteLink(edge) {
+    if (!edge) return;
+    var a = byId[edge.a], b = byId[edge.b];
+    if (!confirm("Delete link #" + edge.id + " " +
+      (a ? a.hostname : edge.a) + " ↔ " + (b ? b.hostname : edge.b) +
+      "?\nIts saved interface-graph mapping will be cleared.")) return;
+    try {
+      await editorPost("/api/topology/links/delete", { id: edge.id });
+      editorMsg("Link deleted. Reloading…");
+      setTimeout(function () { location.reload(); }, 600);
+    } catch (e) { editorMsg(esc(e.message), true); }
+  }
+  if (editToggle && editorEl) {
+    editToggle.addEventListener("click", function () {
+      editMode = !editMode;
+      editorEl.style.display = editMode ? "" : "none";
+      editToggle.setAttribute("aria-pressed", editMode ? "true" : "false");
+      editToggle.textContent = editMode ? "✎ Editing — click to finish" : "✎ Edit topology";
+      document.body.classList.toggle("topo-editing", editMode);
+      hideHover();
+      if (editMode) renderEditorLists();
+    });
+    document.getElementById("topo-add-node").addEventListener("click", function () { openNodeForm(null); });
+    document.getElementById("topo-add-link").addEventListener("click", function () { openLinkForm(null); });
+    document.getElementById("topo-node-search").addEventListener("input", renderEditorLists);
+    document.getElementById("topo-link-search").addEventListener("input", renderEditorLists);
+  }
+
 
   fit();
   reportDown();
