@@ -183,6 +183,8 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         | "/api/topology/graph-search" => "topology.view",
         p if p.starts_with("/api/topology/") && post => "topology.edit",
         "/api/monitor/status" => "monitor.view",
+        "/propagation" => "monitor.view",
+        p if p.starts_with("/api/propagation/") => "monitor.view",
         "/api/poller/status" => "poller.view",
         "/api/menu" => "console.view",
         "/admin/graphs" => "graph_management.view",

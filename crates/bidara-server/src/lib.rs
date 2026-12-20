@@ -25,6 +25,7 @@ pub mod backup;
 pub mod devices;
 pub mod export_png;
 pub mod graph;
+pub mod propagation;
 pub mod reports;
 pub mod secrets;
 pub mod telegram;
@@ -215,6 +216,7 @@ fn shell(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> Stri
         ("graphs", "/graphs", "graphs.view"),
         ("monitor", "/admin/monitor", "monitor.view"),
         ("Topologi", "/topology", "topology.view"),
+        ("Propagasi", "/propagation", "monitor.view"),
     ] {
         if let Some(u) = user {
             if !u.can(perm) {
@@ -547,9 +549,19 @@ async fn setup_submit(
         Ok(h) => h,
         Err(e) => return Redirect::to(&format!("/login?error={}", esc(&e))).into_response(),
     };
+    let username = username.trim().to_owned();
+    if username.is_empty() {
+        return Redirect::to("/login?error=Username+required").into_response();
+    }
+    // Install bersih tidak punya user seed: buat admin bootstrap dengan
+    // username pilihan user. Bila username sudah ada (impor Cacti),
+    // token bootstrap yang valid membuktikan kepemilikan server, jadi
+    // user itu dipromosikan menjadi admin dan password-nya diset.
     let updated = sqlx::query(
-        "UPDATE users SET password_hash=$1, must_change_password=FALSE, enabled=TRUE \
-         WHERE username=$2 AND role='admin'",
+        "INSERT INTO users (username, role, password_hash, must_change_password, enabled) \
+         VALUES ($2, 'admin', $1, FALSE, TRUE) \
+         ON CONFLICT (username) DO UPDATE SET role='admin', \
+           password_hash=EXCLUDED.password_hash, must_change_password=FALSE, enabled=TRUE",
     )
     .bind(&hash)
     .bind(&username)
@@ -4149,6 +4161,10 @@ pub fn router_with_state(state: AppState) -> Router {
             axum::routing::post(topology::topology_link_delete),
         )
         .route("/api/monitor/status", get(monitor_status_api))
+        .route("/propagation", get(propagation::propagation_page))
+        .route("/api/propagation/check", get(propagation::check_api))
+        .route("/api/propagation/asn/{asn}", get(propagation::asn_api))
+        .route("/api/propagation/traceroute", axum::routing::post(propagation::traceroute_api))
         .route("/api/poller/status", get(poller_status_api))
         .route("/api/menu", get(menu_api))
         .route("/admin/graphs", get(graph_management_page))

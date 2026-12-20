@@ -45,6 +45,8 @@ services:
     # adalah service frontend di bawah.
     expose:
       - "8180"
+    cap_add:
+      - NET_RAW
     volumes:
       - bidara-data:/var/lib/bidara
     depends_on:
