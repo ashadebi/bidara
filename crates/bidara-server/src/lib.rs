@@ -84,29 +84,55 @@ pub fn esc(s: &str) -> String {
 }
 
 async fn fetch_counts(db: &PgPool, acl: &Option<Vec<i64>>) -> Counts {
-    let q = |sql: &'static str| {
-        let db = db.clone();
-        let acl = acl.clone();
-        async move {
-            sqlx::query_scalar::<_, i64>(sql)
-                .bind(&acl)
-                .fetch_one(&db)
-                .await
-                .unwrap_or(0)
-        }
-    };
-    Counts {
-        devices: q("SELECT count(*) FROM devices WHERE ($1::bigint[] IS NULL OR id=ANY($1))").await,
-        devices_up: q("SELECT count(*) FROM devices WHERE status=3 AND NOT disabled AND ($1::bigint[] IS NULL OR id=ANY($1))").await,
-        devices_down: q("SELECT count(*) FROM devices WHERE status=1 AND NOT disabled AND ($1::bigint[] IS NULL OR id=ANY($1))").await,
-        data_sources: q("SELECT count(*) FROM data_sources WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))").await,
-        series: q("SELECT count(*) FROM series WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))").await,
-        graphs: q("SELECT count(*) FROM graphs WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))").await,
-        graph_items: q("SELECT count(*) FROM graph_items WHERE $1::bigint[] IS NULL").await,
-        poller_items: q("SELECT count(*) FROM poller_items WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))").await,
-        users: q("SELECT count(*) FROM users WHERE $1::bigint[] IS NULL").await,
-        trees: q("SELECT count(*) FROM graph_trees WHERE $1::bigint[] IS NULL").await,
+    // Satu query untuk semua KPI Console (sebelumnya 10 query berurutan).
+    let row = sqlx::query(
+        "SELECT \
+         (SELECT count(*) FROM devices WHERE ($1::bigint[] IS NULL OR id=ANY($1))) AS devices, \
+         (SELECT count(*) FROM devices WHERE status=3 AND NOT disabled AND ($1::bigint[] IS NULL OR id=ANY($1))) AS devices_up, \
+         (SELECT count(*) FROM devices WHERE status=1 AND NOT disabled AND ($1::bigint[] IS NULL OR id=ANY($1))) AS devices_down, \
+         (SELECT count(*) FROM data_sources WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))) AS data_sources, \
+         (SELECT count(*) FROM series WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))) AS series, \
+         (SELECT count(*) FROM graphs WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))) AS graphs, \
+         (SELECT count(*) FROM graph_items WHERE $1::bigint[] IS NULL) AS graph_items, \
+         (SELECT count(*) FROM poller_items WHERE ($1::bigint[] IS NULL OR device_id=ANY($1))) AS poller_items, \
+         (SELECT count(*) FROM users WHERE $1::bigint[] IS NULL) AS users, \
+         (SELECT count(*) FROM graph_trees WHERE $1::bigint[] IS NULL) AS trees",
+    )
+    .bind(acl)
+    .fetch_one(db)
+    .await;
+    match row {
+        Ok(r) => Counts {
+            devices: r.get("devices"),
+            devices_up: r.get("devices_up"),
+            devices_down: r.get("devices_down"),
+            data_sources: r.get("data_sources"),
+            series: r.get("series"),
+            graphs: r.get("graphs"),
+            graph_items: r.get("graph_items"),
+            poller_items: r.get("poller_items"),
+            users: r.get("users"),
+            trees: r.get("trees"),
+        },
+        Err(_) => Counts::default(),
     }
+}
+
+/// Estimasi jumlah sampel hypertable dari statistik planner
+/// (reltuples per chunk). count(*) penuh memindai puluhan juta baris
+/// (~0,45 dtk pada 25 juta) tiap Console/Poller dibuka; estimasi ini
+/// ~20 ms dan meleset hanya beberapa persen — label UI memakai "~".
+async fn samples_estimate(db: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT coalesce(sum(c.reltuples),0)::bigint \
+         FROM timescaledb_information.chunks ch \
+         JOIN pg_class c ON c.relname=ch.chunk_name \
+         JOIN pg_namespace n ON n.oid=c.relnamespace AND n.nspname=ch.chunk_schema \
+         WHERE ch.hypertable_name='metric_samples'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap_or(0)
 }
 
 #[derive(Serialize)]
@@ -746,10 +772,7 @@ async fn dashboard(
 }
 
 async fn poller_summary_html(db: &PgPool) -> String {
-    let samples: i64 = sqlx::query_scalar("SELECT count(*) FROM metric_samples")
-        .fetch_one(db)
-        .await
-        .unwrap_or(0);
+    let samples: i64 = samples_estimate(db).await;
     let latest = sqlx::query(
         "SELECT duration_ms, items_total, items_ok, items_failed, items_unsupported, \
                 samples_written, to_char(started_at AT TIME ZONE 'Asia/Jakarta', \
@@ -763,7 +786,7 @@ async fn poller_summary_html(db: &PgPool) -> String {
     match latest {
         Some(r) => format!(
             "<h2>Poller</h2><p>Last cycle {} WIB: {} ms, {} items (ok {}, failed {}, \
-             unsupported {}), {} samples written. Total samples in hypertable: {}. \
+             unsupported {}), {} samples written. Total samples in hypertable: ~{} (estimate). \
              Details: <a href=\"/admin/poller\">Poller page</a>.</p>",
             r.get::<String, _>("started"),
             r.get::<Option<i64>, _>("duration_ms").unwrap_or(0),
@@ -775,7 +798,7 @@ async fn poller_summary_html(db: &PgPool) -> String {
             samples
         ),
         None => {
-            format!("<h2>Poller</h2><p>No poller cycle recorded yet. Total samples: {samples}.</p>")
+            format!("<h2>Poller</h2><p>No poller cycle recorded yet. Total samples: ~{samples} (estimate).</p>")
         }
     }
 }
@@ -814,21 +837,36 @@ async fn devices_page(
         Some(db) => {
             let acl = acl_of(&user);
             let pattern = format!("%{q}%");
+            // Batch CTE: versi subquery berkorelasi 3,2 dtk pada
+            // 368 device (graphs tanpa index device_id).
             let rows = sqlx::query(
-                "SELECT d.id, d.description, d.hostname, d.status, d.disabled, \
+                "WITH g AS ( \
+                   SELECT device_id, count(*) AS c, \
+                     min(id) FILTER (WHERE title ILIKE '%advanced ping%') AS ping_graph \
+                   FROM graphs WHERE device_id IS NOT NULL GROUP BY device_id \
+                 ), ds AS ( \
+                   SELECT device_id, count(*) AS c FROM data_sources \
+                   WHERE device_id IS NOT NULL GROUP BY device_id \
+                 ), pi AS ( \
+                   SELECT device_id, \
+                     count(*) FILTER (WHERE last_status='ok') AS items_ok, \
+                     count(*) AS items_total \
+                   FROM poller_items GROUP BY device_id \
+                 ) \
+                 SELECT d.id, d.description, d.hostname, d.status, d.disabled, \
                         COALESCE(t.name,'') AS tpl, \
-                        (SELECT count(*) FROM graphs g WHERE g.device_id=d.id) AS graphs, \
-                        (SELECT count(*) FROM data_sources ds WHERE ds.device_id=d.id) AS sources, \
-                        count(pi.id) FILTER (WHERE pi.last_status='ok') AS items_ok, \
-                        count(pi.id) AS items_total, \
-                        (SELECT g.id FROM graphs g WHERE g.device_id=d.id \
-                           AND g.title ILIKE '%advanced ping%' ORDER BY g.id LIMIT 1) AS ping_graph \
+                        coalesce(g.c,0) AS graphs, \
+                        coalesce(ds.c,0) AS sources, \
+                        coalesce(pi.items_ok,0) AS items_ok, \
+                        coalesce(pi.items_total,0) AS items_total, \
+                        g.ping_graph \
                  FROM devices d \
                  LEFT JOIN host_templates t ON t.id=d.host_template_id \
-                 LEFT JOIN poller_items pi ON pi.device_id=d.id \
+                 LEFT JOIN g ON g.device_id=d.id \
+                 LEFT JOIN ds ON ds.device_id=d.id \
+                 LEFT JOIN pi ON pi.device_id=d.id \
                  WHERE ($1::bigint[] IS NULL OR d.id=ANY($1)) \
                    AND (d.description ILIKE $2 OR d.hostname ILIKE $2) \
-                 GROUP BY d.id, d.description, d.hostname, d.status, d.disabled, t.name \
                  ORDER BY d.description LIMIT 1000",
             )
             .bind(&acl)
@@ -1191,33 +1229,54 @@ async fn device_new_submit(
 /// Status monitor per device dari poller + Advanced Ping terakhir.
 /// Dipakai halaman Monitor, API status, dan tab Topologi.
 pub(crate) async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<serde_json::Value> {
+    // Batch CTE, bukan 4 subquery berkorelasi per device: versi lama
+    // 5,5 dtk pada 368 device (seq scan series tanpa index
+    // data_source_id di tiap subquery), versi ini ~55 ms terukur.
+    // Latest per series via LATERAL memakai PK (series_id, ts).
     let rows = sqlx::query(
-        "SELECT d.id, d.description, d.hostname, d.status, d.disabled, \
-                count(pi.id) FILTER (WHERE pi.last_status='ok') AS items_ok, \
-                count(pi.id) AS items_total, \
-                (SELECT m.rate FROM metric_samples m \
-                   JOIN series s ON s.id=m.series_id \
-                   JOIN data_sources ds ON ds.id=s.data_source_id \
-                  WHERE ds.device_id=d.id AND ds.name ILIKE '%advanced ping%' \
-                    AND s.name='avg' AND m.rate IS NOT NULL \
-                  ORDER BY m.ts DESC LIMIT 1) AS ping_cur, \
-                (SELECT avg(m.rate) FROM metric_samples m \
-                   JOIN series s ON s.id=m.series_id \
-                   JOIN data_sources ds ON ds.id=s.data_source_id \
-                  WHERE ds.device_id=d.id AND ds.name ILIKE '%advanced ping%' \
-                    AND s.name='avg' AND m.rate IS NOT NULL \
-                    AND m.ts > now() - interval '60 minutes') AS ping_avg, \
-                (SELECT m.rate FROM metric_samples m \
-                   JOIN series s ON s.id=m.series_id \
-                   JOIN data_sources ds ON ds.id=s.data_source_id \
-                  WHERE ds.device_id=d.id AND ds.name ILIKE '%advanced ping%' \
-                    AND s.name='loss' AND m.rate IS NOT NULL \
-                  ORDER BY m.ts DESC LIMIT 1) AS ping_loss, \
-                (SELECT g.id FROM graphs g WHERE g.device_id=d.id \
-                   AND g.title ILIKE '%advanced ping%' ORDER BY g.id LIMIT 1) AS ping_graph \
-         FROM devices d LEFT JOIN poller_items pi ON pi.device_id=d.id \
+        "WITH ping_ds AS ( \
+           SELECT ds.device_id, s.id AS series_id, s.name AS sname \
+           FROM data_sources ds JOIN series s ON s.data_source_id=ds.id \
+           WHERE ds.name ILIKE '%advanced ping%' AND s.name IN ('avg','loss') \
+             AND ds.device_id IS NOT NULL \
+         ), latest AS ( \
+           SELECT p.series_id, l.rate FROM ping_ds p \
+           CROSS JOIN LATERAL (SELECT m.rate FROM metric_samples m \
+             WHERE m.series_id=p.series_id AND m.rate IS NOT NULL \
+             ORDER BY m.ts DESC LIMIT 1) l \
+         ), avg60 AS ( \
+           SELECT m.series_id, avg(m.rate) AS a FROM metric_samples m \
+           WHERE m.series_id IN (SELECT series_id FROM ping_ds WHERE sname='avg') \
+             AND m.rate IS NOT NULL AND m.ts > now() - interval '60 minutes' \
+           GROUP BY m.series_id \
+         ), ping AS ( \
+           SELECT p.device_id, \
+             max(l.rate) FILTER (WHERE p.sname='avg') AS ping_cur, \
+             max(a.a) AS ping_avg, \
+             max(l.rate) FILTER (WHERE p.sname='loss') AS ping_loss \
+           FROM ping_ds p \
+           LEFT JOIN latest l ON l.series_id=p.series_id \
+           LEFT JOIN avg60 a ON a.series_id=p.series_id \
+           GROUP BY p.device_id \
+         ), pg AS ( \
+           SELECT DISTINCT ON (device_id) device_id, id AS ping_graph \
+           FROM graphs WHERE title ILIKE '%advanced ping%' \
+             AND device_id IS NOT NULL ORDER BY device_id, id \
+         ), pi AS ( \
+           SELECT device_id, \
+             count(*) FILTER (WHERE last_status='ok') AS items_ok, \
+             count(*) AS items_total \
+           FROM poller_items GROUP BY device_id \
+         ) \
+         SELECT d.id, d.description, d.hostname, d.status, d.disabled, \
+                coalesce(pi.items_ok,0) AS items_ok, \
+                coalesce(pi.items_total,0) AS items_total, \
+                ping.ping_cur, ping.ping_avg, ping.ping_loss, pg.ping_graph \
+         FROM devices d \
+         LEFT JOIN pi ON pi.device_id=d.id \
+         LEFT JOIN ping ON ping.device_id=d.id \
+         LEFT JOIN pg ON pg.device_id=d.id \
          WHERE NOT d.disabled AND ($1::bigint[] IS NULL OR d.id=ANY($1)) \
-         GROUP BY d.id, d.description, d.hostname, d.status, d.disabled \
          ORDER BY d.description LIMIT 1000",
     )
     .bind(acl)
@@ -2437,20 +2496,20 @@ async fn audit_page(
 
 #[derive(Serialize)]
 struct PollerStatus {
+    /// Estimasi statistik planner, bukan count(*) penuh.
     samples_total: i64,
+    samples_total_estimated: bool,
     latest_run: Option<serde_json::Value>,
 }
 
 async fn poller_status_api(State(state): State<AppState>) -> Json<PollerStatus> {
     let mut status = PollerStatus {
         samples_total: 0,
+        samples_total_estimated: true,
         latest_run: None,
     };
     if let Some(db) = &state.db {
-        status.samples_total = sqlx::query_scalar("SELECT count(*) FROM metric_samples")
-            .fetch_one(db)
-            .await
-            .unwrap_or(0);
+        status.samples_total = samples_estimate(db).await;
         if let Ok(Some(r)) = sqlx::query(
             "SELECT id, extract(epoch FROM started_at)::bigint AS started_at, \
                     duration_ms, items_total, items_ok, items_failed, \
@@ -4383,7 +4442,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 13);
+        assert_eq!(h.migrations, 14);
     }
 
     #[test]

@@ -359,10 +359,14 @@ pub async fn user_from_token(db: &PgPool, token: &str) -> Option<CurrentUser> {
     .flatten()?;
     let id: i64 = row.get("id");
     let role: String = row.get("role");
-    let _ = sqlx::query("UPDATE sessions SET last_seen=now() WHERE token_hash=$1")
-        .bind(secrets::sha256_hex(token.as_bytes()))
-        .execute(db)
-        .await;
+    // Throttle: jangan tulis WAL tiap request, cukup 5 menit sekali.
+    let _ = sqlx::query(
+        "UPDATE sessions SET last_seen=now() WHERE token_hash=$1 \
+         AND last_seen < now() - interval '5 minutes'",
+    )
+    .bind(secrets::sha256_hex(token.as_bytes()))
+    .execute(db)
+    .await;
     load_user(
         db,
         id,

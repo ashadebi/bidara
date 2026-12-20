@@ -281,10 +281,13 @@ async fn candidates_for_side(
             return Vec::new();
         }
     }
+    // has_data via LATERAL latest-per-series (PK series_id,ts):
+    // JOIN ts-range lama memindai chunk 2 hari, ~680 ms per sisi.
     let rows = sqlx::query(
         "SELECT g.id, g.title, EXISTS (SELECT 1 FROM graph_items gi \
-            JOIN metric_samples m ON m.series_id=gi.series_id \
-            WHERE gi.graph_id=g.id AND m.ts > now() - interval '2 days') AS has_data \
+            CROSS JOIN LATERAL (SELECT m.ts FROM metric_samples m \
+              WHERE m.series_id=gi.series_id ORDER BY m.ts DESC LIMIT 1) l \
+            WHERE gi.graph_id=g.id AND l.ts > now() - interval '2 days') AS has_data \
          FROM graphs g WHERE g.device_id=$1 \
          AND g.title ILIKE '%traffic%' ORDER BY g.title, g.id LIMIT 400",
     )

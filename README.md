@@ -194,6 +194,16 @@ login page are served directly by the frontend.
 | `bidara-poller` | 60 s poller (SNMP + native script inputs) |
 | `bidara-import` | One-shot legacy Cacti metadata importer |
 
+Performance notes: Monitor/Topology/Devices use batch CTE queries
+(not per-device correlated subqueries), the Console sample total is a
+planner-statistics estimate (`~`, not a full `count(*)` over the
+hypertable), continuous aggregates are real-time
+(`materialized_only=false`) so 24 h/7 d graphs include the latest
+minutes, and the frontend nginx serves gzip + 1 h asset caching.
+Measured on the reference deployment (368 devices, ~25M samples):
+Monitor/Topology ~5.5 s → ~0.1 s, Devices ~3.3 s → ~0.06 s,
+Console ~0.5 s → ~0.09 s.
+
 Rough sizing: ~16M samples/day at ~11k poller items; raw samples with
 Timescale compression are estimated at 15–40 GB for 90 days. Start
 with 4 vCPU / 8 GB RAM / 200 GB SSD and adjust retention. All
