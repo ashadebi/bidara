@@ -429,7 +429,7 @@ async fn text_graph_detail(db: &PgPool, user: &Option<CurrentUser>, graph_id: i6
     .await
     .unwrap_or_default();
     let mut out = format!(
-        "📈 Graph #{graph_id} {}\nLast 1 hour (raw rate, before CDEF):\n",
+        "📈 Graph #{graph_id} {}\nLast 1 hour (raw rate, before graph formula):\n",
         graph.get::<String, _>("title")
     );
     if rows.is_empty() {

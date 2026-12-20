@@ -11,7 +11,7 @@ RUN cargo build --release -p bidara-server -p bidara-poller -p bidara-import
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata curl openssh-client sshpass \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata curl openssh-client sshpass iputils-ping \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --home /nonexistent --shell /usr/sbin/nologin bidara
 ENV TZ=Asia/Jakarta

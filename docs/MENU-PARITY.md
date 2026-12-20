@@ -24,11 +24,10 @@ di-enforce server-side (default deny).
 |---|---|---|---|
 | Create | New Graphs | `/graphs/new` | placeholder jujur, builder tahap 4 |
 | Management | Graph Management | `/admin/graphs` | list nyata + link Aggregate |
-| Management | ---CDEFs / ---Colors / ---GPRINT Presets | `/admin/cdefs` dll | list nyata, CDEF dievaluasi graph API |
 | Management | Graph Trees | `/admin/trees` | full customize: add/rename/duplicate/delete tree, item header/host/graph bersarang, reorder, pindah parent, sort manual/alphabetic/natural |
 | Management | Data Sources | `/admin/data-sources` | list nyata, terfilter ACL client |
-| Management | ---RRAs | `/admin/retention` | retention profiles (cagg Timescale) |
-| Management | Devices | `/admin/devices` | list nyata + filter + availability poller |
+| Management | Retention & Aggregates | `/admin/retention` | continuous aggregate Timescale 5m/1h/1d (pengganti RRA) |
+| Management | Devices | `/admin/devices` | CRUD penuh ala form host Cacti (SNMP/ping/availability/notes, Test SNMP/Ping, duplicate/disable/delete/bulk) + Create Graphs discovery OID |
 | Management | Mikrotik Users | `/admin/mikrotik-users` | antrean native tahap 4 |
 | Management | SuperLinks Pages | `/admin/superlinks` | Topologi native; lain tahap 4 |
 | Collection Methods | Data Queries / Data Input Methods | `/admin/data-queries`, `/admin/data-inputs` | list nyata |

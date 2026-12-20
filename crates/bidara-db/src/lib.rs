@@ -92,6 +92,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0014_perf_indexes",
         include_str!("../migrations/0014_perf_indexes.sql"),
     ),
+    (
+        "0015_device_crud",
+        include_str!("../migrations/0015_device_crud.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -100,7 +104,7 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 14);
+        assert_eq!(MIGRATIONS.len(), 15);
         assert!(MIGRATIONS[0].1.contains("CREATE TABLE devices"));
         assert!(MIGRATIONS[1].1.contains("create_hypertable"));
         assert!(MIGRATIONS[2].1.contains("CREATE TABLE plugins"));

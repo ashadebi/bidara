@@ -118,14 +118,10 @@
     g.addEventListener("pointerenter", function (ev) {
       if (ev.pointerType === "mouse" || ev.pointerType === "pen") scheduleHover(e, ev);
     });
-    g.addEventListener("pointermove", function (ev) {
-      if ((ev.pointerType === "mouse" || ev.pointerType === "pen") &&
-          hoverBox && hoverBox.style.display !== "none" && hoverEdge === e) {
-        positionHover(ev.clientX, ev.clientY);
-      }
-    });
+    // Pop-up hover tidak mengikuti kursor: posisinya tetap supaya
+    // toggle sisi A/B di dalamnya bisa diklik.
     g.addEventListener("pointerleave", function () {
-      if (touchPreviewEdge !== e) hideHover();
+      if (touchPreviewEdge !== e) scheduleHideHover();
     });
     linkEls.push({ edge: e, path: path, hit: hit, pill: pill });
   });
@@ -679,58 +675,141 @@
     if (abs >= 1e3) return (v / 1e3).toFixed(1) + " kbps";
     return v.toFixed(0) + " bps";
   }
-  function sparkline(series, w, h) {
+  var hoverHideTimer = null;
+  function scheduleHideHover() {
+    clearTimeout(hoverHideTimer);
+    hoverHideTimer = setTimeout(hideHover, 260);
+  }
+  if (hoverBox) {
+    hoverBox.addEventListener("pointerenter", function () {
+      clearTimeout(hoverHideTimer);
+    });
+    hoverBox.addEventListener("pointerleave", function () {
+      if (!touchPreviewEdge) scheduleHideHover();
+    });
+    hoverBox.addEventListener("click", function (ev) { ev.stopPropagation(); });
+  }
+  function fmtClock(ts) {
+    return new Date(ts * 1000).toLocaleTimeString("en-GB", {
+      timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", hour12: false
+    });
+  }
+  /* Graph utama hover: area hijau (download) + biru (upload),
+     grid + sumbu nilai/waktu, gaya graph Bidara. */
+  function mainGraph(side, w, h) {
+    var series = side.series || [], ts = side.timestamps || [];
     var max = 0;
-    series.forEach(function (s) {
-      (s.points || []).forEach(function (v) { if (v != null && v > max) max = v; });
+    series.forEach(function (sr) {
+      (sr.points || []).forEach(function (v) { if (v != null && v > max) max = v; });
     });
     if (!max) max = 1;
-    var colors = ["#16a34a", "#2563eb"];
-    var paths = series.map(function (s, si) {
-      var pts = s.points || [], d = "", started = false;
+    var padL = 52, padR = 8, padT = 8, padB = 20;
+    var iw = w - padL - padR, ih = h - padT - padB;
+    var colors = ["#16a34a", "#2563eb"], fills = ["rgba(22,163,74,.20)", "rgba(37,99,235,.16)"];
+    var out = '<svg width="' + w + '" height="' + h + '" class="topo-hover-graph" role="img" aria-label="Traffic graph ' +
+      esc(side.interface || "") + '">';
+    for (var gi = 0; gi <= 4; gi++) {
+      var gy = padT + ih - (gi / 4) * ih;
+      out += '<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (w - padR) +
+        '" y2="' + gy.toFixed(1) + '" class="topo-grid-line"/>' +
+        '<text x="' + (padL - 5) + '" y="' + (gy + 3).toFixed(1) +
+        '" text-anchor="end" class="topo-axis">' + esc(fmtBps(max * gi / 4)) + "</text>";
+    }
+    series.forEach(function (sr, si) {
+      var pts = sr.points || [], line = "", area = "", started = false, firstX = 0, lastX = 0;
       pts.forEach(function (v, i) {
         if (v == null) { started = false; return; }
-        var x = (i / Math.max(1, pts.length - 1)) * (w - 4) + 2;
-        var y = h - 3 - (v / max) * (h - 8);
-        d += (started ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1) + " ";
+        var x = padL + (i / Math.max(1, pts.length - 1)) * iw;
+        var y = padT + ih - (v / max) * ih;
+        if (!started) { firstX = x; }
+        lastX = x;
+        line += (started ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1) + " ";
         started = true;
       });
-      return '<path d="' + d + '" fill="none" stroke="' + colors[si % 2] +
-        '" stroke-width="1.8" stroke-linejoin="round"/>';
-    }).join("");
-    return '<svg width="' + w + '" height="' + h + '" class="topo-spark">' + paths + "</svg>";
+      if (line) {
+        area = line + "L" + lastX.toFixed(1) + " " + (padT + ih) + " L" +
+          firstX.toFixed(1) + " " + (padT + ih) + " Z";
+        out += '<path d="' + area + '" fill="' + fills[si % 2] + '" stroke="none"/>' +
+          '<path d="' + line + '" fill="none" stroke="' + colors[si % 2] +
+          '" stroke-width="2" stroke-linejoin="round"/>';
+      }
+    });
+    if (ts.length) {
+      [0, Math.floor(ts.length / 2), ts.length - 1].forEach(function (ti, k) {
+        var x = padL + (ti / Math.max(1, ts.length - 1)) * iw;
+        var anchor = k === 0 ? "start" : (k === 2 ? "end" : "middle");
+        out += '<text x="' + x.toFixed(1) + '" y="' + (h - 5) + '" text-anchor="' +
+          anchor + '" class="topo-axis">' + fmtClock(ts[ti]) + "</text>";
+      });
+    }
+    return out + "</svg>";
   }
-  function renderHover(edge, out) {
+  function sideHasGraph(side) {
+    return !!(side && side.series && side.series.length);
+  }
+  function renderHover(edge, out, selected) {
+    var sides = out.sides || [];
+    if (selected == null) {
+      selected = 0;
+      for (var i = 0; i < sides.length; i++) {
+        if (sides[i].mapped && sideHasGraph(sides[i])) { selected = i; break; }
+        if (sideHasGraph(sides[i]) && !sideHasGraph(sides[selected])) selected = i;
+      }
+    }
+    var side = sides[selected] || {};
     var html = '<div class="topo-hover-head"><b>Link ' + edge.id + "</b> " +
       esc(out.a.hostname) + " ↔ " + esc(out.b.hostname) +
       '<span class="topo-hint"> last 1h · click for full graphs</span></div>';
-    (out.sides || []).forEach(function (side) {
-      html += '<div class="topo-hover-side"><b>' + esc(shortName(side.node)) + "</b> ";
-      if (side.mapped) {
-        html += '<span class="topo-iface">' + esc(side.interface || "") + "</span> → " +
-          esc(shortName(side.peer));
-        if (side.series && side.series.length) {
-          html += sparkline(side.series, 272, 44);
-          html += '<div class="topo-hover-vals">' + side.series.map(function (s, i) {
-            return '<span class="' + (i === 0 ? "val-down" : "val-up") + '">' +
-              esc(s.name) + " <b>" + fmtBps(s.current) + "</b></span>";
-          }).join(" · ") + "</div>";
-        } else {
-          html += '<div class="topo-hint">No samples in the last hour.</div>';
-        }
-      } else if (side.candidate) {
-        html += '<span class="topo-hint">not mapped yet — top candidate</span><br>' +
-          '<span class="topo-iface">' + esc(side.candidate.interface || "") + "</span> " +
-          esc(side.candidate.title || "") +
-          ' <span class="topo-hint">(score ' + side.candidate.score +
-          (side.candidate.confident ? ", confident" : "") + ")</span>" +
-          '<div class="topo-hint">Click the link to assign the interface graph.</div>';
-      } else {
-        html += '<span class="topo-hint">no interface graph candidate on the matched device — click to assign.</span>';
-      }
-      html += "</div>";
+    // Toggle graph utama: sisi A / sisi B.
+    html += '<div class="topo-hover-toggle" role="tablist" aria-label="Graph side">';
+    sides.forEach(function (sd, i) {
+      html += '<button type="button" role="tab" data-hover-side="' + i + '"' +
+        (i === selected ? ' class="active" aria-selected="true"' : "") +
+        (sideHasGraph(sd) ? "" : " disabled") + ">" +
+        (i === 0 ? "A · " : "B · ") + esc(shortName(sd.node)) +
+        (sd.interface ? " " + esc(sd.interface) : "") + "</button>";
     });
+    html += "</div>";
+    if (sideHasGraph(side)) {
+      html += '<div class="topo-hover-title"><b>' + esc(shortName(side.node)) +
+        '</b> <span class="topo-iface">' + esc(side.interface || "") + "</span> → " +
+        esc(shortName(side.peer)) +
+        (side.mapped
+          ? ' <span class="topo-badge topo-badge-device">selected interface</span>'
+          : ' <span class="topo-badge topo-badge-manual">suggested, click to assign</span>') +
+        "</div>";
+      html += mainGraph(side, 348, 158);
+      html += '<div class="topo-hover-legend">' + side.series.map(function (sr, i) {
+        return '<span><i class="topo-dot" style="background:' +
+          (i === 0 ? "#16a34a" : "#2563eb") + '"></i>' + esc(sr.name) +
+          " <b>" + fmtBps(sr.current) + "</b>" +
+          (sr.average != null ? ' <span class="topo-hint">avg ' + fmtBps(sr.average) + "</span>" : "") +
+          "</span>";
+      }).join("") + "</div>";
+    } else if (side.candidate) {
+      html += '<div class="topo-hint">Not mapped yet — top candidate <span class="topo-iface">' +
+        esc(side.candidate.interface || "") + "</span> " + esc(side.candidate.title || "") +
+        " (score " + side.candidate.score + "). Click the link to assign.</div>";
+    } else {
+      html += '<div class="topo-hint">No interface graph candidate on the matched device — click the link to assign.</div>';
+    }
+    // Nilai current kedua ujung, ringkas.
+    html += '<div class="topo-hover-ends">' + sides.map(function (sd) {
+      var vals = (sd.series || []).map(function (sr, i) {
+        return '<span class="' + (i === 0 ? "val-down" : "val-up") + '">' +
+          esc(sr.name) + " <b>" + fmtBps(sr.current) + "</b></span>";
+      }).join(" · ");
+      return "<div><b>" + esc(shortName(sd.node)) + "</b> " +
+        (sd.interface ? '<span class="topo-iface">' + esc(sd.interface) + "</span> " : "") +
+        (vals || '<span class="topo-hint">no data</span>') + "</div>";
+    }).join("") + "</div>";
     hoverBox.innerHTML = html;
+    hoverBox.querySelectorAll("[data-hover-side]").forEach(function (btn) {
+      btn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        renderHover(edge, out, parseInt(btn.dataset.hoverSide, 10));
+      });
+    });
   }
   function positionHover(clientX, clientY) {
     var r = wrap.getBoundingClientRect();
@@ -744,6 +823,7 @@
   }
   function hideHover() {
     clearTimeout(hoverTimer);
+    clearTimeout(hoverHideTimer);
     hoverEdge = null;
     if (hoverBox) hoverBox.style.display = "none";
   }

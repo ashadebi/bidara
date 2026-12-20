@@ -81,6 +81,8 @@ services:
       BIDARA_POLL_PER_DEVICE: "${BIDARA_POLL_PER_DEVICE:-4}"
       BIDARA_SNMP_TIMEOUT_MS: "${BIDARA_SNMP_TIMEOUT_MS:-500}"
       BIDARA_SNMP_RETRIES: "${BIDARA_SNMP_RETRIES:-3}"
+      # Dekripsi community SNMP terenkripsi (device baru/edit).
+      BIDARA_SECRET_KEY: "${BIDARA_SECRET_KEY:-}"
     depends_on:
       db:
         condition: service_healthy

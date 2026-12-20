@@ -1526,9 +1526,10 @@ pub async fn topology_device_search_api(
 
 // ---------- Hover link: preview traffic mini ----------
 
-/// Preview hover: dua sisi interface berhadapan, sparkline 1 jam
-/// (diturunkan ke ~31 titik) + nilai current. Belum termapping:
-/// kandidat auto-suggest teratas ditampilkan jujur. Klien meng-cache
+/// Preview hover: satu graph traffic utama 1 jam dari interface
+/// terpilih (default sisi A, klien bisa toggle A/B) + nilai current
+/// kedua ujung. Belum termapping: graph kandidat auto-suggest
+/// teratas ditampilkan dengan label suggested. Klien meng-cache
 /// 60 dtk per link supaya hover tidak membebani DB.
 pub async fn topology_link_preview_api(
     State(state): State<AppState>,
@@ -1601,29 +1602,8 @@ async fn preview_side(
         _ => None,
     };
     if let Some(graph_id) = visible {
-        if let Ok(resp) =
-            crate::fetch_graph_response(state, user, graph_id, crate::graph::range_spec("1h")).await
-        {
-            let series: Vec<serde_json::Value> = resp
-                .series
-                .iter()
-                .filter(|s| s.current.is_some())
-                .take(2)
-                .map(|s| {
-                    let points: Vec<Option<f64>> = s.values.iter().step_by(2).copied().collect();
-                    serde_json::json!({
-                        "name": s.name, "current": s.current,
-                        "average": s.average, "points": points,
-                    })
-                })
-                .collect();
-            return serde_json::json!({
-                "node": node.hostname, "peer": peer.hostname,
-                "mapped": true, "graph_id": graph_id,
-                "title": resp.title,
-                "interface": interface_label(&resp.title),
-                "unit": resp.unit, "series": series,
-            });
+        if let Some(v) = preview_graph(state, user, node, peer, graph_id, true).await {
+            return v;
         }
     }
     // Belum termapping (atau di luar ACL): kandidat teratas jujur.
@@ -1636,6 +1616,20 @@ async fn preview_side(
     )
     .await;
     let top = cand.first().cloned();
+    // Kandidat teratas ikut digambar sebagai graph utama hover,
+    // berlabel suggested supaya tidak dikira mapping resmi.
+    if let Some(c) = &top {
+        if let Some(gid) = c["graph_id"].as_i64() {
+            if let Some(mut v) = preview_graph(state, user, node, peer, gid, false).await {
+                v["candidate"] = serde_json::json!({
+                    "graph_id": c["graph_id"], "title": c["title"],
+                    "interface": c["interface"], "score": c["score"],
+                    "confident": confident(&cand).is_some(),
+                });
+                return v;
+            }
+        }
+    }
     serde_json::json!({
         "node": node.hostname, "peer": peer.hostname,
         "mapped": false, "graph_id": null,
@@ -1645,6 +1639,43 @@ async fn preview_side(
             "confident": confident(&cand).is_some(),
         })),
     })
+}
+
+/// Satu sisi preview: graph 1 jam (timestamps + 2 series pertama)
+/// untuk digambar sebagai graph utama hover.
+async fn preview_graph(
+    state: &AppState,
+    user: &Option<CurrentUser>,
+    node: &Node,
+    peer: &Node,
+    graph_id: i64,
+    mapped: bool,
+) -> Option<serde_json::Value> {
+    let resp = crate::fetch_graph_response(state, user, graph_id, crate::graph::range_spec("1h"))
+        .await
+        .ok()?;
+    let series: Vec<serde_json::Value> = resp
+        .series
+        .iter()
+        .filter(|s| s.current.is_some())
+        .take(2)
+        .map(|s| {
+            serde_json::json!({
+                "name": s.name, "current": s.current,
+                "average": s.average, "maximum": s.maximum,
+                "points": s.values,
+            })
+        })
+        .collect();
+    Some(serde_json::json!({
+        "node": node.hostname, "peer": peer.hostname,
+        "mapped": mapped, "suggested": !mapped,
+        "graph_id": if mapped { Some(graph_id) } else { None },
+        "title": resp.title,
+        "interface": interface_label(&resp.title),
+        "unit": resp.unit, "timestamps": resp.timestamps,
+        "series": series,
+    }))
 }
 
 // ---------- Interface router dari SNMP + data poller ----------
@@ -1747,8 +1778,7 @@ struct SnmpIface {
 /// (timeout/error SNMP), community tidak pernah masuk pesan/log.
 async fn snmp_interfaces(db: &PgPool, device_id: i64) -> Result<Vec<SnmpIface>, String> {
     let row = sqlx::query(
-        "SELECT hostname, snmp_version, COALESCE(snmp_community,'') AS community, \
-                snmp_port, snmp_timeout_ms FROM devices WHERE id=$1",
+        "SELECT hostname, snmp_version, snmp_port, snmp_timeout_ms FROM devices WHERE id=$1",
     )
     .bind(device_id)
     .fetch_optional(db)
@@ -1772,7 +1802,7 @@ async fn snmp_interfaces(db: &PgPool, device_id: i64) -> Result<Vec<SnmpIface>, 
     let target = bidara_poller::snmp::SnmpTarget {
         addr,
         version: version as u8,
-        community: row.get::<String, _>("community"),
+        community: crate::devices::device_community(db, device_id).await,
         timeout: std::time::Duration::from_millis(timeout_ms.clamp(500, 3000) as u64),
         retries: 1,
     };

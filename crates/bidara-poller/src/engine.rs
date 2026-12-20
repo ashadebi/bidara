@@ -15,6 +15,40 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 
+/// Dekripsi community SNMP format `v1:<base64(nonce||ciphertext)>`
+/// (sama dengan server secrets.rs). Gagal = string kosong, item
+/// SNMP akan error jujur, nilai tidak pernah dilog.
+fn decrypt_community(stored: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use chacha20poly1305::{
+        aead::{Aead, KeyInit},
+        ChaCha20Poly1305, Key, Nonce,
+    };
+    use sha2::{Digest, Sha256};
+    let Some(encoded) = stored.strip_prefix("v1:") else {
+        return String::new();
+    };
+    let Ok(raw) = std::env::var("BIDARA_SECRET_KEY") else {
+        return String::new();
+    };
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let digest = Sha256::digest(raw.trim().as_bytes());
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&digest));
+    let Ok(blob) = STANDARD.decode(encoded) else {
+        return String::new();
+    };
+    if blob.len() <= 12 {
+        return String::new();
+    }
+    cipher
+        .decrypt(Nonce::from_slice(&blob[..12]), &blob[12..])
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub interval_secs: u64,
@@ -291,6 +325,7 @@ async fn load_items(pool: &PgPool, cfg: &EngineConfig) -> Result<Vec<Item>, sqlx
                 p.device_id, COALESCE(d.hostname, p.hostname) AS hostname, \
                 COALESCE(d.snmp_version,0)::smallint AS snmp_version, \
                 COALESCE(d.snmp_community,'') AS community, \
+                COALESCE(d.snmp_community_enc,'') AS community_enc, \
                 COALESCE(d.snmp_port,161) AS snmp_port, \
                 s.id AS series_id, s.name AS series_name, s.ds_type, \
                 s.min_value, s.max_value, s.heartbeat_secs \
@@ -317,7 +352,14 @@ async fn load_items(pool: &PgPool, cfg: &EngineConfig) -> Result<Vec<Item>, sqlx
                 device_id: r.get("device_id"),
                 hostname: r.get("hostname"),
                 snmp_version: r.get("snmp_version"),
-                community: r.get("community"),
+                community: {
+                    let enc: String = r.get("community_enc");
+                    if enc.is_empty() {
+                        r.get("community")
+                    } else {
+                        decrypt_community(&enc)
+                    }
+                },
                 snmp_port: r.get("snmp_port"),
                 targets: Vec::new(),
             });

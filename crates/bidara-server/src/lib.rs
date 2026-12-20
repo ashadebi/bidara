@@ -22,6 +22,7 @@ use std::fmt::Write as _;
 pub mod alarm;
 pub mod auth;
 pub mod backup;
+pub mod devices;
 pub mod export_png;
 pub mod graph;
 pub mod reports;
@@ -369,7 +370,7 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     })
 }
 
-fn client_ip(headers: &HeaderMap) -> String {
+pub(crate) fn client_ip(headers: &HeaderMap) -> String {
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
@@ -879,11 +880,11 @@ async fn devices_page(
             if let Some(msg) = params.get("msg") {
                 let _ = write!(body, "<div class=\"notice\">{}</div>", esc(msg));
             }
-            body.push_str("<form method=\"post\" action=\"/admin/devices/advanced-ping-bulk\">");
+            body.push_str("<form method=\"post\" action=\"/admin/devices/bulk\">");
             body.push_str(
                 "<table class=\"data\"><tr><th>Description **</th><th>ID</th>\
                  <th>Graphs</th><th>Data Sources</th><th>Status</th><th>Hostname</th>\
-                 <th>Template</th><th>Availability (item ok)</th><th>Advanced Ping</th><th>Backup</th><th></th></tr>",
+                 <th>Template</th><th>Availability (item ok)</th><th>Advanced Ping</th><th>Backup</th><th>Actions</th><th></th></tr>",
             );
             for r in &rows {
                 let status = status_label(r.get("status"), r.get("disabled"));
@@ -916,6 +917,7 @@ async fn devices_page(
                      <td class=\"status-{status}\">{status}</td><td>{}</td><td>{}</td>\
                      <td>{avail}</td><td>{ping_cell}</td>\
                      <td><a href=\"/admin/devices/{id}/backup\">backup</a></td>\
+                     <td><a href=\"/admin/devices/{id}/edit\">edit</a> <a href=\"/admin/devices/{id}/create-graphs\">create graphs</a></td>\
                      <td><input type=\"checkbox\" name=\"device\" value=\"{id}\"></td></tr>",
                     esc(&r.get::<String, _>("description")),
                     r.get::<i64, _>("graphs"),
@@ -929,9 +931,9 @@ async fn devices_page(
                 body,
                 "<div class=\"pagination\">{shown} devices shown</div>\
                  <div class=\"bulkbar\">Choose an action: \
-                 <select name=\"action\"><option value=\"advanced-ping\">Enable Advanced Ping</option></select> \
+                 <select name=\"action\"><option value=\"advanced-ping\">Enable Advanced Ping</option><option value=\"disable\">Disable</option><option value=\"enable\">Enable</option><option value=\"delete\">Delete</option></select> \
                  <input type=\"submit\" value=\"Go\"{}> \
-                 (creates Advanced Ping data source + graph for checked devices that do not have one)\
+                 (bulk action for checked devices)\
                  </div></form>",
                 if can_create_graph { "" } else { " disabled" }
             );
@@ -944,7 +946,7 @@ async fn devices_page(
 /// (min/avg/max/loss/dev) + poller item ss_fping + graph (items
 /// diklon dari graph Advanced Ping existing, series di-remap by name).
 /// Idempotent: device yang sudah punya graph Advanced Ping dilewati.
-async fn enable_advanced_ping(db: &PgPool, device_id: i64) -> Result<bool, String> {
+pub(crate) async fn enable_advanced_ping(db: &PgPool, device_id: i64) -> Result<bool, String> {
     let mut tx = db.begin().await.map_err(|e| e.to_string())?;
     let existing: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM graphs WHERE device_id=$1 AND title ILIKE '%advanced ping%' LIMIT 1",
@@ -1145,7 +1147,7 @@ async fn advanced_ping_bulk_submit(
     Redirect::to(&format!("/admin/devices?msg={}", urlencode(&msg))).into_response()
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' => c.to_string(),
@@ -1153,77 +1155,6 @@ fn urlencode(s: &str) -> String {
             _ => format!("%{:02X}", c as u32),
         })
         .collect()
-}
-
-async fn device_new_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
-    // Add Device: form dasar + seksi Backup (syarat user). CRUD
-    // device penuh (SNMP/data query) menyusul; form ini menyimpan
-    // device baru + config backup-nya.
-    let body = "<form method=\"post\" action=\"/admin/devices/new\">\
-        <h2>General</h2>\
-        <div class=\"row\"><label>Description</label><input name=\"description\" size=\"50\"></div>\
-        <div class=\"row\"><label>Hostname / IP</label><input name=\"hostname\" size=\"50\"></div>\
-        <h2>Backup (Router Backup native)</h2>\
-        <div class=\"row\"><label>Enable backup</label>\
-        <input type=\"checkbox\" name=\"backup_enabled\" value=\"1\"></div>\
-        <div class=\"row\"><label>Type</label><select name=\"backup_type\">\
-        <option value=\"auto\">auto-detect</option><option value=\"mikrotik\">mikrotik</option>\
-        <option value=\"bsdrp\">bsdrp</option><option value=\"linux\">linux</option>\
-        <option value=\"freebsd\">freebsd</option></select></div>\
-        <div class=\"row\"><label>Method</label><select name=\"backup_method\">\
-        <option value=\"ssh\">SSH</option><option value=\"api\">API</option></select></div>\
-        <div class=\"row\"><label>Port</label><input name=\"backup_port\" value=\"22\" size=\"6\"></div>\
-        <div class=\"row\"><label>Username</label><input name=\"backup_username\"></div>\
-        <div class=\"row\"><label>Password / Private Key</label>\
-        <input name=\"backup_secret\" type=\"password\" size=\"50\"> \
-        (stored encrypted, never shown again)</div>\
-        <div class=\"row\"><label>Credential type</label><select name=\"backup_secret_kind\">\
-        <option value=\"password\">password</option><option value=\"key\">private key</option></select></div>\
-        <div class=\"row\"><label>Schedule (WIB)</label>\
-        <input name=\"backup_schedule\" value=\"08:00,18:00\"></div>\
-        <div class=\"row\"><label></label><input type=\"submit\" value=\"Create\"></div></form>\
-        <p>Note: SNMP community/template/data query for new devices is configured \
-        later (full CRUD); a device created here can be backed up right away \
-        and shows up in Devices/Monitor.</p>";
-    page("Devices (Add)", "console", user_of(&user), body)
-}
-
-async fn device_new_submit(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Extension(user): Extension<Option<CurrentUser>>,
-    Form(form): Form<HashMap<String, String>>,
-) -> Response {
-    let Some(db) = &state.db else {
-        return Redirect::to("/admin/devices").into_response();
-    };
-    let description = form.get("description").cloned().unwrap_or_default();
-    let hostname = form.get("hostname").cloned().unwrap_or_default();
-    if description.trim().is_empty() || hostname.trim().is_empty() {
-        return Redirect::to("/admin/devices/new").into_response();
-    }
-    let device_id: i64 = match sqlx::query_scalar(
-        "INSERT INTO devices (description, hostname) VALUES ($1,$2) RETURNING id",
-    )
-    .bind(&description)
-    .bind(&hostname)
-    .fetch_one(db)
-    .await
-    {
-        Ok(id) => id,
-        Err(_) => return Redirect::to("/admin/devices/new").into_response(),
-    };
-    save_backup_config(db, device_id, &form).await;
-    auth::audit(
-        db,
-        user.as_ref(),
-        "",
-        "device_create",
-        &format!("{description} ({hostname}) id={device_id}"),
-        &client_ip(&headers),
-    )
-    .await;
-    Redirect::to(&format!("/admin/devices/{device_id}/backup")).into_response()
 }
 
 /// Status monitor per device dari poller + Advanced Ping terakhir.
@@ -2127,8 +2058,8 @@ async fn graph_management_page(
         &user,
         "Graph Management",
         "console",
-        "Cacti bulk actions include Create Aggregate Graph / Place on a Tree / \
-         Duplicate — <a href=\"/admin/aggregate\">native Aggregate</a> is here; \
+        "Graphs stored in PostgreSQL, rendered with uPlot from TimescaleDB \
+         (no RRD). <a href=\"/admin/aggregate\">Aggregate graphs</a> are native; \
          the aggregate builder comes in stage 4.",
         &["Graph Title", "ID", "Template Name", "Host Description"],
         "SELECT g.title, g.id, COALESCE(gt.name,'') AS tpl, \
@@ -2172,9 +2103,14 @@ async fn cleanup_page(
         &user,
         "Data Cleanup",
         "console",
-        "Native Data Cleanup feature (formerly the rrdclean plugin) — <b>dry-run only, \
+        "Orphaned pre-migration data candidates — <b>dry-run only, \
          nothing is deleted</b>. Deletion is manual only, after review.",
-        &["Legacy RRD file", "Data Source", "Size (bytes)", "Template"],
+        &[
+            "Legacy File (pre-migration)",
+            "Data Source",
+            "Size (bytes)",
+            "Template",
+        ],
         "SELECT name, name_cache, size_bytes, data_template_name \
          FROM legacy_cleanup_candidates ORDER BY size_bytes DESC LIMIT 200",
         false,
@@ -2537,7 +2473,11 @@ async fn poller_status_api(State(state): State<AppState>) -> Json<PollerStatus> 
 
 // ---------- Router Backups ----------
 
-async fn save_backup_config(db: &PgPool, device_id: i64, form: &HashMap<String, String>) {
+pub(crate) async fn save_backup_config(
+    db: &PgPool,
+    device_id: i64,
+    form: &HashMap<String, String>,
+) {
     let enabled = form.contains_key("backup_enabled");
     let device_type = form
         .get("backup_type")
@@ -3961,30 +3901,6 @@ macro_rules! list_page {
 }
 
 list_page!(
-    cdefs_page,
-    "CDEFs",
-    "Imported CDEFs; evaluated by the graph API per point (bytes→bits, advanced ping).",
-    &["Name", "ID"],
-    "SELECT name, id FROM cdefs ORDER BY name LIMIT 300",
-    false
-);
-list_page!(
-    colors_page,
-    "Colors",
-    "Imported graph colors.",
-    &["Hex", "ID"],
-    "SELECT hex, id FROM colors ORDER BY id LIMIT 300",
-    false
-);
-list_page!(
-    gprints_page,
-    "GPRINT Presets",
-    "Imported GPRINT presets; current/average/maximum legend shown on graphs.",
-    &["Name", "ID", "GPRINT Text"],
-    "SELECT name, id, gprint_text FROM gprint_presets ORDER BY name LIMIT 300",
-    false
-);
-list_page!(
     data_sources_page,
     "Data Sources",
     "Imported data sources (the real poller reads their poller_items).",
@@ -3997,11 +3913,14 @@ list_page!(
 );
 list_page!(
     retention_page,
-    "RRAs (Retention Profiles)",
-    "Cacti RRA equivalent: TimescaleDB continuous aggregates 5m/1h/1d + retention. \
-     Final retention lengths await the user's decision.",
-    &["Name", "ID", "Bucket (seconds)", "Rows"],
-    "SELECT name, id, bucket_secs, rows FROM retention_profiles ORDER BY id",
+    "Retention & Aggregates",
+    "No RRD archives: raw samples live in the TimescaleDB hypertable and \
+     long ranges read the 5m/1h/1d continuous aggregates below \
+     (real-time, so the current minute is included). Final retention \
+     lengths await the user's decision.",
+    &["Continuous Aggregate", "Materialized Only", "Compression"],
+    "SELECT view_name, materialized_only::text, compression_enabled::text \
+     FROM timescaledb_information.continuous_aggregates ORDER BY view_name",
     false
 );
 list_page!(
@@ -4233,9 +4152,6 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/api/poller/status", get(poller_status_api))
         .route("/api/menu", get(menu_api))
         .route("/admin/graphs", get(graph_management_page))
-        .route("/admin/cdefs", get(cdefs_page))
-        .route("/admin/colors", get(colors_page))
-        .route("/admin/gprints", get(gprints_page))
         .route(
             "/admin/trees",
             get(trees::trees_page).post(trees::tree_create),
@@ -4274,7 +4190,39 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/admin/devices", get(devices_page))
         .route(
             "/admin/devices/new",
-            get(device_new_page).post(device_new_submit),
+            get(devices::device_new_page).post(devices::device_new_submit),
+        )
+        .route(
+            "/admin/devices/test-snmp",
+            axum::routing::post(devices::test_snmp),
+        )
+        .route(
+            "/admin/devices/test-ping",
+            axum::routing::post(devices::test_ping),
+        )
+        .route(
+            "/admin/devices/bulk",
+            axum::routing::post(devices::devices_bulk),
+        )
+        .route(
+            "/admin/devices/{id}/edit",
+            get(devices::device_edit_page).post(devices::device_edit_submit),
+        )
+        .route(
+            "/admin/devices/{id}/duplicate",
+            axum::routing::post(devices::device_duplicate),
+        )
+        .route(
+            "/admin/devices/{id}/toggle-disabled",
+            axum::routing::post(devices::device_toggle_disabled),
+        )
+        .route(
+            "/admin/devices/{id}/delete",
+            get(devices::device_delete_page).post(devices::device_delete_submit),
+        )
+        .route(
+            "/admin/devices/{id}/create-graphs",
+            get(devices::create_graphs_page).post(devices::create_graphs_submit),
         )
         .route(
             "/admin/devices/{id}/backup",
@@ -4434,8 +4382,7 @@ mod tests {
             "Mikrotik Users",
             "SuperLinks Pages",
             "Map Templates",
-            "---CDEFs",
-            "---RRAs",
+            "Retention & Aggregates",
             "Router Backups",
             "Reports",
             "Telegram",
@@ -4478,7 +4425,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 14);
+        assert_eq!(h.migrations, 15);
     }
 
     #[test]

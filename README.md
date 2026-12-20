@@ -41,8 +41,10 @@ below the plot). Real deployments render live poller data the same way.*
   current-value dot, legend **below** the plot with
   current / average / peak.
 - Ranges 1h / 6h / 24h / 7d / 30d / 1y served from raw samples and
-  TimescaleDB continuous aggregates (5m / 1h / 1d), legacy CDEF
-  expressions evaluated per point (e.g. bytes → bits).
+  TimescaleDB continuous aggregates (5m / 1h / 1d), legacy graph
+  formulas evaluated per point (e.g. bytes → bits). RRD-only Cacti
+  menus (CDEFs, Colors, GPRINT Presets, RRAs) are removed — retention
+  lives under **Retention & Aggregates**.
 - Crosshair tooltip, drag-to-zoom, double-click reset, realtime view
   with 10 s refresh, native "errorimage" placeholder for empty ranges.
 - **Export PNG** for reports: server-side 1200×560 render with title,
@@ -83,9 +85,12 @@ below the plot). Real deployments render live poller data the same way.*
   A — auto-suggested from graph titles with a confidence score, and
   assignable per link end by Admin/Support (`topology.edit`); clients
   view only their ACL devices. **Hovering a link** shows a traffic
-  preview pop-up (mini 1-hour sparkline + current in/out for both
-  facing interfaces; on touch devices the first tap previews, the
-  second opens the full pop-up).
+  preview pop-up with **one main 1-hour traffic graph of the selected
+  interface** (download green / upload blue, legend below; A/B toggle
+  switches the displayed side without opening the full pop-up, an
+  unmapped link shows its top candidate labelled *suggested, click to
+  assign*) plus current in/out for both facing interfaces; on touch
+  devices the first tap previews, the second opens the full pop-up.
 - **Topology editor** (✎ Edit topology, `topology.edit`): add, edit
   and delete routers and links as the network changes, with
   searchable router/link lists and forms. Routers are picked from
@@ -338,7 +343,21 @@ services are configured by environment variables:
 
 ## Usage
 
-- **Add a device**: Devices → Add (or import). Fill the Backup section
+- **Add a device**: Devices → Add (or import). The form mirrors the
+  old Cacti host form — description/hostname, host template, SNMP
+  version/community (stored encrypted, never shown again)/port/
+  timeout/retries/max OID, SNMPv3 fields (stored encrypted; poller
+  is v1/v2c only for now), ping method/port/timeout/retries,
+  availability method, notes, disabled, Advanced Ping — with
+  **Test SNMP** (sysName/sysDescr/uptime) and **Test Ping** buttons.
+  Devices support full CRUD: edit, duplicate (disabled copy),
+  disable/enable, delete with impact confirmation, and bulk
+  disable/enable/delete. After saving, **Create Graphs** discovers
+  the host's real OIDs (interfaces with traffic + errors/discards,
+  CPU, RAM/storage, load, processes/users, uptime, temperature)
+  and creates the selected data sources/series/poller items/graphs
+  idempotently; unsupported items are marked, not invented.
+  Fill the Backup section
   there if the router should be backed up on schedule.
 - **Enable Advanced Ping**: Devices list → Enable button per device or
   the bulk action; ping appears in Monitor and as a graph.

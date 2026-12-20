@@ -186,7 +186,6 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         "/api/poller/status" => "poller.view",
         "/api/menu" => "console.view",
         "/admin/graphs" => "graph_management.view",
-        "/admin/cdefs" | "/admin/colors" | "/admin/gprints" => "graph_management.view",
         "/admin/trees" => {
             if post {
                 "graph_trees.edit"
@@ -203,6 +202,21 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         }
         "/admin/data-sources" | "/admin/retention" => "data_sources.view",
         "/admin/devices" => "devices.view",
+        "/admin/devices/new" | "/admin/devices/test-snmp" | "/admin/devices/test-ping" => {
+            "devices.create"
+        }
+        "/admin/devices/bulk" => "devices.edit",
+        p if p.starts_with("/admin/devices/") && p.ends_with("/create-graphs") => {
+            "new_graphs.create"
+        }
+        p if p.starts_with("/admin/devices/") && p.ends_with("/delete") => "devices.delete",
+        p if p.starts_with("/admin/devices/")
+            && (p.ends_with("/edit")
+                || p.ends_with("/duplicate")
+                || p.ends_with("/toggle-disabled")) =>
+        {
+            "devices.edit"
+        }
         p if p.starts_with("/admin/devices/")
             && (p.ends_with("/advanced-ping") || p.ends_with("/advanced-ping-bulk")) =>
         {

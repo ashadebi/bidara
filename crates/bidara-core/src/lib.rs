@@ -171,24 +171,6 @@ pub const MENU: &[MenuItem] = &[
     },
     MenuItem {
         section: "Management",
-        title: "---CDEFs",
-        legacy_file: "cdef.php",
-        route: "/admin/cdefs",
-    },
-    MenuItem {
-        section: "Management",
-        title: "---Colors",
-        legacy_file: "color.php",
-        route: "/admin/colors",
-    },
-    MenuItem {
-        section: "Management",
-        title: "---GPRINT Presets",
-        legacy_file: "gprint_presets.php",
-        route: "/admin/gprints",
-    },
-    MenuItem {
-        section: "Management",
         title: "Graph Trees",
         legacy_file: "tree.php",
         route: "/admin/trees",
@@ -201,7 +183,7 @@ pub const MENU: &[MenuItem] = &[
     },
     MenuItem {
         section: "Management",
-        title: "---RRAs",
+        title: "Retention & Aggregates",
         legacy_file: "rra.php",
         route: "/admin/retention",
     },
@@ -416,6 +398,6 @@ mod tests {
         assert!(MENU.iter().any(|m| m.title == "Mikrotik Users"));
         assert!(MENU.iter().any(|m| m.title == "Router Backups"));
         assert!(MENU.iter().any(|m| m.title == "Reports"));
-        assert_eq!(MENU.len(), 29);
+        assert_eq!(MENU.len(), 26);
     }
 }

@@ -1,0 +1,2009 @@
+//! Devices CRUD + Create Graphs ala Cacti lama, di atas arsitektur
+//! Bidara (PostgreSQL/TimescaleDB, poller SNMP v1/v2c native).
+//!
+//! Form Add/Edit mengikuti field host Cacti 0.8.8h: general, SNMP
+//! (versi/community/port/timeout/retries/max OID, v3 tersimpan
+//! terenkripsi tapi poller jujur belum mendukung v3), ping
+//! (method/port/timeout/retries), availability, notes, disabled,
+//! Advanced Ping, dan seksi Router Backup yang sudah ada.
+//! Community/password tidak pernah tampil plaintext sesudah
+//! tersimpan: nilai baru dienkripsi ChaCha20-Poly1305
+//! (`snmp_community_enc`), poller mendekripsi saat polling.
+//!
+//! Create Graphs: discovery OID nyata dari device (walk SNMP
+//! ifTable/ifXTable, HOST-RESOURCES, UCD-SNMP, MikroTik health),
+//! item yang tidak dijawab device ditandai tidak didukung, hasil
+//! create = data source + series + poller item + graph idempoten.
+
+use axum::extract::{Extension, Form, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::Json;
+use bidara_poller::snmp::{parse_oid, SnmpTarget, SnmpValue};
+use sqlx::postgres::PgPool;
+use sqlx::Row;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use crate::auth::CurrentUser;
+use crate::{acl_of, client_ip, esc, page, save_backup_config, secrets, user_of, AppState};
+
+fn f(form: &HashMap<String, String>, key: &str) -> String {
+    form.get(key).cloned().unwrap_or_default().trim().to_owned()
+}
+fn fi(form: &HashMap<String, String>, key: &str, default: i64) -> i64 {
+    f(form, key).parse().unwrap_or(default)
+}
+fn sel(cur: &str, val: &str) -> &'static str {
+    if cur == val {
+        " selected"
+    } else {
+        ""
+    }
+}
+fn chk(on: bool) -> &'static str {
+    if on {
+        " checked"
+    } else {
+        ""
+    }
+}
+
+#[derive(Default, Clone)]
+struct DeviceRow {
+    id: i64,
+    description: String,
+    hostname: String,
+    host_template_id: Option<i64>,
+    snmp_version: i16,
+    snmp_port: i32,
+    snmp_timeout_ms: i32,
+    snmp_retries: i16,
+    snmp_max_oid: i32,
+    availability_method: i16,
+    ping_method: Option<i16>,
+    ping_port: Option<i32>,
+    ping_timeout_ms: i32,
+    ping_retries: i16,
+    notes: String,
+    disabled: bool,
+    has_community: bool,
+    v3_username: String,
+    v3_auth_protocol: String,
+    v3_priv_protocol: String,
+    has_v3_auth: bool,
+    has_v3_priv: bool,
+}
+
+async fn load_device(db: &PgPool, id: i64) -> Option<DeviceRow> {
+    let r = sqlx::query(
+        "SELECT id, description, hostname, host_template_id, snmp_version, \
+                snmp_port, snmp_timeout_ms, snmp_retries, snmp_max_oid, \
+                availability_method, ping_method, ping_port, ping_timeout_ms, \
+                ping_retries, notes, disabled, \
+                (COALESCE(snmp_community,'')<>'' OR COALESCE(snmp_community_enc,'')<>'') AS has_community, \
+                snmp_v3_username, snmp_v3_auth_protocol, snmp_v3_priv_protocol, \
+                COALESCE(snmp_v3_auth_password_enc,'')<>'' AS has_v3_auth, \
+                COALESCE(snmp_v3_priv_password_enc,'')<>'' AS has_v3_priv \
+         FROM devices WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()?;
+    Some(DeviceRow {
+        id: r.get("id"),
+        description: r.get("description"),
+        hostname: r.get("hostname"),
+        host_template_id: r.get("host_template_id"),
+        snmp_version: r.get("snmp_version"),
+        snmp_port: r.get("snmp_port"),
+        snmp_timeout_ms: r.get("snmp_timeout_ms"),
+        snmp_retries: r.get("snmp_retries"),
+        snmp_max_oid: r.get("snmp_max_oid"),
+        availability_method: r.get("availability_method"),
+        ping_method: r.get("ping_method"),
+        ping_port: r.get("ping_port"),
+        ping_timeout_ms: r.get("ping_timeout_ms"),
+        ping_retries: r.get("ping_retries"),
+        notes: r.get("notes"),
+        disabled: r.get("disabled"),
+        has_community: r.get("has_community"),
+        v3_username: r.get("snmp_v3_username"),
+        v3_auth_protocol: r.get("snmp_v3_auth_protocol"),
+        v3_priv_protocol: r.get("snmp_v3_priv_protocol"),
+        has_v3_auth: r.get("has_v3_auth"),
+        has_v3_priv: r.get("has_v3_priv"),
+    })
+}
+
+/// Community efektif device (dekripsi bila terenkripsi).
+pub(crate) async fn device_community(db: &PgPool, id: i64) -> String {
+    let row = sqlx::query(
+        "SELECT COALESCE(snmp_community,'') AS plain, \
+                COALESCE(snmp_community_enc,'') AS enc FROM devices WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    match row {
+        Some(r) => {
+            let enc: String = r.get("enc");
+            if enc.is_empty() {
+                r.get("plain")
+            } else {
+                secrets::decrypt(&enc).unwrap_or_default()
+            }
+        }
+        None => String::new(),
+    }
+}
+
+fn device_form_html(
+    dev: Option<&DeviceRow>,
+    templates: &[(i64, String)],
+    msg: &str,
+    advanced_ping: bool,
+) -> String {
+    let d = dev.cloned().unwrap_or(DeviceRow {
+        snmp_version: 2,
+        snmp_port: 161,
+        snmp_timeout_ms: 500,
+        snmp_retries: 3,
+        snmp_max_oid: 10,
+        availability_method: 4,
+        ping_method: Some(1),
+        ping_timeout_ms: 500,
+        ping_retries: 3,
+        ..Default::default()
+    });
+    let action = match dev {
+        Some(v) => format!("/admin/devices/{}/edit", v.id),
+        None => "/admin/devices/new".to_string(),
+    };
+    let mut tpl_opts = String::from("<option value=\"\">(none)</option>");
+    for (id, name) in templates {
+        let _ = write!(
+            tpl_opts,
+            "<option value=\"{id}\"{}>{}</option>",
+            sel(
+                &d.host_template_id
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                &id.to_string()
+            ),
+            esc(name)
+        );
+    }
+    let community_note = if d.has_community {
+        "saved (encrypted) — leave blank to keep"
+    } else {
+        "not set"
+    };
+    let backup_section = if dev.is_none() {
+        "<h2>Backup (Router Backup native)</h2>\
+         <div class=\"row\"><label>Enable backup</label>\
+         <input type=\"checkbox\" name=\"backup_enabled\" value=\"1\"></div>\
+         <div class=\"row\"><label>Type</label><select name=\"backup_type\">\
+         <option value=\"auto\">auto-detect</option><option value=\"mikrotik\">mikrotik</option>\
+         <option value=\"bsdrp\">bsdrp</option><option value=\"linux\">linux</option>\
+         <option value=\"freebsd\">freebsd</option></select></div>\
+         <div class=\"row\"><label>Method</label><select name=\"backup_method\">\
+         <option value=\"ssh\">SSH</option><option value=\"api\">API</option></select></div>\
+         <div class=\"row\"><label>Port</label><input name=\"backup_port\" value=\"22\" size=\"6\"></div>\
+         <div class=\"row\"><label>Username</label><input name=\"backup_username\"></div>\
+         <div class=\"row\"><label>Password / Private Key</label>\
+         <input name=\"backup_secret\" type=\"password\" size=\"50\"> \
+         (stored encrypted, never shown again)</div>\
+         <div class=\"row\"><label>Credential type</label><select name=\"backup_secret_kind\">\
+         <option value=\"password\">password</option><option value=\"key\">private key</option></select></div>\
+         <div class=\"row\"><label>Schedule (WIB)</label>\
+         <input name=\"backup_schedule\" value=\"08:00,18:00\"></div>"
+            .to_string()
+    } else {
+        format!(
+            "<p>Router Backup config: <a href=\"/admin/devices/{}/backup\">open backup section</a> · \
+             <a href=\"/admin/devices/{}/create-graphs\">Create Graphs for this host</a></p>             <p><button type=\"submit\" formaction=\"/admin/devices/{}/duplicate\" formmethod=\"post\">Duplicate device</button>              <button type=\"submit\" formaction=\"/admin/devices/{}/toggle-disabled\" formmethod=\"post\">{}</button>              <a href=\"/admin/devices/{}/delete\">Delete device…</a></p>",
+            d.id,
+            d.id,
+            d.id,
+            d.id,
+            if d.disabled { "Enable device" } else { "Disable device" },
+            d.id
+        )
+    };
+    format!(
+        "{msg}\
+        <form method=\"post\" action=\"{action}\" id=\"device-form\">\
+        <input type=\"hidden\" name=\"device_id\" value=\"{device_id}\">\
+        <h2>General</h2>\
+        <div class=\"row\"><label>Description *</label>\
+        <input name=\"description\" size=\"50\" required value=\"{desc}\"></div>\
+        <div class=\"row\"><label>Hostname / IP *</label>\
+        <input name=\"hostname\" size=\"50\" required value=\"{host}\"></div>\
+        <div class=\"row\"><label>Host Template</label>\
+        <select name=\"host_template_id\">{tpl_opts}</select></div>\
+        <div class=\"row\"><label>Disabled</label>\
+        <input type=\"checkbox\" name=\"disabled\" value=\"1\"{disabled_chk}> \
+        (poller skips disabled devices)</div>\
+        <div class=\"row\"><label>Notes</label>\
+        <textarea name=\"notes\" rows=\"3\" cols=\"50\">{notes}</textarea></div>\
+        <h2>Availability / Ping</h2>\
+        <div class=\"row\"><label>Availability Method</label>\
+        <select name=\"availability_method\">\
+        <option value=\"0\"{av0}>None</option>\
+        <option value=\"1\"{av1}>Ping</option>\
+        <option value=\"2\"{av2}>SNMP</option>\
+        <option value=\"4\"{av4}>Ping and SNMP</option></select></div>\
+        <div class=\"row\"><label>Ping Method</label>\
+        <select name=\"ping_method\">\
+        <option value=\"0\"{pm0}>None</option>\
+        <option value=\"1\"{pm1}>ICMP</option>\
+        <option value=\"2\"{pm2}>UDP</option>\
+        <option value=\"3\"{pm3}>TCP</option></select></div>\
+        <div class=\"row\"><label>Ping Port (UDP/TCP)</label>\
+        <input name=\"ping_port\" size=\"6\" value=\"{ping_port}\"></div>\
+        <div class=\"row\"><label>Ping Timeout (ms)</label>\
+        <input name=\"ping_timeout_ms\" size=\"6\" value=\"{ping_timeout}\"></div>\
+        <div class=\"row\"><label>Ping Retries</label>\
+        <input name=\"ping_retries\" size=\"6\" value=\"{ping_retries}\"></div>\
+        <div class=\"row\"><label>Advanced Ping graph</label>\
+        <input type=\"checkbox\" name=\"advanced_ping\" value=\"1\"{ap_chk}> \
+        enable after save (idempotent)</div>\
+        <div class=\"row\"><label></label>\
+        <button type=\"button\" id=\"test-ping\">Test Ping</button> \
+        <span id=\"test-ping-result\"></span></div>\
+        <h2>SNMP</h2>\
+        <div class=\"row\"><label>SNMP Version</label>\
+        <select name=\"snmp_version\">\
+        <option value=\"0\"{sv0}>Not in use</option>\
+        <option value=\"1\"{sv1}>Version 1</option>\
+        <option value=\"2\"{sv2}>Version 2c</option>\
+        <option value=\"3\"{sv3}>Version 3 (stored; poller support pending)</option></select></div>\
+        <div class=\"row\"><label>SNMP Community</label>\
+        <input name=\"snmp_community\" type=\"password\" size=\"40\" autocomplete=\"new-password\"> \
+        ({community_note}; stored encrypted, never shown again)</div>\
+        <div class=\"row\"><label>SNMP Port</label>\
+        <input name=\"snmp_port\" size=\"6\" value=\"{snmp_port}\"></div>\
+        <div class=\"row\"><label>SNMP Timeout (ms)</label>\
+        <input name=\"snmp_timeout_ms\" size=\"6\" value=\"{snmp_timeout}\"></div>\
+        <div class=\"row\"><label>SNMP Retries</label>\
+        <input name=\"snmp_retries\" size=\"6\" value=\"{snmp_retries}\"></div>\
+        <div class=\"row\"><label>Maximum OID's per GET</label>\
+        <input name=\"snmp_max_oid\" size=\"6\" value=\"{snmp_max_oid}\"></div>\
+        <h3>SNMPv3 (stored encrypted; poller currently v1/v2c only)</h3>\
+        <div class=\"row\"><label>v3 Username</label>\
+        <input name=\"snmp_v3_username\" size=\"40\" value=\"{v3_user}\"></div>\
+        <div class=\"row\"><label>v3 Auth Protocol</label>\
+        <select name=\"snmp_v3_auth_protocol\">\
+        <option value=\"\"{va0}>[None]</option><option value=\"MD5\"{vamd5}>MD5</option>\
+        <option value=\"SHA\"{vasha}>SHA</option><option value=\"SHA256\"{vasha256}>SHA256</option></select></div>\
+        <div class=\"row\"><label>v3 Auth Password</label>\
+        <input name=\"snmp_v3_auth_password\" type=\"password\" size=\"40\" autocomplete=\"new-password\"> \
+        ({v3_auth_note})</div>\
+        <div class=\"row\"><label>v3 Privacy Protocol</label>\
+        <select name=\"snmp_v3_priv_protocol\">\
+        <option value=\"\"{vp0}>[None]</option><option value=\"DES\"{vpdes}>DES</option>\
+        <option value=\"AES\"{vpaes}>AES</option><option value=\"AES256\"{vpaes256}>AES256</option></select></div>\
+        <div class=\"row\"><label>v3 Privacy Password</label>\
+        <input name=\"snmp_v3_priv_password\" type=\"password\" size=\"40\" autocomplete=\"new-password\"> \
+        ({v3_priv_note})</div>\
+        <div class=\"row\"><label></label>\
+        <button type=\"button\" id=\"test-snmp\">Test SNMP</button> \
+        <span id=\"test-snmp-result\"></span></div>\
+        {backup_section}\
+        <div class=\"row\"><label></label><input type=\"submit\" value=\"Save\"> \
+        <a href=\"/admin/devices\">Cancel</a></div></form>\
+        <script>{test_js}</script>",
+        device_id = d.id,
+        desc = esc(&d.description),
+        host = esc(&d.hostname),
+        notes = esc(&d.notes),
+        disabled_chk = chk(d.disabled),
+        av0 = sel(&d.availability_method.to_string(), "0"),
+        av1 = sel(&d.availability_method.to_string(), "1"),
+        av2 = sel(&d.availability_method.to_string(), "2"),
+        av4 = sel(&d.availability_method.to_string(), "4"),
+        pm0 = sel(&d.ping_method.unwrap_or(0).to_string(), "0"),
+        pm1 = sel(&d.ping_method.unwrap_or(0).to_string(), "1"),
+        pm2 = sel(&d.ping_method.unwrap_or(0).to_string(), "2"),
+        pm3 = sel(&d.ping_method.unwrap_or(0).to_string(), "3"),
+        ping_port = d.ping_port.map(|v| v.to_string()).unwrap_or_default(),
+        ping_timeout = d.ping_timeout_ms,
+        ping_retries = d.ping_retries,
+        ap_chk = chk(advanced_ping),
+        sv0 = sel(&d.snmp_version.to_string(), "0"),
+        sv1 = sel(&d.snmp_version.to_string(), "1"),
+        sv2 = sel(&d.snmp_version.to_string(), "2"),
+        sv3 = sel(&d.snmp_version.to_string(), "3"),
+        snmp_port = d.snmp_port,
+        snmp_timeout = d.snmp_timeout_ms,
+        snmp_retries = d.snmp_retries,
+        snmp_max_oid = d.snmp_max_oid,
+        v3_user = esc(&d.v3_username),
+        va0 = sel(&d.v3_auth_protocol, ""),
+        vamd5 = sel(&d.v3_auth_protocol, "MD5"),
+        vasha = sel(&d.v3_auth_protocol, "SHA"),
+        vasha256 = sel(&d.v3_auth_protocol, "SHA256"),
+        vp0 = sel(&d.v3_priv_protocol, ""),
+        vpdes = sel(&d.v3_priv_protocol, "DES"),
+        vpaes = sel(&d.v3_priv_protocol, "AES"),
+        vpaes256 = sel(&d.v3_priv_protocol, "AES256"),
+        v3_auth_note = if d.has_v3_auth {
+            "saved (encrypted) — leave blank to keep"
+        } else {
+            "not set"
+        },
+        v3_priv_note = if d.has_v3_priv {
+            "saved (encrypted) — leave blank to keep"
+        } else {
+            "not set"
+        },
+        test_js = TEST_JS,
+    )
+}
+
+const TEST_JS: &str = r#"
+(function(){
+  function collect(){var o={};new FormData(document.getElementById('device-form')).forEach(function(v,k){o[k]=v;});return o;}
+  function wire(btnId,url,outId){
+    var b=document.getElementById(btnId); if(!b) return;
+    b.addEventListener('click',async function(){
+      var out=document.getElementById(outId); out.textContent='Testing…';
+      try{
+        var r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(collect())});
+        var j=await r.json();
+        out.textContent=(j.ok?'OK — ':'Failed — ')+(j.detail||r.status);
+      }catch(e){out.textContent='Failed — '+e.message;}
+    });
+  }
+  wire('test-snmp','/admin/devices/test-snmp','test-snmp-result');
+  wire('test-ping','/admin/devices/test-ping','test-ping-result');
+})();
+"#;
+
+async fn templates(db: &PgPool) -> Vec<(i64, String)> {
+    sqlx::query("SELECT id, name FROM host_templates ORDER BY name")
+        .fetch_all(db)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| (r.get("id"), r.get("name")))
+        .collect()
+}
+
+pub async fn device_new_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Html<String> {
+    let tpl = match &state.db {
+        Some(db) => templates(db).await,
+        None => Vec::new(),
+    };
+    page(
+        "Devices (Add)",
+        "console",
+        user_of(&user),
+        &device_form_html(None, &tpl, "", false),
+    )
+}
+
+pub async fn device_edit_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    let Some(dev) = load_device(db, id).await else {
+        return (StatusCode::NOT_FOUND, "device not found").into_response();
+    };
+    let msg = params
+        .get("msg")
+        .map(|m| format!("<div class=\"notice\">{}</div>", esc(m)))
+        .unwrap_or_default();
+    let has_ping: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM graphs WHERE device_id=$1 AND title ILIKE '%advanced ping%')",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(false);
+    page(
+        "Devices (Edit)",
+        "console",
+        user_of(&user),
+        &device_form_html(Some(&dev), &templates(db).await, &msg, has_ping),
+    )
+    .into_response()
+}
+
+/// Simpan field device dari form. `id=None` = create.
+/// Community/password baru wajib terenkripsi; tanpa
+/// BIDARA_SECRET_KEY simpan ditolak jujur (tidak plaintext).
+async fn save_device(
+    db: &PgPool,
+    id: Option<i64>,
+    form: &HashMap<String, String>,
+) -> Result<i64, String> {
+    let description = f(form, "description");
+    let hostname = f(form, "hostname");
+    if description.is_empty() || hostname.is_empty() {
+        return Err("Description and Hostname/IP are required".into());
+    }
+    let enc = |key: &str| -> Result<Option<String>, String> {
+        let v = f(form, key);
+        if v.is_empty() {
+            Ok(None)
+        } else {
+            secrets::encrypt(&v).map(Some)
+        }
+    };
+    let community_enc = enc("snmp_community")?;
+    let v3_auth_enc = enc("snmp_v3_auth_password")?;
+    let v3_priv_enc = enc("snmp_v3_priv_password")?;
+    let tpl: Option<i64> = f(form, "host_template_id").parse().ok();
+    let ping_port: Option<i64> = f(form, "ping_port").parse().ok();
+    let args = (
+        description,
+        hostname,
+        tpl,
+        fi(form, "snmp_version", 2),
+        fi(form, "snmp_port", 161),
+        fi(form, "snmp_timeout_ms", 500),
+        fi(form, "snmp_retries", 3),
+        fi(form, "snmp_max_oid", 10),
+        fi(form, "availability_method", 4),
+        fi(form, "ping_method", 1),
+        ping_port,
+        fi(form, "ping_timeout_ms", 500),
+        fi(form, "ping_retries", 3),
+        f(form, "notes"),
+        form.contains_key("disabled"),
+        f(form, "snmp_v3_username"),
+        f(form, "snmp_v3_auth_protocol"),
+        f(form, "snmp_v3_priv_protocol"),
+    );
+    let device_id = match id {
+        None => {
+            sqlx::query_scalar(
+                "INSERT INTO devices (description, hostname, host_template_id, \
+                 snmp_version, snmp_port, snmp_timeout_ms, snmp_retries, snmp_max_oid, \
+                 availability_method, ping_method, ping_port, ping_timeout_ms, \
+                 ping_retries, notes, disabled, snmp_v3_username, \
+                 snmp_v3_auth_protocol, snmp_v3_priv_protocol, \
+                 snmp_community_enc, snmp_v3_auth_password_enc, snmp_v3_priv_password_enc) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) \
+                 RETURNING id",
+            )
+            .bind(&args.0)
+            .bind(&args.1)
+            .bind(args.2)
+            .bind(args.3 as i16)
+            .bind(args.4 as i32)
+            .bind(args.5 as i32)
+            .bind(args.6 as i16)
+            .bind(args.7 as i32)
+            .bind(args.8 as i16)
+            .bind(args.9 as i16)
+            .bind(args.10.map(|v| v as i32))
+            .bind(args.11 as i32)
+            .bind(args.12 as i16)
+            .bind(&args.13)
+            .bind(args.14)
+            .bind(&args.15)
+            .bind(&args.16)
+            .bind(&args.17)
+            .bind(&community_enc)
+            .bind(&v3_auth_enc)
+            .bind(&v3_priv_enc)
+            .fetch_one(db)
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        Some(id) => {
+            sqlx::query(
+                "UPDATE devices SET description=$2, hostname=$3, host_template_id=$4, \
+                 snmp_version=$5, snmp_port=$6, snmp_timeout_ms=$7, snmp_retries=$8, \
+                 snmp_max_oid=$9, availability_method=$10, ping_method=$11, \
+                 ping_port=$12, ping_timeout_ms=$13, ping_retries=$14, notes=$15, \
+                 disabled=$16, snmp_v3_username=$17, snmp_v3_auth_protocol=$18, \
+                 snmp_v3_priv_protocol=$19, \
+                 snmp_community_enc=COALESCE($20, snmp_community_enc), \
+                 snmp_community=CASE WHEN $20 IS NULL THEN snmp_community ELSE NULL END, \
+                 snmp_v3_auth_password_enc=COALESCE($21, snmp_v3_auth_password_enc), \
+                 snmp_v3_priv_password_enc=COALESCE($22, snmp_v3_priv_password_enc), \
+                 updated_at=now() WHERE id=$1",
+            )
+            .bind(id)
+            .bind(&args.0)
+            .bind(&args.1)
+            .bind(args.2)
+            .bind(args.3 as i16)
+            .bind(args.4 as i32)
+            .bind(args.5 as i32)
+            .bind(args.6 as i16)
+            .bind(args.7 as i32)
+            .bind(args.8 as i16)
+            .bind(args.9 as i16)
+            .bind(args.10.map(|v| v as i32))
+            .bind(args.11 as i32)
+            .bind(args.12 as i16)
+            .bind(&args.13)
+            .bind(args.14)
+            .bind(&args.15)
+            .bind(&args.16)
+            .bind(&args.17)
+            .bind(&community_enc)
+            .bind(&v3_auth_enc)
+            .bind(&v3_priv_enc)
+            .execute(db)
+            .await
+            .map_err(|e| e.to_string())?;
+            id
+        }
+    };
+    Ok(device_id)
+}
+
+pub async fn device_new_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    match save_device(db, None, &form).await {
+        Ok(device_id) => {
+            save_backup_config(db, device_id, &form).await;
+            if form.contains_key("advanced_ping") {
+                let _ = crate::enable_advanced_ping(db, device_id).await;
+            }
+            crate::auth::audit(
+                db,
+                user.as_ref(),
+                "",
+                "device_create",
+                &format!(
+                    "{} ({}) id={device_id}",
+                    f(&form, "description"),
+                    f(&form, "hostname")
+                ),
+                &client_ip(&headers),
+            )
+            .await;
+            Redirect::to(&format!(
+                "/admin/devices/{device_id}/create-graphs?msg=Device+created+-+choose+graphs+to+create"
+            ))
+            .into_response()
+        }
+        Err(e) => page(
+            "Devices (Add)",
+            "console",
+            user_of(&user),
+            &device_form_html(
+                None,
+                &templates(db).await,
+                &format!("<div class=\"error\">{}</div>", esc(&e)),
+                false,
+            ),
+        )
+        .into_response(),
+    }
+}
+
+pub async fn device_edit_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    match save_device(db, Some(id), &form).await {
+        Ok(_) => {
+            if form.contains_key("advanced_ping") {
+                let _ = crate::enable_advanced_ping(db, id).await;
+            }
+            crate::auth::audit(
+                db,
+                user.as_ref(),
+                "",
+                "device_edit",
+                &format!("device {id}"),
+                &client_ip(&headers),
+            )
+            .await;
+            Redirect::to(&format!("/admin/devices/{id}/edit?msg=Device+saved")).into_response()
+        }
+        Err(e) => Redirect::to(&format!(
+            "/admin/devices/{id}/edit?msg={}",
+            crate::urlencode(&e)
+        ))
+        .into_response(),
+    }
+}
+
+pub async fn device_duplicate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    // Clone pengaturan saja (tanpa graph/data source), disabled
+    // supaya tidak dobel polling sebelum diedit/diaktifkan.
+    let new_id: Result<i64, _> = sqlx::query_scalar(
+        "INSERT INTO devices (host_template_id, description, hostname, snmp_version, \
+         snmp_community, snmp_community_enc, snmp_port, snmp_timeout_ms, snmp_retries, \
+         snmp_max_oid, availability_method, ping_method, ping_port, ping_timeout_ms, \
+         ping_retries, notes, disabled, snmp_v3_username, snmp_v3_auth_protocol, \
+         snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc) \
+         SELECT host_template_id, description || ' (copy)', hostname, snmp_version, \
+         snmp_community, snmp_community_enc, snmp_port, snmp_timeout_ms, snmp_retries, \
+         snmp_max_oid, availability_method, ping_method, ping_port, ping_timeout_ms, \
+         ping_retries, notes, TRUE, snmp_v3_username, snmp_v3_auth_protocol, \
+         snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc \
+         FROM devices WHERE id=$1 RETURNING id",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await;
+    match new_id {
+        Ok(nid) => {
+            crate::auth::audit(
+                db,
+                user.as_ref(),
+                "",
+                "device_duplicate",
+                &format!("device {id} -> {nid} (disabled copy)"),
+                &client_ip(&headers),
+            )
+            .await;
+            Redirect::to(&format!(
+                "/admin/devices/{nid}/edit?msg=Duplicated+as+disabled+copy+-+edit+then+enable"
+            ))
+            .into_response()
+        }
+        Err(_) => Redirect::to("/admin/devices?msg=Duplicate+failed").into_response(),
+    }
+}
+
+pub async fn device_toggle_disabled(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    let _ = sqlx::query("UPDATE devices SET disabled=NOT disabled, updated_at=now() WHERE id=$1")
+        .bind(id)
+        .execute(db)
+        .await;
+    crate::auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "device_toggle_disabled",
+        &format!("device {id}"),
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to("/admin/devices?msg=Device+updated").into_response()
+}
+
+async fn device_impact(db: &PgPool, id: i64) -> (i64, i64, i64, i64) {
+    let row = sqlx::query(
+        "SELECT (SELECT count(*) FROM graphs WHERE device_id=$1) AS graphs, \
+                (SELECT count(*) FROM data_sources WHERE device_id=$1) AS sources, \
+                (SELECT count(*) FROM poller_items WHERE device_id=$1) AS items, \
+                (SELECT count(*) FROM graph_tree_items WHERE device_id=$1) AS trees",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
+    .ok();
+    match row {
+        Some(r) => (
+            r.get("graphs"),
+            r.get("sources"),
+            r.get("items"),
+            r.get("trees"),
+        ),
+        None => (0, 0, 0, 0),
+    }
+}
+
+pub async fn device_delete_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    let Some(dev) = load_device(db, id).await else {
+        return (StatusCode::NOT_FOUND, "device not found").into_response();
+    };
+    let (graphs, sources, items, trees) = device_impact(db, id).await;
+    let body = format!(
+        "<div class=\"error\">Delete device <b>{}</b> ({})?</div>\
+         <p>This also deletes <b>{graphs} graphs</b>, <b>{sources} data sources</b>, \
+         <b>{items} poller items</b>, {trees} graph-tree entries, its metric samples, \
+         backup config and ACL entries. Topology links referencing its IP/hostname \
+         are <b>not</b> removed automatically — edit the topology separately. \
+         This cannot be undone.</p>\
+         <form method=\"post\" action=\"/admin/devices/{id}/delete\">\
+         <input type=\"submit\" value=\"Delete device\"> \
+         <a href=\"/admin/devices\">Cancel</a></form>",
+        esc(&dev.description),
+        esc(&dev.hostname)
+    );
+    page("Devices (Delete)", "console", user_of(&user), &body).into_response()
+}
+
+async fn delete_device(db: &PgPool, id: i64) -> Result<(), String> {
+    let mut tx = db.begin().await.map_err(|e| e.to_string())?;
+    for sql in [
+        "DELETE FROM graph_tree_items WHERE device_id=$1 OR graph_id IN (SELECT id FROM graphs WHERE device_id=$1)",
+        "DELETE FROM graph_items WHERE graph_id IN (SELECT id FROM graphs WHERE device_id=$1)",
+        "DELETE FROM graphs WHERE device_id=$1",
+        "DELETE FROM poller_items WHERE device_id=$1",
+        "DELETE FROM metric_samples WHERE series_id IN (SELECT id FROM series WHERE device_id=$1)",
+        "DELETE FROM series WHERE device_id=$1",
+        "DELETE FROM data_sources WHERE device_id=$1",
+        "DELETE FROM devices WHERE id=$1",
+    ] {
+        sqlx::query(sql)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
+pub async fn device_delete_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    let desc = load_device(db, id)
+        .await
+        .map(|d| format!("{} ({})", d.description, d.hostname))
+        .unwrap_or_default();
+    match delete_device(db, id).await {
+        Ok(()) => {
+            crate::auth::audit(
+                db,
+                user.as_ref(),
+                "",
+                "device_delete",
+                &format!("device {id} {desc}"),
+                &client_ip(&headers),
+            )
+            .await;
+            Redirect::to("/admin/devices?msg=Device+deleted").into_response()
+        }
+        Err(e) => Redirect::to(&format!(
+            "/admin/devices?msg={}",
+            crate::urlencode(&format!("Delete failed: {e}"))
+        ))
+        .into_response(),
+    }
+}
+
+/// Bulk actions daftar Devices: advanced-ping (lama), disable,
+/// enable, delete (dengan konfirmasi di halaman daftar via JS
+/// confirm sebelum submit — server tetap audit).
+pub async fn devices_bulk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    body: String,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    let mut action = String::new();
+    let mut ids: Vec<i64> = Vec::new();
+    for pair in body.split('&') {
+        if let Some(v) = pair.strip_prefix("action=") {
+            action = v.to_string();
+        } else if let Some(v) = pair.strip_prefix("device=") {
+            if let Ok(id) = v.parse() {
+                ids.push(id);
+            }
+        }
+    }
+    let can = |p: &str| user.as_ref().is_some_and(|u| u.can(p));
+    let mut done = 0;
+    let mut skipped = 0;
+    for id in &ids {
+        let ok = match action.as_str() {
+            "advanced-ping" if can("new_graphs.create") => {
+                crate::enable_advanced_ping(db, *id).await.unwrap_or(false)
+            }
+            "disable" if can("devices.edit") => {
+                sqlx::query("UPDATE devices SET disabled=TRUE, updated_at=now() WHERE id=$1")
+                    .bind(id)
+                    .execute(db)
+                    .await
+                    .is_ok()
+            }
+            "enable" if can("devices.edit") => {
+                sqlx::query("UPDATE devices SET disabled=FALSE, updated_at=now() WHERE id=$1")
+                    .bind(id)
+                    .execute(db)
+                    .await
+                    .is_ok()
+            }
+            "delete" if can("devices.delete") => delete_device(db, *id).await.is_ok(),
+            _ => false,
+        };
+        if ok {
+            done += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    let msg = format!("Bulk {action}: {done} done, {skipped} skipped.");
+    crate::auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "devices_bulk",
+        &msg,
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to(&format!("/admin/devices?msg={}", crate::urlencode(&msg))).into_response()
+}
+
+// ---------- Test SNMP / Ping dari form ----------
+
+async fn resolve(hostname: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    if let Ok(ip) = hostname.parse::<std::net::IpAddr>() {
+        return Ok(std::net::SocketAddr::new(ip, port));
+    }
+    tokio::net::lookup_host((hostname, port))
+        .await
+        .map_err(|e| format!("hostname resolution failed: {e}"))?
+        .next()
+        .ok_or_else(|| "hostname did not resolve".to_string())
+}
+
+fn snmp_target_from_form(form: &HashMap<String, String>) -> Result<SnmpTarget, String> {
+    let version = fi(form, "snmp_version", 2);
+    if version == 0 {
+        return Err("SNMP is set to Not in use".into());
+    }
+    if version == 3 {
+        return Err(
+            "SNMPv3 is stored but the poller/test does not support v3 yet (v1/v2c only)".into(),
+        );
+    }
+    Ok(SnmpTarget {
+        addr: std::net::SocketAddr::from(([0, 0, 0, 0], 161)),
+        version: version as u8,
+        community: f(form, "snmp_community"),
+        timeout: Duration::from_millis(fi(form, "snmp_timeout_ms", 500).clamp(100, 5000) as u64),
+        retries: fi(form, "snmp_retries", 3).clamp(0, 5) as u8,
+    })
+}
+
+pub async fn test_snmp(
+    State(state): State<AppState>,
+    Extension(_user): Extension<Option<CurrentUser>>,
+    Json(form): Json<HashMap<String, String>>,
+) -> Response {
+    let hostname = f(&form, "hostname");
+    if hostname.is_empty() {
+        return Json(serde_json::json!({"ok": false, "detail": "Hostname/IP is empty"}))
+            .into_response();
+    }
+    let mut target = match snmp_target_from_form(&form) {
+        Ok(t) => t,
+        Err(e) => {
+            return Json(serde_json::json!({"ok": false, "detail": e})).into_response();
+        }
+    };
+    // Community kosong saat edit = pakai yang tersimpan device itu.
+    if target.community.is_empty() {
+        if let (Some(db), Ok(id)) = (&state.db, f(&form, "device_id").parse::<i64>()) {
+            target.community = device_community(db, id).await;
+        }
+    }
+    let port = fi(&form, "snmp_port", 161).clamp(1, 65535) as u16;
+    target.addr = match resolve(&hostname, port).await {
+        Ok(a) => a,
+        Err(e) => return Json(serde_json::json!({"ok": false, "detail": e})).into_response(),
+    };
+    let oids: Vec<Vec<u32>> = [
+        ".1.3.6.1.2.1.1.1.0",
+        ".1.3.6.1.2.1.1.5.0",
+        ".1.3.6.1.2.1.1.3.0",
+    ]
+    .iter()
+    .filter_map(|s| parse_oid(s))
+    .collect();
+    match target.get_many(&oids).await {
+        Ok(map) => {
+            let text = |oid: &str| match map.get(oid) {
+                Some(SnmpValue::OctetString(s)) => s.trim().to_owned(),
+                Some(v) => v.as_f64().map(|n| n.to_string()).unwrap_or_default(),
+                None => String::new(),
+            };
+            let uptime_ticks = map
+                .get(".1.3.6.1.2.1.1.3.0")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            Json(serde_json::json!({
+                "ok": true,
+                "detail": format!(
+                    "sysName={} sysDescr={} uptime={:.1} days",
+                    text(".1.3.6.1.2.1.1.5.0"),
+                    text(".1.3.6.1.2.1.1.1.0"),
+                    uptime_ticks / 8_640_000.0
+                )
+            }))
+            .into_response()
+        }
+        Err(e) => Json(serde_json::json!({"ok": false, "detail": e})).into_response(),
+    }
+}
+
+pub async fn test_ping(Json(form): Json<HashMap<String, String>>) -> Response {
+    let hostname = f(&form, "hostname");
+    if hostname.is_empty() {
+        return Json(serde_json::json!({"ok": false, "detail": "Hostname/IP is empty"}))
+            .into_response();
+    }
+    let method = fi(&form, "ping_method", 1);
+    let timeout_ms = fi(&form, "ping_timeout_ms", 500).clamp(100, 5000) as u64;
+    let started = std::time::Instant::now();
+    let result: Result<String, String> = match method {
+        0 => Err("Ping method is None".into()),
+        3 => {
+            let port = fi(&form, "ping_port", 80).clamp(1, 65535) as u16;
+            match resolve(&hostname, port).await {
+                Ok(addr) => tokio::time::timeout(
+                    Duration::from_millis(timeout_ms),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await
+                .map_err(|_| "TCP connect timed out".to_string())
+                .and_then(|r| {
+                    r.map(|_| format!("TCP {port} open"))
+                        .map_err(|e| e.to_string())
+                }),
+                Err(e) => Err(e),
+            }
+        }
+        2 => {
+            let port = fi(&form, "ping_port", 33434).clamp(1, 65535) as u16;
+            match resolve(&hostname, port).await {
+                Ok(addr) => {
+                    // UDP tidak punya handshake: kirim probe, ICMP
+                    // port-unreachable (recv error) = host menjawab.
+                    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await;
+                    match sock {
+                        Ok(s) => {
+                            let _ = s.connect(addr).await;
+                            let _ = s.send(b"bidara-ping").await;
+                            let mut buf = [0u8; 64];
+                            match tokio::time::timeout(
+                                Duration::from_millis(timeout_ms),
+                                s.recv(&mut buf),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => Ok(format!("UDP {port} replied")),
+                                Ok(Err(e)) => Ok(format!("host answered (ICMP unreachable: {e})")),
+                                Err(_) => Err("UDP probe timed out (no answer)".into()),
+                            }
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+        _ => {
+            // ICMP lewat ping sistem (tanpa raw socket privilege).
+            let secs = ((timeout_ms as f64) / 1000.0).ceil().max(1.0) as u64;
+            let out = tokio::process::Command::new("ping")
+                .args(["-c", "1", "-W", &secs.to_string(), &hostname])
+                .output()
+                .await;
+            match out {
+                Ok(o) if o.status.success() => Ok("ICMP echo reply".into()),
+                Ok(o) => Err(format!(
+                    "ICMP no reply ({})",
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .last()
+                        .unwrap_or("unreachable")
+                )),
+                Err(e) => Err(format!("ping command failed: {e}")),
+            }
+        }
+    };
+    let ms = started.elapsed().as_millis();
+    match result {
+        Ok(detail) => {
+            Json(serde_json::json!({"ok": true, "detail": format!("{detail} in {ms} ms")}))
+                .into_response()
+        }
+        Err(e) => Json(serde_json::json!({"ok": false, "detail": e})).into_response(),
+    }
+}
+
+// ---------- Create Graphs: discovery OID + pembuatan idempoten ----------
+
+#[derive(Clone)]
+struct SeriesSpec {
+    name: &'static str,
+    ds_type: &'static str,
+    oid: String,
+    /// Pengali formula graph (CDEF): bytes->bits 8, KB->bytes 1024, dll.
+    multiplier: Option<f64>,
+    label: String,
+}
+
+#[derive(Clone)]
+struct GraphSpec {
+    key: String,
+    section: &'static str,
+    title: String,
+    detail: String,
+    graph_template: &'static str,
+    series: Vec<SeriesSpec>,
+}
+
+fn spec(
+    key: String,
+    section: &'static str,
+    title: String,
+    detail: String,
+    graph_template: &'static str,
+    series: Vec<SeriesSpec>,
+) -> GraphSpec {
+    GraphSpec {
+        key,
+        section,
+        title,
+        detail,
+        graph_template,
+        series,
+    }
+}
+
+fn ss(
+    name: &'static str,
+    ds_type: &'static str,
+    oid: String,
+    multiplier: Option<f64>,
+    label: &str,
+) -> SeriesSpec {
+    SeriesSpec {
+        name,
+        ds_type,
+        oid,
+        multiplier,
+        label: label.to_string(),
+    }
+}
+
+async fn device_target(db: &PgPool, id: i64) -> Result<(DeviceRow, SnmpTarget), String> {
+    let dev = load_device(db, id).await.ok_or("device not found")?;
+    if dev.snmp_version == 0 {
+        return Err("SNMP is disabled on this device".into());
+    }
+    if dev.snmp_version == 3 {
+        return Err("SNMPv3 discovery is not supported yet (poller v1/v2c only)".into());
+    }
+    let addr = resolve(&dev.hostname, dev.snmp_port.clamp(1, 65535) as u16).await?;
+    Ok((
+        dev.clone(),
+        SnmpTarget {
+            addr,
+            version: dev.snmp_version as u8,
+            community: device_community(db, id).await,
+            timeout: Duration::from_millis(dev.snmp_timeout_ms.clamp(200, 3000) as u64),
+            retries: dev.snmp_retries.clamp(0, 3) as u8,
+        },
+    ))
+}
+
+fn walk_map(rows: &[(Vec<u32>, SnmpValue)]) -> HashMap<i64, SnmpValue> {
+    rows.iter()
+        .filter_map(|(oid, v)| oid.last().map(|i| (*i as i64, v.clone())))
+        .collect()
+}
+fn text_map(rows: &[(Vec<u32>, SnmpValue)]) -> HashMap<i64, String> {
+    rows.iter()
+        .filter_map(|(oid, v)| match v {
+            SnmpValue::OctetString(s) => oid.last().map(|i| (*i as i64, s.trim().to_owned())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Discovery nyata: hanya item yang dijawab device yang ditawarkan.
+async fn discover(
+    db: &PgPool,
+    id: i64,
+) -> Result<(DeviceRow, Vec<GraphSpec>, Vec<String>), String> {
+    let (dev, target) = device_target(db, id).await?;
+    let mut specs: Vec<GraphSpec> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let desc = dev.description.clone();
+
+    // --- Interface (IF-MIB ifTable + ifXTable) ---
+    let names = target
+        .walk(&[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1])
+        .await
+        .unwrap_or_default();
+    let descrs = target
+        .walk(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 2])
+        .await
+        .unwrap_or_default();
+    let aliases = target
+        .walk(&[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 18])
+        .await
+        .unwrap_or_default();
+    let oper = walk_map(
+        &target
+            .walk(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 8])
+            .await
+            .unwrap_or_default(),
+    );
+    let speeds = walk_map(
+        &target
+            .walk(&[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 15])
+            .await
+            .unwrap_or_default(),
+    );
+    let mut if_names = text_map(&names);
+    if if_names.is_empty() {
+        if_names = text_map(&descrs);
+    }
+    let alias_map = text_map(&aliases);
+    let mut idxs: Vec<i64> = if_names.keys().copied().collect();
+    idxs.sort_unstable();
+    if idxs.is_empty() {
+        notes.push("SNMP - Interface Statistics: no interfaces answered (unsupported or SNMP unreachable).".into());
+    }
+    for idx in idxs {
+        let name = if_names.get(&idx).cloned().unwrap_or_default();
+        let alias = alias_map.get(&idx).cloned().unwrap_or_default();
+        let label = if alias.is_empty() || alias == name {
+            name.clone()
+        } else {
+            format!("{name} ({alias})")
+        };
+        let oper_s = match oper.get(&idx).and_then(|v| v.as_f64()) {
+            Some(1.0) => "up",
+            Some(2.0) => "down",
+            _ => "unknown",
+        };
+        let speed = speeds
+            .get(&idx)
+            .and_then(|v| v.as_f64())
+            .filter(|s| *s > 0.0)
+            .map(|s| format!(", {s:.0} Mbps"))
+            .unwrap_or_default();
+        specs.push(spec(
+            format!("iface:{idx}"),
+            "Interfaces — Traffic (SNMP - Interface Statistics)",
+            format!("{desc} - Traffic - {label}"),
+            format!("ifIndex {idx}, oper {oper_s}{speed}, ifHCInOctets/ifHCOutOctets"),
+            "Interface - Traffic (bits/sec)",
+            vec![
+                ss(
+                    "traffic_in",
+                    "counter",
+                    format!(".1.3.6.1.2.1.31.1.1.1.6.{idx}"),
+                    Some(8.0),
+                    "Inbound",
+                ),
+                ss(
+                    "traffic_out",
+                    "counter",
+                    format!(".1.3.6.1.2.1.31.1.1.1.10.{idx}"),
+                    Some(8.0),
+                    "Outbound",
+                ),
+            ],
+        ));
+        specs.push(spec(
+            format!("iface_err:{idx}"),
+            "Interfaces — Errors/Discards",
+            format!("{desc} - Errors - {label}"),
+            format!("ifIndex {idx}, ifInErrors/ifOutErrors/ifInDiscards/ifOutDiscards"),
+            "Interface - Traffic (bits/sec)",
+            vec![
+                ss(
+                    "errors_in",
+                    "counter",
+                    format!(".1.3.6.1.2.1.2.2.1.14.{idx}"),
+                    None,
+                    "Errors In",
+                ),
+                ss(
+                    "errors_out",
+                    "counter",
+                    format!(".1.3.6.1.2.1.2.2.1.20.{idx}"),
+                    None,
+                    "Errors Out",
+                ),
+                ss(
+                    "discards_in",
+                    "counter",
+                    format!(".1.3.6.1.2.1.2.2.1.13.{idx}"),
+                    None,
+                    "Discards In",
+                ),
+                ss(
+                    "discards_out",
+                    "counter",
+                    format!(".1.3.6.1.2.1.2.2.1.19.{idx}"),
+                    None,
+                    "Discards Out",
+                ),
+            ],
+        ));
+    }
+
+    // --- CPU: HOST-RESOURCES hrProcessorLoad per CPU ---
+    let cpus = walk_map(
+        &target
+            .walk(&[1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2])
+            .await
+            .unwrap_or_default(),
+    );
+    if cpus.is_empty() {
+        notes.push("Host MIB - CPU Utilization: hrProcessorLoad did not answer.".into());
+    }
+    let mut cpu_idxs: Vec<i64> = cpus.keys().copied().collect();
+    cpu_idxs.sort_unstable();
+    for (n, idx) in cpu_idxs.iter().enumerate() {
+        let cur = cpus.get(idx).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        specs.push(spec(
+            format!("cpu_hr:{idx}"),
+            "System — CPU / Memory / Storage (Host MIB + UCD-SNMP)",
+            format!("{desc} - CPU Utilization - CPU {}", n + 1),
+            format!("hrProcessorLoad.{idx}, now {cur:.0}%"),
+            "Host MIB - CPU Utilization",
+            vec![ss(
+                "cpu",
+                "gauge",
+                format!(".1.3.6.1.2.1.25.3.3.1.2.{idx}"),
+                None,
+                "CPU %",
+            )],
+        ));
+    }
+
+    // --- Storage + RAM: hrStorageTable ---
+    let st_descr = text_map(
+        &target
+            .walk(&[1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 3])
+            .await
+            .unwrap_or_default(),
+    );
+    let st_units = walk_map(
+        &target
+            .walk(&[1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 4])
+            .await
+            .unwrap_or_default(),
+    );
+    let st_size = walk_map(
+        &target
+            .walk(&[1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 5])
+            .await
+            .unwrap_or_default(),
+    );
+    let st_used = walk_map(
+        &target
+            .walk(&[1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 6])
+            .await
+            .unwrap_or_default(),
+    );
+    if st_descr.is_empty() {
+        notes.push(
+            "Host MIB - Available Disk Space / Memory: hrStorageTable did not answer.".into(),
+        );
+    }
+    let mut st_idxs: Vec<i64> = st_descr.keys().copied().collect();
+    st_idxs.sort_unstable();
+    for idx in st_idxs {
+        let name = st_descr.get(&idx).cloned().unwrap_or_default();
+        let units = st_units
+            .get(&idx)
+            .and_then(|v| v.as_f64())
+            .filter(|u| *u > 0.0)
+            .unwrap_or(1.0);
+        let size_b = st_size.get(&idx).and_then(|v| v.as_f64()).unwrap_or(0.0) * units;
+        let used_b = st_used.get(&idx).and_then(|v| v.as_f64()).unwrap_or(0.0) * units;
+        let is_ram = name.to_lowercase().contains("memory") || name.to_lowercase().contains("ram");
+        let (title, tpl) = if is_ram {
+            (
+                format!("{desc} - Memory Usage - {name}"),
+                "Host MIB - Available Disk Space",
+            )
+        } else {
+            (
+                format!("{desc} - Disk Space - {name}"),
+                "Host MIB - Available Disk Space",
+            )
+        };
+        specs.push(spec(
+            format!("storage:{idx}"),
+            "System — CPU / Memory / Storage (Host MIB + UCD-SNMP)",
+            title,
+            format!(
+                "hrStorage {name}: used {:.2} GB / {:.2} GB",
+                used_b / 1e9,
+                size_b / 1e9
+            ),
+            tpl,
+            vec![
+                ss(
+                    "used",
+                    "gauge",
+                    format!(".1.3.6.1.2.1.25.2.3.1.6.{idx}"),
+                    Some(units),
+                    "Used",
+                ),
+                ss(
+                    "size",
+                    "gauge",
+                    format!(".1.3.6.1.2.1.25.2.3.1.5.{idx}"),
+                    Some(units),
+                    "Total",
+                ),
+            ],
+        ));
+    }
+
+    // --- Skalar sistem: GET batch, hanya yang menjawab numerik ---
+    let scalars: Vec<(&str, &str, &str, Vec<SeriesSpec>, &str)> = vec![
+        (
+            "cpu_ucd",
+            "ucd/net - CPU Usage",
+            "ssCpuUser/ssCpuSystem/ssCpuIdle (%)",
+            vec![
+                ss(
+                    "cpu_user",
+                    "gauge",
+                    ".1.3.6.1.4.1.2021.11.9.0".into(),
+                    None,
+                    "User",
+                ),
+                ss(
+                    "cpu_system",
+                    "gauge",
+                    ".1.3.6.1.4.1.2021.11.10.0".into(),
+                    None,
+                    "System",
+                ),
+                ss(
+                    "cpu_idle",
+                    "gauge",
+                    ".1.3.6.1.4.1.2021.11.11.0".into(),
+                    None,
+                    "Idle",
+                ),
+            ],
+            "ucd/net - CPU Usage",
+        ),
+        (
+            "mem_ucd",
+            "ucd/net - Memory Usage",
+            "memTotalReal/memAvailReal (KB)",
+            vec![
+                ss(
+                    "mem_total",
+                    "gauge",
+                    ".1.3.6.1.4.1.2021.4.5.0".into(),
+                    Some(1024.0),
+                    "Total",
+                ),
+                ss(
+                    "mem_avail",
+                    "gauge",
+                    ".1.3.6.1.4.1.2021.4.6.0".into(),
+                    Some(1024.0),
+                    "Available",
+                ),
+                ss(
+                    "mem_buffer",
+                    "gauge",
+                    ".1.3.6.1.4.1.2021.4.14.0".into(),
+                    Some(1024.0),
+                    "Buffers",
+                ),
+                ss(
+                    "mem_cache",
+                    "gauge",
+                    ".1.3.6.1.4.1.2021.4.15.0".into(),
+                    Some(1024.0),
+                    "Cache",
+                ),
+            ],
+            "ucd/net - Memory Usage",
+        ),
+        (
+            "load",
+            "Load Average",
+            "laLoadInt.1/2/3 (1/5/15 min)",
+            vec![
+                ss(
+                    "load1",
+                    "gauge",
+                    ".1.3.6.1.4.1.2021.10.1.5.1".into(),
+                    Some(0.01),
+                    "Load 1m",
+                ),
+                ss(
+                    "load5",
+                    "gauge",
+                    ".1.3.6.1.4.1.2021.10.1.5.2".into(),
+                    Some(0.01),
+                    "Load 5m",
+                ),
+                ss(
+                    "load15",
+                    "gauge",
+                    ".1.3.6.1.4.1.2021.10.1.5.3".into(),
+                    Some(0.01),
+                    "Load 15m",
+                ),
+            ],
+            "ucd/net - CPU Usage",
+        ),
+        (
+            "processes",
+            "Processes / Users",
+            "hrSystemProcesses + hrSystemNumUsers",
+            vec![
+                ss(
+                    "processes",
+                    "gauge",
+                    ".1.3.6.1.2.1.25.1.6.0".into(),
+                    None,
+                    "Processes",
+                ),
+                ss(
+                    "users",
+                    "gauge",
+                    ".1.3.6.1.2.1.25.1.5.0".into(),
+                    None,
+                    "Users",
+                ),
+            ],
+            "Host MIB - CPU Utilization",
+        ),
+        (
+            "uptime",
+            "Uptime (days)",
+            "sysUpTime",
+            vec![ss(
+                "uptime",
+                "gauge",
+                ".1.3.6.1.2.1.1.3.0".into(),
+                Some(1.0 / 8_640_000.0),
+                "Uptime days",
+            )],
+            "Host MIB - CPU Utilization",
+        ),
+        (
+            "mikrotik_health",
+            "MikroTik - Temperature",
+            "mtxrHlTemperature (0.1 °C) + mtxrHlVoltage (0.1 V)",
+            vec![
+                ss(
+                    "temperature",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.3.10.0".into(),
+                    Some(0.1),
+                    "Temperature °C",
+                ),
+                ss(
+                    "voltage",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.3.8.0".into(),
+                    Some(0.1),
+                    "Voltage V",
+                ),
+            ],
+            "Mikrotik - System - CPU Load",
+        ),
+    ];
+    for (key, title_suffix, detail, series, tpl) in scalars {
+        let oids: Vec<Vec<u32>> = series.iter().filter_map(|s| parse_oid(&s.oid)).collect();
+        let answered = match target.get_many(&oids).await {
+            Ok(map) => series
+                .iter()
+                .filter(|s| map.get(&s.oid).and_then(|v| v.as_f64()).is_some())
+                .count(),
+            Err(_) => 0,
+        };
+        if answered == 0 {
+            notes.push(format!(
+                "{title_suffix}: OID did not answer on this device."
+            ));
+            continue;
+        }
+        // Hanya series yang menjawab yang dibuat.
+        let map = target.get_many(&oids).await.unwrap_or_default();
+        let live: Vec<SeriesSpec> = series
+            .into_iter()
+            .filter(|s| map.get(&s.oid).and_then(|v| v.as_f64()).is_some())
+            .collect();
+        specs.push(spec(
+            key.to_string(),
+            "System — CPU / Memory / Storage (Host MIB + UCD-SNMP)",
+            format!("{desc} - {title_suffix}"),
+            detail.to_string(),
+            tpl,
+            live,
+        ));
+    }
+
+    // --- Sensor suhu LM-SENSORS (Linux) ---
+    let temps = walk_map(
+        &target
+            .walk(&[1, 3, 6, 1, 4, 1, 2021, 13, 16, 2, 1, 3])
+            .await
+            .unwrap_or_default(),
+    );
+    let mut t_idxs: Vec<i64> = temps.keys().copied().collect();
+    t_idxs.sort_unstable();
+    for idx in t_idxs {
+        let cur = temps.get(&idx).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        specs.push(spec(
+            format!("temp:{idx}"),
+            "System — CPU / Memory / Storage (Host MIB + UCD-SNMP)",
+            format!("{desc} - Temperature - sensor {idx}"),
+            format!("lmTempSensorsValue.{idx}, now {:.1} °C", cur / 1000.0),
+            "Host MIB - CPU Utilization",
+            vec![ss(
+                "temperature",
+                "gauge",
+                format!(".1.3.6.1.4.1.2021.13.16.2.1.3.{idx}"),
+                Some(0.001),
+                "Temperature °C",
+            )],
+        ));
+    }
+
+    Ok((dev, specs, notes))
+}
+
+pub async fn create_graphs_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    let msg = params
+        .get("msg")
+        .map(|m| format!("<div class=\"notice\">{}</div>", esc(m)))
+        .unwrap_or_default();
+    let (dev, specs, notes) = match discover(db, id).await {
+        Ok(v) => v,
+        Err(e) => {
+            let body = format!(
+                "{msg}<div class=\"error\">Discovery failed: {}</div>\
+                 <p>Check SNMP version/community/port on the \
+                 <a href=\"/admin/devices/{id}/edit\">device form</a> (Test SNMP button).</p>",
+                esc(&e)
+            );
+            return page("Create Graphs", "console", user_of(&user), &body).into_response();
+        }
+    };
+    // Graph yang sudah ada untuk device ini ditandai.
+    let existing: Vec<String> = sqlx::query_scalar("SELECT title FROM graphs WHERE device_id=$1")
+        .bind(id)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+    let trees: Vec<(i64, String)> = sqlx::query("SELECT id, name FROM graph_trees ORDER BY name")
+        .fetch_all(db)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| (r.get("id"), r.get("name")))
+        .collect();
+    let mut body = format!(
+        "{msg}<p>Create graphs for <b>{}</b> ({}) — items below answered SNMP \
+         discovery just now. Already-existing graphs are marked and re-creating \
+         them is a no-op (idempotent). Poller starts collecting on the next cycle.</p>\
+         <form method=\"post\" action=\"/admin/devices/{id}/create-graphs\">",
+        esc(&dev.description),
+        esc(&dev.hostname)
+    );
+    let mut section = "";
+    for sp in &specs {
+        if sp.section != section {
+            section = sp.section;
+            let _ = write!(body, "<h2>{}</h2>", esc(section));
+        }
+        let exists = existing.iter().any(|t| t == &sp.title);
+        let _ = write!(
+            body,
+            "<div class=\"row\"><label><input type=\"checkbox\" name=\"item\" value=\"{}\"> \
+             <b>{}</b>{}</label><span class=\"topo-hint\">{}</span></div>",
+            esc(&sp.key),
+            esc(&sp.title),
+            if exists { " (already exists)" } else { "" },
+            esc(&sp.detail)
+        );
+    }
+    if !notes.is_empty() {
+        body.push_str("<h2>Not supported / no answer on this device</h2><ul>");
+        for n in &notes {
+            let _ = write!(body, "<li>{}</li>", esc(n));
+        }
+        body.push_str("</ul>");
+    }
+    body.push_str("<div class=\"row\"><label>Add created graphs to tree</label><select name=\"tree_id\"><option value=\"\">(none)</option>");
+    for (tid, name) in &trees {
+        let _ = write!(body, "<option value=\"{tid}\">{}</option>", esc(name));
+    }
+    body.push_str(
+        "</select></div><div class=\"row\"><label></label>\
+         <input type=\"submit\" value=\"Create selected graphs\"> \
+         <a href=\"/admin/devices\">Back to Devices</a></div></form>",
+    );
+    page("Create Graphs", "console", user_of(&user), &body).into_response()
+}
+
+async fn ensure_cdef_multiplier(db: &PgPool, mult: f64) -> Option<i64> {
+    if (mult - 8.0).abs() < f64::EPSILON {
+        if let Ok(Some(id)) = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM cdefs WHERE name='Turn Bytes into Bits' ORDER BY id LIMIT 1",
+        )
+        .fetch_optional(db)
+        .await
+        {
+            return Some(id);
+        }
+    }
+    let name = format!("Bidara multiply by {mult}");
+    if let Ok(Some(id)) =
+        sqlx::query_scalar::<_, i64>("SELECT id FROM cdefs WHERE name=$1 ORDER BY id LIMIT 1")
+            .bind(&name)
+            .fetch_optional(db)
+            .await
+    {
+        return Some(id);
+    }
+    let items = serde_json::json!([
+        {"type": 4, "value": "CURRENT_DATA_SOURCE", "sequence": 1},
+        {"type": 6, "value": mult.to_string(), "sequence": 2},
+        {"type": 2, "value": "3", "sequence": 3}
+    ]);
+    sqlx::query_scalar("INSERT INTO cdefs (name, items) VALUES ($1,$2) RETURNING id")
+        .bind(&name)
+        .bind(items)
+        .fetch_one(db)
+        .await
+        .ok()
+}
+
+/// Buat satu graph + data source + series + poller item secara
+/// idempoten (kunci: device + judul graph; data source per judul).
+async fn create_one_graph(
+    db: &PgPool,
+    dev: &DeviceRow,
+    sp: &GraphSpec,
+    tree_id: Option<i64>,
+) -> Result<(i64, bool), String> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM graphs WHERE device_id=$1 AND title=$2 ORDER BY id LIMIT 1",
+    )
+    .bind(dev.id)
+    .bind(&sp.title)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(gid) = existing {
+        return Ok((gid, false));
+    }
+    let graph_template_id: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM graph_templates WHERE name=$1 ORDER BY id LIMIT 1")
+            .bind(sp.graph_template)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    let input_method_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM data_input_methods WHERE name='Get SNMP Data' ORDER BY id LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+
+    // Data source per graph (name_cache = judul).
+    let ds_id: i64 = match sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM data_sources WHERE device_id=$1 AND name_cache=$2 ORDER BY id LIMIT 1",
+    )
+    .bind(dev.id)
+    .bind(&sp.title)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        Some(id) => id,
+        None => sqlx::query_scalar(
+            "INSERT INTO data_sources (device_id, data_input_method_id, name, name_cache, \
+             active, step_secs) VALUES ($1,$2,$3,$3,true,60) RETURNING id",
+        )
+        .bind(dev.id)
+        .bind(input_method_id)
+        .bind(&sp.title)
+        .fetch_one(db)
+        .await
+        .map_err(|e| e.to_string())?,
+    };
+
+    let mut series_ids: Vec<(i64, &SeriesSpec)> = Vec::new();
+    for s in &sp.series {
+        let sid: i64 = match sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM series WHERE data_source_id=$1 AND name=$2 ORDER BY id LIMIT 1",
+        )
+        .bind(ds_id)
+        .bind(s.name)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            Some(id) => id,
+            None => sqlx::query_scalar(
+                "INSERT INTO series (device_id, data_input_method_id, name, ds_type, \
+                 heartbeat_secs, active, data_source_id, legacy_data_source_id, poll_arg1) \
+                 VALUES ($1,$2,$3,$4,120,true,$5,$5,$6) RETURNING id",
+            )
+            .bind(dev.id)
+            .bind(input_method_id)
+            .bind(s.name)
+            .bind(s.ds_type)
+            .bind(ds_id)
+            .bind(&s.oid)
+            .fetch_one(db)
+            .await
+            .map_err(|e| e.to_string())?,
+        };
+        // Poller item SNMP action 0, idempoten per (ds, series name).
+        sqlx::query(
+            "INSERT INTO poller_items (legacy_data_source_id, data_source_id, device_id, \
+             action, hostname, rrd_name, rrd_step, arg1) VALUES ($1,$1,$2,0,$3,$4,60,$5) \
+             ON CONFLICT (legacy_data_source_id, rrd_name, action) \
+             DO UPDATE SET arg1=EXCLUDED.arg1, hostname=EXCLUDED.hostname, device_id=EXCLUDED.device_id",
+        )
+        .bind(ds_id)
+        .bind(dev.id)
+        .bind(&dev.hostname)
+        .bind(s.name)
+        .bind(&s.oid)
+        .execute(db)
+        .await
+        .map_err(|e| e.to_string())?;
+        series_ids.push((sid, s));
+    }
+
+    let graph_id: i64 = sqlx::query_scalar(
+        "INSERT INTO graphs (device_id, graph_template_id, title) VALUES ($1,$2,$3) RETURNING id",
+    )
+    .bind(dev.id)
+    .bind(graph_template_id)
+    .bind(&sp.title)
+    .fetch_one(db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let colors = ["00CF00", "002A97", "FF8000", "F51D30"];
+    let mut seq = 1i32;
+    for (i, (sid, s)) in series_ids.iter().enumerate() {
+        let cdef_id = match s.multiplier {
+            Some(m) if (m - 1.0).abs() > f64::EPSILON => ensure_cdef_multiplier(db, m).await,
+            _ => None,
+        };
+        // Area series pertama (download hijau), line berikutnya
+        // (upload biru), legend current/average/maximum di bawah.
+        let item_type: i16 = if i == 0 { 4 } else { 7 };
+        sqlx::query(
+            "INSERT INTO graph_items (graph_id, graph_template_id, series_id, cdef_id, \
+             item_type, color_hex, text_format, sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+        )
+        .bind(graph_id)
+        .bind(graph_template_id)
+        .bind(sid)
+        .bind(cdef_id)
+        .bind(item_type)
+        .bind(colors[i % colors.len()])
+        .bind(&s.label)
+        .bind(seq)
+        .execute(db)
+        .await
+        .map_err(|e| e.to_string())?;
+        seq += 1;
+        for label in ["Current:", "Average:", "Maximum:"] {
+            sqlx::query(
+                "INSERT INTO graph_items (graph_id, graph_template_id, series_id, cdef_id, \
+                 item_type, text_format, sequence) VALUES ($1,$2,$3,$4,9,$5,$6)",
+            )
+            .bind(graph_id)
+            .bind(graph_template_id)
+            .bind(sid)
+            .bind(cdef_id)
+            .bind(label)
+            .bind(seq)
+            .execute(db)
+            .await
+            .map_err(|e| e.to_string())?;
+            seq += 1;
+        }
+    }
+
+    if let Some(tree_id) = tree_id {
+        let pos: String = sqlx::query_scalar(
+            "SELECT COALESCE(max(position),'') FROM graph_tree_items WHERE tree_id=$1",
+        )
+        .bind(tree_id)
+        .fetch_one(db)
+        .await
+        .unwrap_or_default();
+        let _ = sqlx::query(
+            "INSERT INTO graph_tree_items (tree_id, title, graph_id, device_id, position) \
+             VALUES ($1,$2,$3,$4,$5)",
+        )
+        .bind(tree_id)
+        .bind(&sp.title)
+        .bind(graph_id)
+        .bind(dev.id)
+        .bind(format!("{pos}z"))
+        .execute(db)
+        .await;
+    }
+    Ok((graph_id, true))
+}
+
+pub async fn create_graphs_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+    body: String,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
+    };
+    let mut keys: Vec<String> = Vec::new();
+    let mut tree_id: Option<i64> = None;
+    for pair in body.split('&') {
+        if let Some(v) = pair.strip_prefix("item=") {
+            keys.push(urldecode(v));
+        } else if let Some(v) = pair.strip_prefix("tree_id=") {
+            tree_id = v.parse().ok();
+        }
+    }
+    let (dev, specs, _notes) = match discover(db, id).await {
+        Ok(v) => v,
+        Err(e) => {
+            return Redirect::to(&format!(
+                "/admin/devices/{id}/create-graphs?msg={}",
+                crate::urlencode(&format!("Discovery failed: {e}"))
+            ))
+            .into_response();
+        }
+    };
+    let mut created: Vec<(i64, String)> = Vec::new();
+    let mut skipped = 0;
+    let mut failed: Vec<String> = Vec::new();
+    for key in &keys {
+        match specs.iter().find(|s| &s.key == key) {
+            Some(sp) => match create_one_graph(db, &dev, sp, tree_id).await {
+                Ok((gid, true)) => created.push((gid, sp.title.clone())),
+                Ok((_, false)) => skipped += 1,
+                Err(e) => failed.push(format!("{}: {e}", sp.title)),
+            },
+            None => skipped += 1,
+        }
+    }
+    crate::auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "device_create_graphs",
+        &format!(
+            "device {id}: {} created, {skipped} skipped, {} failed",
+            created.len(),
+            failed.len()
+        ),
+        &client_ip(&headers),
+    )
+    .await;
+    let mut html = format!(
+        "<p>Created {} graph(s), {skipped} already existed/skipped. \
+         Poller collects on the next cycle (within a minute).</p><ul>",
+        created.len()
+    );
+    for (gid, title) in &created {
+        let _ = write!(
+            html,
+            "<li><a href=\"/graphs/{gid}\">{}</a></li>",
+            esc(title)
+        );
+    }
+    html.push_str("</ul>");
+    for f in &failed {
+        let _ = write!(html, "<div class=\"error\">{}</div>", esc(f));
+    }
+    let _ = write!(
+        html,
+        "<p><a href=\"/admin/devices/{id}/create-graphs\">Create more graphs</a> · \
+         <a href=\"/graphs?device_id={id}\">View device graphs</a> · \
+         <a href=\"/admin/devices\">Devices</a></p>"
+    );
+    page("Create Graphs", "console", user_of(&user), &html).into_response()
+}
+
+fn urldecode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                out.push(u8::from_str_radix(hex, 16).unwrap_or(b'%'));
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ACL client: halaman create-graphs hanya device dalam ACL-nya
+// (permission new_graphs.create tetap syarat utama di middleware).
+pub fn acl_allows(user: &Option<CurrentUser>, device_id: i64) -> bool {
+    match acl_of(user) {
+        None => true,
+        Some(ids) => ids.contains(&device_id),
+    }
+}
