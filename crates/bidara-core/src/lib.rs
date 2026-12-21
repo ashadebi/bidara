@@ -279,6 +279,12 @@ pub const MENU: &[MenuItem] = &[
     },
     MenuItem {
         section: "Utilities",
+        title: "IPAM",
+        legacy_file: "bidara:ipam",
+        route: "/ipam",
+    },
+    MenuItem {
+        section: "Utilities",
         title: "Router Backups",
         legacy_file: "plugins/routerconfigs/routerconfigs.php",
         route: "/admin/backups",
@@ -398,6 +404,6 @@ mod tests {
         assert!(MENU.iter().any(|m| m.title == "Mikrotik Users"));
         assert!(MENU.iter().any(|m| m.title == "Router Backups"));
         assert!(MENU.iter().any(|m| m.title == "Reports"));
-        assert_eq!(MENU.len(), 26);
+        assert_eq!(MENU.len(), 27);
     }
 }

@@ -70,6 +70,8 @@ pub const PERMISSIONS: &[&str] = &[
     "reports.view",
     "reports.manage",
     "reports.send",
+    "ipam.view",
+    "ipam.edit",
 ];
 
 /// Default permission per role (override di DB: role_permissions,
@@ -103,6 +105,8 @@ pub fn role_default(role: &str, permission: &str) -> bool {
                 | "realtime.view"
                 | "reports.view"
                 | "reports.manage"
+                | "ipam.view"
+                | "ipam.edit"
         ),
         // Client: traffic-nya sendiri saja (difilter ACL).
         "client" => matches!(
@@ -184,6 +188,11 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         p if p.starts_with("/api/topology/") && post => "topology.edit",
         "/api/monitor/status" => "monitor.view",
         "/propagation" => "monitor.view",
+        "/ipam" => {
+            if post { "ipam.edit" } else { "ipam.view" }
+        }
+        p if p.starts_with("/ipam/") => "ipam.edit",
+        "/api/ipam/prefixes" => "ipam.view",
         p if p.starts_with("/api/propagation/") => "monitor.view",
         "/api/poller/status" => "poller.view",
         "/api/menu" => "console.view",

@@ -25,6 +25,7 @@ pub mod backup;
 pub mod devices;
 pub mod export_png;
 pub mod graph;
+pub mod ipam;
 pub mod propagation;
 pub mod reports;
 pub mod secrets;
@@ -4169,6 +4170,20 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/api/propagation/check", get(propagation::check_api))
         .route("/api/propagation/asn/{asn}", get(propagation::asn_api))
         .route("/api/propagation/traceroute", axum::routing::post(propagation::traceroute_api))
+        .route("/ipam", get(ipam::ipam_page))
+        .route("/ipam/prefixes", axum::routing::post(ipam::prefix_create))
+        .route("/ipam/prefixes/{id}/edit", axum::routing::post(ipam::prefix_edit))
+        .route("/ipam/prefixes/{id}/delete", axum::routing::post(ipam::prefix_delete))
+        .route("/ipam/prefixes/{id}/split", axum::routing::post(ipam::prefix_split))
+        .route("/ipam/prefixes/{id}/allocate-subnet", axum::routing::post(ipam::allocate_subnet))
+        .route("/ipam/prefixes/{id}/allocate-ip", axum::routing::post(ipam::allocate_ip))
+        .route("/ipam/prefixes/{id}/revoke", axum::routing::post(ipam::prefix_revoke))
+        .route("/ipam/prefixes/{id}/join", axum::routing::post(ipam::prefix_join))
+        .route("/ipam/addresses/{id}/revoke", axum::routing::post(ipam::address_revoke))
+        .route("/ipam/vlans", axum::routing::post(ipam::vlan_create))
+        .route("/ipam/vlans/{id}/edit", axum::routing::post(ipam::vlan_edit))
+        .route("/ipam/vlans/{id}/delete", axum::routing::post(ipam::vlan_delete))
+        .route("/api/ipam/prefixes", get(ipam::prefixes_api))
         .route("/api/poller/status", get(poller_status_api))
         .route("/api/menu", get(menu_api))
         .route("/admin/graphs", get(graph_management_page))
@@ -4445,7 +4460,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 15);
+        assert_eq!(h.migrations, 16);
     }
 
     #[test]
