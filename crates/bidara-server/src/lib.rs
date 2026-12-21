@@ -1274,9 +1274,9 @@ async fn monitor_page(
     Extension(user): Extension<Option<CurrentUser>>,
 ) -> Html<String> {
     let mut body = String::from(
-        "<p class=\"legend\">Legend: <span style=\"background:#e6f4e6\">Normal</span>\
-         <span style=\"background:#fdeeda\">Recovering</span>\
-         <span style=\"background:#f8d7d7\">Down</span></p>",
+        "<p class=\"legend\">Legend: <span style=\"background:#e6f4e6;color:#16283c\">Normal</span>\
+         <span style=\"background:#fdeeda;color:#16283c\">Recovering</span>\
+         <span style=\"background:#f8d7d7;color:#16283c\">Down</span></p>",
     );
     let alarm_prefs = alarm::load_prefs(state.db.as_ref(), user.as_ref()).await;
     body.push_str(&alarm::alert_controls_html(&alarm_prefs));

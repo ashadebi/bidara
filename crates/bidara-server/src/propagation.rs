@@ -346,16 +346,17 @@ pub async fn propagation_page(
 const PAGE: &str = r##"
 <style>
 .prop-tabs{display:flex;gap:6px;margin:10px 0}
-.prop-tabs button{padding:7px 16px;border:1px solid #b7c9d6;background:#eef4f8;border-radius:6px;cursor:pointer;font-weight:600}
-.prop-tabs button.active{background:#00438c;color:#fff}
-.prop-card{background:#fff;border:1px solid #d7e2ea;border-radius:8px;padding:14px;margin:10px 0}
+.prop-tabs button{padding:7px 16px;border:1px solid var(--line);background:var(--card);color:var(--ink-2);border-radius:6px;cursor:pointer;font-weight:600}
+.prop-tabs button:hover{background:var(--row-hover);color:var(--ink);filter:none}
+.prop-tabs button.active{background:#00438c;color:#fff;border-color:#00438c}
+.prop-card{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:14px;margin:10px 0}
 .prop-row{display:flex;gap:8px;flex-wrap:wrap}
-.prop-row input{flex:1;min-width:260px;padding:9px;border:1px solid #9fb6c6;border-radius:6px;font-size:15px}
-.prop-row select{padding:9px;border:1px solid #9fb6c6;border-radius:6px;font-size:14px;background:#fff}
+.prop-row input{flex:1;min-width:260px;padding:9px;border:1px solid var(--line);border-radius:6px;font-size:15px;background:var(--input-bg);color:var(--ink)}
+.prop-row select{padding:9px;border:1px solid var(--line);border-radius:6px;font-size:14px;background:var(--input-bg);color:var(--ink)}
 .prop-row button{padding:9px 20px;background:#00438c;color:#fff;border:0;border-radius:6px;cursor:pointer;font-weight:700}
 .aspath{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin:4px 0}
-.asn-chip{background:#e3eef7;border:1px solid #9fc0d8;border-radius:12px;padding:2px 10px;cursor:pointer;font-family:monospace}
-.asn-chip:hover{background:#cfe3f2}
+.asn-chip{background:var(--card-2);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:2px 10px;cursor:pointer;font-family:monospace}
+.asn-chip:hover{background:var(--row-hover)}
 .badge{padding:2px 9px;border-radius:10px;font-weight:700;font-size:12px}
 .ok{background:#d9f2dd;color:#146c2e}.bad{background:#fbdcdc;color:#9c1c1c}.warn{background:#fdf0d0;color:#8a6100}
 #asn-popup{position:fixed;z-index:99;background:#123;color:#fff;padding:10px 14px;border-radius:8px;max-width:340px;display:none;box-shadow:0 4px 18px rgba(0,0,0,.35)}
@@ -493,3 +494,17 @@ function trace(){
 // HashMap dipakai tipe query generik axum di modul lain; jaga import.
 #[allow(dead_code)]
 type _Unused = HashMap<String, String>;
+
+#[cfg(test)]
+mod tests {
+    use super::PAGE;
+
+    #[test]
+    fn inactive_propagation_tabs_have_readable_text_color() {
+        // Global button CSS is white text on blue; inactive tabs override
+        // the background, so they must override the text color too.
+        assert!(PAGE.contains(".prop-tabs button{"));
+        assert!(PAGE.contains("background:var(--card);color:var(--ink-2)"));
+        assert!(PAGE.contains(".prop-tabs button.active{background:#00438c;color:#fff"));
+    }
+}
