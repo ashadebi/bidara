@@ -1,7 +1,9 @@
 //! Tab Propagasi: cek propagasi prefix/ASN via RIPEstat (RIS
 //! visibility, BGP state/AS path, RPKI, IRR whois), Looking Glass
-//! AS-path dengan popup nama pemilik ASN, dan Traceroute dari
-//! server Bidara. Tanpa template generator (keputusan user).
+//! AS-path dengan popup nama pemilik ASN, dan Traceroute seperti
+//! Space BGP Template Generator: probe publik Globalping per
+//! negara pilihan, plus opsi lokal dari server Bidara.
+//! Tanpa template generator (keputusan user).
 
 use axum::extract::{Extension, Path, Query};
 use axum::response::Html;
@@ -167,6 +169,12 @@ pub async fn asn_api(Path(asn): Path<String>) -> Json<serde_json::Value> {
 #[derive(Deserialize)]
 pub struct TraceForm {
     pub target: String,
+    /// "globalping" (default, seperti Space) atau "local".
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Kode negara probe Globalping, mis. ID/SG/JP/NL/US.
+    #[serde(default)]
+    pub country: Option<String>,
 }
 
 fn valid_target(t: &str) -> bool {
@@ -177,13 +185,126 @@ fn valid_target(t: &str) -> bool {
         && !t.starts_with('-')
 }
 
-/// POST /api/propagation/traceroute — traceroute dari server Bidara.
+/// Traceroute dari probe publik Globalping (sumber eksternal yang
+/// sama dengan Space BGP Template Generator): POST measurement,
+/// poll sampai finished, kembalikan hop + raw output per probe.
+async fn globalping_traceroute(target: &str, country: &str) -> serde_json::Value {
+    let client = reqwest::Client::new();
+    let create = client
+        .post("https://api.globalping.io/v1/measurements")
+        .json(&serde_json::json!({
+            "type": "traceroute",
+            "target": target,
+            "locations": [{"country": country}],
+            "limit": 1,
+            "measurementOptions": {"protocol": "ICMP"},
+        }))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await;
+    let id = match create {
+        Ok(r) if r.status().is_success() => {
+            let v: serde_json::Value = r.json().await.unwrap_or_default();
+            match v.get("id").and_then(|x| x.as_str()) {
+                Some(id) => id.to_string(),
+                None => return serde_json::json!({"error": "Globalping tidak memberi ID measurement"}),
+            }
+        }
+        Ok(r) => {
+            let status = r.status();
+            let text = r.text().await.unwrap_or_default();
+            return serde_json::json!({
+                "error": format!("Globalping menolak measurement ({status}): {}", text.chars().take(300).collect::<String>())
+            });
+        }
+        Err(e) => return serde_json::json!({"error": format!("Globalping tidak terjangkau: {e}")}),
+    };
+    // Poll hasil (probe biasanya selesai < 30 detik).
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let Ok(r) = client
+            .get(format!("https://api.globalping.io/v1/measurements/{id}"))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let v: serde_json::Value = r.json().await.unwrap_or_default();
+        if v.get("status").and_then(|x| x.as_str()) != Some("finished") {
+            continue;
+        }
+        let mut probes = Vec::new();
+        if let Some(results) = v.get("results").and_then(|x| x.as_array()) {
+            for res in results {
+                let probe = res.get("probe").cloned().unwrap_or_default();
+                let result = res.get("result").cloned().unwrap_or_default();
+                let hops: Vec<serde_json::Value> = result
+                    .get("hops")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .map(|(i, h)| {
+                                let rtts: Vec<f64> = h
+                                    .get("timings")
+                                    .and_then(|t| t.as_array())
+                                    .map(|ts| {
+                                        ts.iter()
+                                            .filter_map(|t| t.get("rtt").and_then(|x| x.as_f64()))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                serde_json::json!({
+                                    "hop": i + 1,
+                                    "ip": h.get("resolvedAddress").and_then(|x| x.as_str()).unwrap_or("*"),
+                                    "hostname": h.get("resolvedHostname").and_then(|x| x.as_str()).unwrap_or(""),
+                                    "rtt_ms": rtts.first().map(|r| format!("{r:.1}")).unwrap_or_default(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                probes.push(serde_json::json!({
+                    "country": probe.get("country"),
+                    "city": probe.get("city"),
+                    "network": probe.get("network"),
+                    "asn": probe.get("asn"),
+                    "status": result.get("status"),
+                    "hops": hops,
+                    "raw": result.get("rawOutput"),
+                }));
+            }
+        }
+        return serde_json::json!({
+            "target": target, "source": "globalping", "country": country,
+            "measurement_id": id, "probes": probes,
+        });
+    }
+    serde_json::json!({"error": "Globalping timeout menunggu probe selesai"})
+}
+
+/// POST /api/propagation/traceroute — sumber: Globalping per negara
+/// (default, seperti Space) atau lokal dari server Bidara.
 pub async fn traceroute_api(
     axum::Form(form): axum::Form<TraceForm>,
 ) -> Json<serde_json::Value> {
     let target = form.target.trim().to_string();
     if !valid_target(&target) {
         return Json(serde_json::json!({"error": "Target tidak valid"}));
+    }
+    let source = form.source.as_deref().unwrap_or("globalping");
+    if source != "local" {
+        let country = form
+            .country
+            .as_deref()
+            .unwrap_or("ID")
+            .trim()
+            .to_ascii_uppercase();
+        if country.len() != 2 || !country.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Json(serde_json::json!({"error": "Kode negara tidak valid"}));
+        }
+        return Json(globalping_traceroute(&target, &country).await);
     }
     let run = tokio::process::Command::new("traceroute")
         .args(["-n", "-m", "20", "-w", "2", "-q", "1", &target])
@@ -199,10 +320,15 @@ pub async fn traceroute_api(
                     let hop: u32 = parts.first()?.parse().ok()?;
                     let ip = parts.get(1).copied().unwrap_or("*");
                     let rtt = parts.get(2).copied().unwrap_or("");
-                    Some(serde_json::json!({"hop": hop, "ip": ip, "rtt_ms": rtt}))
+                    Some(serde_json::json!({"hop": hop, "ip": ip, "rtt_ms": rtt, "hostname": ""}))
                 })
                 .collect();
-            Json(serde_json::json!({"target": target, "hops": hops, "raw": text}))
+            Json(serde_json::json!({
+                "target": target, "source": "local",
+                "probes": [{"country": "local", "city": "Server Bidara",
+                    "network": "", "asn": null, "status": "finished",
+                    "hops": hops, "raw": text}],
+            }))
         }
         Ok(Err(e)) => Json(serde_json::json!({
             "error": format!("traceroute gagal dijalankan: {e}")
@@ -225,6 +351,7 @@ const PAGE: &str = r##"
 .prop-card{background:#fff;border:1px solid #d7e2ea;border-radius:8px;padding:14px;margin:10px 0}
 .prop-row{display:flex;gap:8px;flex-wrap:wrap}
 .prop-row input{flex:1;min-width:260px;padding:9px;border:1px solid #9fb6c6;border-radius:6px;font-size:15px}
+.prop-row select{padding:9px;border:1px solid #9fb6c6;border-radius:6px;font-size:14px;background:#fff}
 .prop-row button{padding:9px 20px;background:#00438c;color:#fff;border:0;border-radius:6px;cursor:pointer;font-weight:700}
 .aspath{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin:4px 0}
 .asn-chip{background:#e3eef7;border:1px solid #9fc0d8;border-radius:12px;padding:2px 10px;cursor:pointer;font-family:monospace}
@@ -260,8 +387,25 @@ table.prop{border-collapse:collapse;width:100%}table.prop td,table.prop th{borde
 
 <div id="pane-tr" style="display:none">
  <div class="prop-card"><div class="prop-row">
-  <input id="tr-target" placeholder="Target traceroute dari server Bidara — hostname / IP">
+  <input id="tr-target" placeholder="Target traceroute — hostname / IP">
+  <select id="tr-source" onchange="trSourceChange()" title="Sumber traceroute">
+   <option value="globalping" selected>Globalping (probe publik, seperti Space)</option>
+   <option value="local">Lokal (server Bidara)</option>
+  </select>
+  <select id="tr-country" title="Negara probe Globalping">
+   <option value="ID" selected>Indonesia</option>
+   <option value="SG">Singapura</option>
+   <option value="MY">Malaysia</option>
+   <option value="JP">Jepang</option>
+   <option value="HK">Hong Kong</option>
+   <option value="AU">Australia</option>
+   <option value="NL">Belanda</option>
+   <option value="DE">Jerman</option>
+   <option value="GB">Inggris</option>
+   <option value="US">Amerika Serikat</option>
+  </select>
   <button onclick="trace()">Traceroute</button></div>
+  <p>Traceroute dari probe publik Globalping per negara pilihan (sumber yang sama dengan Space BGP), atau lokal dari server Bidara. Globalping tidak menyediakan AS per hop.</p>
   <div id="tr-out"></div>
  </div>
 </div>
@@ -313,18 +457,34 @@ function check(lg){
    '<p>'+routes.length+' route RIS, '+pathList.length+' AS-path unik (detail di tab Looking Glass).</p>';
  }).catch(function(e){out.innerHTML='<p>Gagal: '+esc(e)+'</p>';});
 }
+function trSourceChange(){
+ document.getElementById('tr-country').style.display=
+  document.getElementById('tr-source').value==='local'?'none':'';}
 function trace(){
  var t=document.getElementById('tr-target').value.trim();
+ var src=document.getElementById('tr-source').value;
+ var country=document.getElementById('tr-country').value;
  var out=document.getElementById('tr-out');
  if(!t){out.innerHTML='<p>Isi target dulu.</p>';return;}
- out.innerHTML='<p>Traceroute ke '+esc(t)+' dari server Bidara…</p>';
+ out.innerHTML='<p>Traceroute ke '+esc(t)+(src==='local'?' dari server Bidara…':
+  ' dari probe Globalping '+esc(country)+' (menunggu probe, bisa ~30 detik)…')+'</p>';
  fetch('/api/propagation/traceroute',{method:'POST',
   headers:{'Content-Type':'application/x-www-form-urlencoded'},
-  body:'target='+encodeURIComponent(t)})
+  body:'target='+encodeURIComponent(t)+'&source='+encodeURIComponent(src)+
+       '&country='+encodeURIComponent(country)})
  .then(function(r){return r.json();}).then(function(d){
   if(d.error){out.innerHTML='<p>'+esc(d.error)+'</p>';return;}
-  out.innerHTML='<table class="prop"><tr><th>Hop</th><th>IP</th><th>RTT (ms)</th></tr>'+
-   d.hops.map(function(h){return '<tr><td>'+h.hop+'</td><td>'+esc(h.ip)+'</td><td>'+esc(h.rtt_ms)+'</td></tr>';}).join('')+'</table>';
+  out.innerHTML=(d.probes||[]).map(function(p){
+   var head='<h3>'+(d.source==='local'?'Server Bidara (lokal)':
+     'Probe Globalping — '+esc(p.city||'')+', '+esc(p.country||'')+
+     (p.network?' · '+esc(p.network):'')+(p.asn?' · AS'+esc(p.asn):''))+'</h3>';
+   if(!p.hops||!p.hops.length)
+    return head+'<p>Status probe: '+esc(p.status||'?')+'</p><pre>'+esc(p.raw||'')+'</pre>';
+   return head+'<table class="prop"><tr><th>Hop</th><th>IP</th><th>Hostname</th><th>RTT (ms)</th></tr>'+
+    p.hops.map(function(h){return '<tr><td>'+h.hop+'</td><td>'+esc(h.ip)+'</td><td>'+
+     esc(h.hostname||'')+'</td><td>'+esc(h.rtt_ms)+'</td></tr>';}).join('')+'</table>'+
+    (p.raw?'<details><summary>Raw output</summary><pre>'+esc(p.raw)+'</pre></details>':'');
+  }).join('')||'<p>Tidak ada hasil probe.</p>';
  }).catch(function(e){out.innerHTML='<p>Gagal: '+esc(e)+'</p>';});
 }
 </script>

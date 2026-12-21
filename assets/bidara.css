@@ -186,6 +186,22 @@ html[data-theme="dark"] .hostcard.recovering{background:#2a2110}
   box-shadow:var(--shadow);padding:10px;margin-right:14px;align-self:flex-start}
 .tree a{display:block;padding:5px 8px;border-radius:7px;color:var(--ink);font-size:13px}
 .tree a:hover{background:var(--row-hover);text-decoration:none}
+.tree-mode{font-size:10.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-3);border:1px dashed var(--line);border-radius:999px;padding:1px 7px;vertical-align:1px}
+/* Graph tree mode: garis putus-putus parent-child */
+.gtree{list-style:none;margin:4px 0 4px 9px;padding:0 0 0 14px;border-left:1px dashed var(--ink-3)}
+.gtree-root{margin-left:2px;border-left:0;padding-left:2px}
+.gtree-item{position:relative;margin:1px 0}
+.gtree-item::before{content:'';position:absolute;left:-14px;top:14px;width:12px;border-top:1px dashed var(--ink-3)}
+.gtree-root>.gtree-item::before{display:none}
+.gtree-item:last-child::after{content:'';position:absolute;left:-15px;top:15px;bottom:0;width:2px;background:var(--card)}
+.gtree-node{display:flex;align-items:center;gap:6px;padding:4px 7px;border-radius:7px;color:var(--ink);font-size:13px;line-height:1.35}
+a.gtree-node:hover{background:var(--row-hover);text-decoration:none}
+.gtree-tree{font-weight:700}
+.gtree-tree.active{background:linear-gradient(90deg,var(--blue),var(--blue-2));color:#fff}
+.gtree-header{font-weight:700;color:var(--ink-2)}
+.gtree-ico{flex:0 0 auto;font-size:11px;color:var(--sky-2)}
+.gtree-tree.active .gtree-ico{color:#fff}
+.gtree-empty .gtree-node{color:var(--ink-3);font-size:12.5px}
 .bg-card{background:var(--card);border:1px solid var(--line);border-radius:16px;
   box-shadow:var(--shadow);padding:18px 20px 12px;margin:0 0 14px;color:var(--ink)}
 .bg-card.compact{padding:12px 14px 8px;margin:0}

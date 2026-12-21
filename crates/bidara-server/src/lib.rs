@@ -192,7 +192,7 @@ const CSS: &str = include_str!("../../../assets/bidara.css");
 
 const THEME_JS: &str = "<script>(function(){try{var t=localStorage.getItem('bidara-theme');\
 if(t)document.documentElement.dataset.theme=t;}catch(e){}})();\
-function bidaraTheme(){var d=document.documentElement;var t=d.dataset.theme==='dark'?'light':'dark';d.dataset.theme=t;try{localStorage.setItem('bidara-theme',t)}catch(e){}}function bidaraSideLabel(){var hidden=window.innerWidth<=860?!document.body.classList.contains('side-open'):document.body.classList.contains('side-collapsed');var label=hidden?'Show menu':'Hide menu';document.querySelectorAll('.side-toggle-label').forEach(function(el){el.textContent=label;});document.querySelectorAll('.side-toggle').forEach(function(el){el.setAttribute('aria-expanded',hidden?'false':'true');el.title=label;});}function bidaraSide(){if(window.innerWidth<=860){document.body.classList.toggle('side-open');}else{var c=document.body.classList.toggle('side-collapsed');try{localStorage.setItem('bidara-side',c?'collapsed':'open')}catch(e){}}bidaraSideLabel();}document.addEventListener('DOMContentLoaded',function(){try{if(window.innerWidth>860&&localStorage.getItem('bidara-side')==='collapsed')document.body.classList.add('side-collapsed');}catch(e){}bidaraSideLabel();var p=location.pathname;document.querySelectorAll('.menu a').forEach(function(a){if(a.getAttribute('href')===p)a.classList.add('active');});});window.addEventListener('resize',bidaraSideLabel);</script>";
+function bidaraTheme(){var d=document.documentElement;var t=d.dataset.theme==='dark'?'light':'dark';d.dataset.theme=t;try{localStorage.setItem('bidara-theme',t)}catch(e){}}function bidaraSideLabel(){var hidden=window.innerWidth<=860?!document.body.classList.contains('side-open'):document.body.classList.contains('side-collapsed');var label=hidden?'Show menu':'Hide menu';document.querySelectorAll('.side-toggle-label').forEach(function(el){el.textContent=label;});document.querySelectorAll('.side-toggle').forEach(function(el){el.setAttribute('aria-expanded',hidden?'false':'true');el.title=label;});}function bidaraGraphsPage(){return /^\\/graphs(\\/|$)/.test(location.pathname);}function bidaraSide(){if(window.innerWidth<=860){document.body.classList.toggle('side-open');}else{var c=document.body.classList.toggle('side-collapsed');if(!bidaraGraphsPage()){try{localStorage.setItem('bidara-side',c?'collapsed':'open')}catch(e){}}}bidaraSideLabel();}document.addEventListener('DOMContentLoaded',function(){try{if(bidaraGraphsPage()){document.body.classList.remove('side-open');if(window.innerWidth>860)document.body.classList.add('side-collapsed');}else if(window.innerWidth>860&&localStorage.getItem('bidara-side')==='collapsed')document.body.classList.add('side-collapsed');}catch(e){}bidaraSideLabel();var p=location.pathname;document.querySelectorAll('.menu a').forEach(function(a){if(a.getAttribute('href')===p)a.classList.add('active');});});window.addEventListener('resize',bidaraSideLabel);</script>";
 
 fn shell(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> String {
     let mut html = String::new();
@@ -1542,7 +1542,7 @@ async fn graphs_page(
     let mut tree_device_ids: Vec<i64> = Vec::new();
     let mut body = String::from("<div style=\"display:flex;gap:10px\">");
     // Tree kiri ~230px.
-    body.push_str("<div class=\"tree\"><b>Graph Trees</b>");
+    body.push_str("<div class=\"tree\"><b>Graph Trees</b> <span class=\"tree-mode\">mode tree</span><ul class=\"gtree gtree-root\">");
     if let Some(db) = &state.db {
         let tree_acl: Option<Vec<i64>> = user
             .as_ref()
@@ -1555,16 +1555,17 @@ async fn graphs_page(
         .fetch_all(db)
         .await
         {
+            if trees.is_empty() {
+                body.push_str(
+                    "<li class=\"gtree-empty\"><span class=\"gtree-node\">Belum ada graph tree — buat di menu Graph Trees</span></li>",
+                );
+            }
             for t in &trees {
                 let tid: i64 = t.get("id");
                 let _ = write!(
                     body,
-                    "<a href=\"/graphs?tree_id={tid}\"{}>{}</a>",
-                    if tree_id == Some(tid) {
-                        " style=\"font-weight:bold\""
-                    } else {
-                        ""
-                    },
+                    "<li class=\"gtree-item gtree-root-item\"><a class=\"gtree-node gtree-tree{}\" href=\"/graphs?tree_id={tid}\"><span class=\"gtree-ico\">&#9656;</span>{}</a>",
+                    if tree_id == Some(tid) { " active" } else { "" },
                     esc(&t.get::<String, _>("name"))
                 );
                 if tree_id == Some(tid) {
@@ -1574,67 +1575,70 @@ async fn graphs_page(
                     let acl = acl_of(&user);
                     fn render_left(
                         nodes: &[trees::TreeNode],
-                        depth: usize,
                         acl: &Option<Vec<i64>>,
                         graph_ids: &mut Vec<i64>,
                         device_ids: &mut Vec<i64>,
                         body: &mut String,
                     ) {
-                        for node in nodes {
+                        // Mode tree: <ul> bersarang, garis putus-putus
+                        // penghubung parent-child digambar CSS .gtree.
+                        let visible: Vec<&trees::TreeNode> = nodes
+                            .iter()
+                            .filter(|node| match (acl, node.item.acl_device()) {
+                                (Some(set), Some(dev)) => set.contains(&dev),
+                                _ => true,
+                            })
+                            .collect();
+                        if visible.is_empty() {
+                            return;
+                        }
+                        body.push_str("<ul class=\"gtree\">");
+                        for node in visible {
                             let item = &node.item;
-                            if let (Some(set), Some(dev)) = (acl, item.acl_device()) {
-                                if !set.contains(&dev) {
-                                    continue;
-                                }
-                            }
                             if let Some(gid) = item.graph_id {
                                 graph_ids.push(gid);
                             }
                             if let Some(did) = item.device_id {
                                 device_ids.push(did);
                             }
-                            let indent = depth * 14 + 10;
+                            body.push_str("<li class=\"gtree-item\">");
                             match (item.graph_id, item.device_id) {
                                 (Some(gid), _) => {
                                     let _ = write!(
                                         body,
-                                        "<a href=\"/graphs/{gid}\" style=\"padding-left:{indent}px\">{}</a>",
+                                        "<a class=\"gtree-node gtree-graph\" href=\"/graphs/{gid}\"><span class=\"gtree-ico\">&#9636;</span>{}</a>",
                                         esc(&item.label)
                                     );
                                 }
                                 (None, Some(did)) => {
                                     let _ = write!(
                                         body,
-                                        "<a href=\"/graphs?device_id={did}\" style=\"padding-left:{indent}px\">{}</a>",
+                                        "<a class=\"gtree-node gtree-device\" href=\"/graphs?device_id={did}\"><span class=\"gtree-ico\">&#9673;</span>{}</a>",
                                         esc(&item.label)
                                     );
                                 }
                                 _ => {
                                     let _ = write!(
                                         body,
-                                        "<div style=\"padding-left:{indent}px;font-weight:bold\">{}</div>",
+                                        "<span class=\"gtree-node gtree-header\"><span class=\"gtree-ico\">&#9656;</span>{}</span>",
                                         esc(&item.label)
                                     );
                                 }
                             }
-                            render_left(
-                                &node.children,
-                                depth + 1,
-                                acl,
-                                graph_ids,
-                                device_ids,
-                                body,
-                            );
+                            render_left(&node.children, acl, graph_ids, device_ids, body);
+                            body.push_str("</li>");
                         }
+                        body.push_str("</ul>");
                     }
                     let mut gids = Vec::new();
-                    render_left(&nodes, 0, &acl, &mut gids, &mut tree_device_ids, &mut body);
+                    render_left(&nodes, &acl, &mut gids, &mut tree_device_ids, &mut body);
                     tree_graph_ids = Some(gids);
                 }
+                body.push_str("</li>");
             }
         }
     }
-    body.push_str("</div><div style=\"flex:1;min-width:0\">");
+    body.push_str("</ul></div><div style=\"flex:1;min-width:0\">");
     let _ = write!(
         body,
         "<form method=\"get\" class=\"filterbar\">\
@@ -4442,6 +4446,17 @@ mod tests {
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
         assert_eq!(h.migrations, 15);
+    }
+
+    #[test]
+    fn graphs_page_auto_hides_sidebar_and_tree_is_dashed() {
+        // Tab graphs: sidebar otomatis hide saat halaman graphs dibuka.
+        assert!(THEME_JS.contains("bidaraGraphsPage"));
+        assert!(THEME_JS.contains("side-collapsed"));
+        // Graph tree mode tree: garis putus-putus parent-child di CSS.
+        assert!(CSS.contains(".gtree-item::before"));
+        assert!(CSS.contains("border-left:1px dashed"));
+        assert!(CSS.contains("border-top:1px dashed"));
     }
 
     #[test]
