@@ -1,7 +1,8 @@
 //! API eksternal `/api/v1` + manajemen token (menu Utilities →
 //! API Access). Token read-only per aplikasi: scope graphs/devices/
 //! monitor, ACL device/graph opsional, expiry, rate limit per menit.
-//! Plaintext token ditampilkan sekali; DB hanya menyimpan SHA-256.
+//! Auth verifikasi SHA-256 hash; plaintext juga disimpan terenkripsi
+//! (secrets::encrypt) supaya admin bisa copy token penuh lagi.
 
 use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -855,7 +856,8 @@ async fn api_tokens_render(
             body,
             "<div class=\"panel\" style=\"border:2px solid #b45309\">\
              <h2 style=\"margin-top:0\">New API token for {}</h2>\
-             <p>Copy it now — it is shown <b>only once</b> and stored hashed. \
+             <p>Copy it now. It is stored encrypted, so an admin can copy \
+             the full token again from the Tokens table below. \
              Anyone with this token can read the scoped data.</p>\
              <p><code style=\"font-size:15px;word-break:break-all\">{}</code></p>\
              <pre>curl -H \"Authorization: Bearer {}\" \\\n  http://HOST:8383/api/v1/graphs?per_page=5</pre></div>",
@@ -913,7 +915,10 @@ async fn api_tokens_render(
     );
     // Daftar token.
     body.push_str(
-        "<h2>Tokens</h2><p class=\"lq-hint\">The Prefix column only identifies a token —          it is not the full token. The full token is shown once, when it is created or          rotated, and cannot be retrieved again (only its hash is stored).</p>",
+        "<h2>Tokens</h2><p class=\"lq-hint\">Copy copies the <b>full token</b> \
+         (stored encrypted; every copy is audit-logged). Tokens created before \
+         encrypted storage show <b>Copy prefix</b> only — rotate once to enable \
+         full copy.</p>",
     );
     match &state.db {
         None => body.push_str("<p><b>Database not connected.</b></p>"),
@@ -925,6 +930,7 @@ async fn api_tokens_render(
                         extract(epoch FROM revoked_at)::bigint AS revoked_epoch, \
                         extract(epoch FROM last_used_at)::bigint AS last_used_epoch, \
                         created_by_name, \
+                        (token_encrypted IS NOT NULL) AS has_encrypted, \
                         extract(epoch FROM created_at)::bigint AS created_epoch \
                  FROM api_tokens ORDER BY id DESC LIMIT 200",
             )
@@ -970,11 +976,22 @@ async fn api_tokens_render(
                              <input type=\"submit\" value=\"Revoke\"></form>"
                         )
                     };
+                    let copy_btn = if r.get::<bool, _>("has_encrypted") && revoked.is_none() {
+                        format!(
+                            "<button type=\"button\" class=\"lq-copy-full\" \
+                             data-token-id=\"{id}\" title=\"Copy full token\">Copy</button>"
+                        )
+                    } else {
+                        format!(
+                            "<button type=\"button\" class=\"lq-copy\" \
+                             data-copy=\"{}…\" title=\"Copy prefix only — rotate once \
+                             to enable full copy\">Copy prefix</button>",
+                            esc(&r.get::<String, _>("token_prefix"))
+                        )
+                    };
                     let _ = write!(
                         body,
-                        "<tr><td>{}</td><td><code>{}…</code> \
-                         <button type=\"button\" class=\"lq-copy\" data-copy=\"{p}…\" \
-                         title=\"Copy prefix\">Copy</button></td><td>{}</td><td>{}</td>\
+                        "<tr><td>{}</td><td><code>{}…</code> {copy_btn}</td><td>{}</td><td>{}</td>\
                          <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
                          <td>{status}</td><td>{actions}</td></tr>",
                         esc(&r.get::<String, _>("name")),
@@ -988,7 +1005,6 @@ async fn api_tokens_render(
                         expires
                             .map(|e| fmt_ts(Some(e)))
                             .unwrap_or_else(|| "never".into()),
-                        p = esc(&r.get::<String, _>("token_prefix")),
                     );
                 }
                 body.push_str("</table>");
@@ -1202,6 +1218,31 @@ document.querySelectorAll('.lq-copy').forEach(function(b){
       try{document.execCommand('copy');done();}catch(e){}
       document.body.removeChild(ta);
     }
+  });
+});
+document.querySelectorAll('.lq-copy-full').forEach(function(b){
+  b.addEventListener('click',function(){
+    var old=b.textContent;b.disabled=true;b.textContent='Copying...';
+    fetch('/admin/api-tokens/'+b.getAttribute('data-token-id')+'/copy',
+          {method:'POST',headers:{'Accept':'application/json'}})
+    .then(function(resp){return resp.json().then(function(data){
+      if(!resp.ok||!data.token)throw new Error((data.error&&data.error.message)||('HTTP '+resp.status));
+      return data.token;});})
+    .then(function(text){
+      function done(){b.textContent='Copied';
+        setTimeout(function(){b.textContent=old;b.disabled=false;},1500);}
+      if(navigator.clipboard&&window.isSecureContext){
+        navigator.clipboard.writeText(text).then(done).catch(function(){fallback();});
+      }else{fallback();}
+      function fallback(){
+        var ta=document.createElement('textarea');
+        ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+        document.body.appendChild(ta);ta.select();
+        try{document.execCommand('copy');done();}catch(e){b.textContent=old;b.disabled=false;}
+        document.body.removeChild(ta);
+      }
+    })
+    .catch(function(err){b.textContent=old;b.disabled=false;alert('Copy failed: '+err.message);});
   });
 });
 document.querySelectorAll('.lq-try').forEach(function(b){
@@ -1463,11 +1504,14 @@ pub async fn api_token_create(
         .clamp(10, 6000);
     let (prefix, plain) = generate_token();
     let hash = crate::secrets::sha256_hex(plain.as_bytes());
+    // Enkripsi untuk copy penuh oleh admin; tanpa BIDARA_SECRET_KEY
+    // token tetap jalan via hash, copy penuh tidak tersedia.
+    let encrypted = crate::secrets::encrypt(&plain).ok();
     let sql = format!(
         "INSERT INTO api_tokens (name, token_prefix, token_hash, scopes, \
          device_ids, graph_ids, rate_limit_per_min, expires_at, \
-         created_by, created_by_name) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,{},$8,$9)",
+         created_by, created_by_name, token_encrypted) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,{},$8,$9,$10)",
         expires_sql.as_deref().unwrap_or("NULL")
     );
     let result = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -1484,6 +1528,7 @@ pub async fn api_token_create(
                 .map(|u| u.username.clone())
                 .unwrap_or_default(),
         )
+        .bind(&encrypted)
         .execute(db)
         .await;
     match result {
@@ -1531,7 +1576,8 @@ pub async fn api_token_action(
     match action.as_str() {
         "revoke" => {
             let _ = sqlx::query(
-                "UPDATE api_tokens SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL",
+                "UPDATE api_tokens SET revoked_at=now(), token_encrypted=NULL \
+                 WHERE id=$1 AND revoked_at IS NULL",
             )
             .bind(id)
             .execute(db)
@@ -1562,13 +1608,15 @@ pub async fn api_token_action(
             };
             let (prefix, plain) = generate_token();
             let hash = crate::secrets::sha256_hex(plain.as_bytes());
+            let encrypted = crate::secrets::encrypt(&plain).ok();
             let _ = sqlx::query(
                 "UPDATE api_tokens SET token_prefix=$2, token_hash=$3, \
-                 last_used_at=NULL WHERE id=$1",
+                 token_encrypted=$4, last_used_at=NULL WHERE id=$1",
             )
             .bind(id)
             .bind(&prefix)
             .bind(&hash)
+            .bind(&encrypted)
             .execute(db)
             .await;
             auth::audit(
@@ -1583,6 +1631,50 @@ pub async fn api_token_action(
             api_tokens_render(&state, &user, None, Some((&name, &plain)))
                 .await
                 .into_response()
+        }
+        "copy" => {
+            // Token penuh hanya lewat endpoint ini (permission
+            // api_tokens.manage via auth middleware), tidak dirender
+            // di HTML tabel. Setiap copy masuk audit log.
+            let row = sqlx::query(
+                "SELECT name, token_encrypted FROM api_tokens \
+                 WHERE id=$1 AND revoked_at IS NULL",
+            )
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+            let Some(row) = row else {
+                return err(StatusCode::NOT_FOUND, "token_not_found", "Token not found or revoked");
+            };
+            let name: String = row.get("name");
+            let Some(encrypted) = row.get::<Option<String>, _>("token_encrypted") else {
+                return err(
+                    StatusCode::CONFLICT,
+                    "full_copy_unavailable",
+                    "This token predates encrypted storage (or no secret key is configured). Rotate it once to enable full copy.",
+                );
+            };
+            match crate::secrets::decrypt(&encrypted) {
+                Ok(plain) => {
+                    auth::audit(
+                        db,
+                        user.as_ref(),
+                        "",
+                        "api_token_copied",
+                        &format!("token_id={id} name={name}"),
+                        &client_ip(&headers),
+                    )
+                    .await;
+                    (
+                        [(header::CACHE_CONTROL, "no-store")],
+                        Json(serde_json::json!({"token": plain})),
+                    )
+                        .into_response()
+                }
+                Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, "decrypt_failed", &e),
+            }
         }
         _ => Redirect::to("/admin/api-tokens").into_response(),
     }
