@@ -11,13 +11,10 @@ BEGIN;
 UPDATE poller_items p
 SET device_id = ds.device_id,
     hostname = d.hostname,
-    arg1 = COALESCE(
-        (SELECT NULLIF(s.poll_arg1, '') FROM series s
-         WHERE s.data_source_id = ds.id AND s.name = p.rrd_name
-         ORDER BY s.id LIMIT 1),
-        p.arg1)
+    arg1 = COALESCE(NULLIF(s.poll_arg1, ''), p.arg1)
 FROM data_sources ds
 JOIN devices d ON d.id = ds.device_id
+LEFT JOIN series s ON s.data_source_id = ds.id AND s.name = p.rrd_name
 WHERE p.data_source_id = ds.id
   AND ds.legacy_id IS NOT NULL
   AND p.device_id IS DISTINCT FROM ds.device_id;
