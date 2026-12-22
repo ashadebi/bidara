@@ -109,6 +109,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0019_snmp_v3_context",
         include_str!("../migrations/0019_snmp_v3_context.sql"),
     ),
+    (
+        "0020_vendor_templates",
+        include_str!("../migrations/0020_vendor_templates.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -117,7 +121,7 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 19);
+        assert_eq!(MIGRATIONS.len(), 20);
         assert!(MIGRATIONS[0].1.contains("CREATE TABLE devices"));
         assert!(MIGRATIONS[1].1.contains("create_hypertable"));
         assert!(MIGRATIONS[2].1.contains("CREATE TABLE plugins"));

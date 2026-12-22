@@ -1323,7 +1323,7 @@ async fn discover(
     if idxs.is_empty() {
         notes.push("SNMP - Interface Statistics: no interfaces answered (unsupported or SNMP unreachable).".into());
     }
-    for idx in idxs {
+    for &idx in &idxs {
         let name = if_names.get(&idx).cloned().unwrap_or_default();
         let alias = alias_map.get(&idx).cloned().unwrap_or_default();
         let label = if alias.is_empty() || alias == name {
@@ -1399,6 +1399,33 @@ async fn discover(
                     format!(".1.3.6.1.2.1.2.2.1.19.{idx}"),
                     None,
                     "Discards Out",
+                ),
+            ],
+        ));
+    }
+
+    for idx in &idxs {
+        let name = if_names.get(idx).cloned().unwrap_or_default();
+        specs.push(spec(
+            format!("iface_status:{idx}"),
+            "Interfaces — Status / Speed",
+            format!("{desc} - Status - {name}"),
+            format!("ifIndex {idx}, ifOperStatus (1=up) + ifHighSpeed (Mbps)"),
+            "Interface - Status/Speed",
+            vec![
+                ss(
+                    "oper_status",
+                    "gauge",
+                    format!(".1.3.6.1.2.1.2.2.1.8.{idx}"),
+                    None,
+                    "Oper Status",
+                ),
+                ss(
+                    "high_speed",
+                    "gauge",
+                    format!(".1.3.6.1.2.1.31.1.1.1.15.{idx}"),
+                    None,
+                    "Speed Mbps",
                 ),
             ],
         ));
@@ -1647,28 +1674,6 @@ async fn discover(
             )],
             "Host MIB - CPU Utilization",
         ),
-        (
-            "mikrotik_health",
-            "MikroTik - Temperature",
-            "mtxrHlTemperature (0.1 °C) + mtxrHlVoltage (0.1 V)",
-            vec![
-                ss(
-                    "temperature",
-                    "gauge",
-                    ".1.3.6.1.4.1.14988.1.1.3.10.0".into(),
-                    Some(0.1),
-                    "Temperature °C",
-                ),
-                ss(
-                    "voltage",
-                    "gauge",
-                    ".1.3.6.1.4.1.14988.1.1.3.8.0".into(),
-                    Some(0.1),
-                    "Voltage V",
-                ),
-            ],
-            "Mikrotik - System - CPU Load",
-        ),
     ];
     for (key, title_suffix, detail, series, tpl) in scalars {
         let oids: Vec<Vec<u32>> = series.iter().filter_map(|s| parse_oid(&s.oid)).collect();
@@ -1726,6 +1731,482 @@ async fn discover(
                 "Temperature °C",
             )],
         ));
+    }
+
+    // --- MikroTik RouterOS (MIKROTIK-MIB 14988) + sesi/routing standar ---
+    // Hanya item yang dijawab device yang ditawarkan. OID diverifikasi dari
+    // MIKROTIK-MIB: wireless .1.1, queues .1.2, health .1.3, hotspot .1.5,
+    // DHCP .1.6.1, conntrack .1.22, IPsec .1.20. PPP active memakai
+    // CISCO-AAA-SESSION-MIB casnActiveTableEntries yang diimplementasikan
+    // RouterOS. BGP/OSPF memakai MIB standar (peer state per peer).
+    let mt_scalars: Vec<(&str, &str, &str, Vec<SeriesSpec>)> = vec![
+        (
+            "mt_health",
+            "MikroTik - Health (temperature/voltage/fan)",
+            "mtxrHlTemperature/CpuTemperature/Voltage (0.1 unit), FanSpeed1/2 (rpm)",
+            vec![
+                ss(
+                    "temperature",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.3.10.0".into(),
+                    Some(0.1),
+                    "Temperature °C",
+                ),
+                ss(
+                    "cpu_temperature",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.3.11.0".into(),
+                    Some(0.1),
+                    "CPU Temperature °C",
+                ),
+                ss(
+                    "voltage",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.3.8.0".into(),
+                    Some(0.1),
+                    "Voltage V",
+                ),
+                ss(
+                    "fan1",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.3.17.0".into(),
+                    None,
+                    "Fan1 rpm",
+                ),
+                ss(
+                    "fan2",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.3.18.0".into(),
+                    None,
+                    "Fan2 rpm",
+                ),
+            ],
+        ),
+        (
+            "mt_sessions",
+            "MikroTik - Sessions (PPP/DHCP/Hotspot/Wireless clients)",
+            "PPP active + DHCP leases + hotspot active/hosts + wireless registration count",
+            vec![
+                ss(
+                    "ppp_active",
+                    "gauge",
+                    ".1.3.6.1.4.1.9.9.150.1.1.1.0".into(),
+                    None,
+                    "PPP Active",
+                ),
+                ss(
+                    "dhcp_leases",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.6.1.0".into(),
+                    None,
+                    "DHCP Leases",
+                ),
+                ss(
+                    "hotspot_active",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.5.2.0".into(),
+                    None,
+                    "Hotspot Active",
+                ),
+                ss(
+                    "hotspot_hosts",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.5.3.0".into(),
+                    None,
+                    "Hotspot Hosts",
+                ),
+                ss(
+                    "wireless_clients",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.1.4.0".into(),
+                    None,
+                    "Wireless Clients",
+                ),
+                ss(
+                    "ipsec_sa",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.20.1.0".into(),
+                    None,
+                    "IPsec IKE SA",
+                ),
+            ],
+        ),
+        (
+            "mt_conntrack",
+            "MikroTik - Firewall Connections (conntrack)",
+            "mtxrCtTotalEntries/IP4/IP6",
+            vec![
+                ss(
+                    "ct_total",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.22.1.0".into(),
+                    None,
+                    "Connections Total",
+                ),
+                ss(
+                    "ct_ipv4",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.22.2.0".into(),
+                    None,
+                    "Connections IPv4",
+                ),
+                ss(
+                    "ct_ipv6",
+                    "gauge",
+                    ".1.3.6.1.4.1.14988.1.1.22.3.0".into(),
+                    None,
+                    "Connections IPv6",
+                ),
+            ],
+        ),
+    ];
+    for (key, title_suffix, detail, series) in mt_scalars {
+        let oids: Vec<Vec<u32>> = series.iter().filter_map(|s| parse_oid(&s.oid)).collect();
+        let map = target.get_many(&oids).await.unwrap_or_default();
+        let live: Vec<SeriesSpec> = series
+            .into_iter()
+            .filter(|s| map.get(&s.oid).and_then(|v| v.as_f64()).is_some())
+            .collect();
+        if live.is_empty() {
+            notes.push(format!(
+                "{title_suffix}: OID did not answer on this device."
+            ));
+            continue;
+        }
+        specs.push(spec(
+            key.to_string(),
+            "MikroTik — Health / Sessions / Wireless / Queues",
+            format!("{desc} - {title_suffix}"),
+            detail.to_string(),
+            "MikroTik - Health/Sessions",
+            live,
+        ));
+    }
+
+    // Health gauge table RouterOS 7 (mtxrGaugeTable): baris per sensor,
+    // nama dari device; voltage/poe dalam 0.1 unit, suhu derajat penuh.
+    let gauge_names = text_map(
+        &target
+            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 3, 100, 1, 2])
+            .await
+            .unwrap_or_default(),
+    );
+    let gauge_vals = walk_map(
+        &target
+            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 3, 100, 1, 3])
+            .await
+            .unwrap_or_default(),
+    );
+    let mut g_idxs: Vec<i64> = gauge_names.keys().copied().collect();
+    g_idxs.sort_unstable();
+    for idx in g_idxs {
+        let name = gauge_names.get(&idx).cloned().unwrap_or_default();
+        if name.is_empty() || !gauge_vals.contains_key(&idx) {
+            continue;
+        }
+        let mult = if name.contains("voltage") || name.contains("poe") {
+            Some(0.1)
+        } else {
+            None
+        };
+        specs.push(spec(
+            format!("mt_gauge:{idx}"),
+            "MikroTik — Health / Sessions / Wireless / Queues",
+            format!("{desc} - MikroTik Health - {name}"),
+            format!("mtxrGaugeValue.{idx} ({name})"),
+            "MikroTik - Health/Sessions",
+            vec![ss(
+                "gauge",
+                "gauge",
+                format!(".1.3.6.1.4.1.14988.1.1.3.100.1.3.{idx}"),
+                mult,
+                &name,
+            )],
+        ));
+    }
+
+    // Wireless AP table: clients/CCQ/noise per radio.
+    let ap_ssid = text_map(
+        &target
+            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 3, 1, 4])
+            .await
+            .unwrap_or_default(),
+    );
+    let ap_clients = walk_map(
+        &target
+            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 3, 1, 6])
+            .await
+            .unwrap_or_default(),
+    );
+    let mut ap_idxs: Vec<i64> = ap_clients.keys().copied().collect();
+    ap_idxs.sort_unstable();
+    for idx in ap_idxs {
+        let ssid = ap_ssid.get(&idx).cloned().unwrap_or_default();
+        specs.push(spec(
+            format!("mt_wifi_ap:{idx}"),
+            "MikroTik — Health / Sessions / Wireless / Queues",
+            format!("{desc} - Wireless AP {idx} {ssid} - Clients/CCQ"),
+            "mtxrWlApClientCount/AuthClientCount/OverallTxCCQ/NoiseFloor".into(),
+            "MikroTik - Wireless",
+            vec![
+                ss(
+                    "clients",
+                    "gauge",
+                    format!(".1.3.6.1.4.1.14988.1.1.1.3.1.6.{idx}"),
+                    None,
+                    "Clients",
+                ),
+                ss(
+                    "auth_clients",
+                    "gauge",
+                    format!(".1.3.6.1.4.1.14988.1.1.1.3.1.11.{idx}"),
+                    None,
+                    "Auth Clients",
+                ),
+                ss(
+                    "tx_ccq",
+                    "gauge",
+                    format!(".1.3.6.1.4.1.14988.1.1.1.3.1.10.{idx}"),
+                    None,
+                    "TX CCQ %",
+                ),
+                ss(
+                    "noise_floor",
+                    "gauge",
+                    format!(".1.3.6.1.4.1.14988.1.1.1.3.1.9.{idx}"),
+                    None,
+                    "Noise Floor dBm",
+                ),
+            ],
+        ));
+    }
+
+    // Wireless station/link table: signal/CCQ/rate per link.
+    let wl_ssid = text_map(
+        &target
+            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 1, 1, 5])
+            .await
+            .unwrap_or_default(),
+    );
+    let wl_strength = walk_map(
+        &target
+            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 1, 1, 4])
+            .await
+            .unwrap_or_default(),
+    );
+    let mut wl_idxs: Vec<i64> = wl_strength.keys().copied().collect();
+    wl_idxs.sort_unstable();
+    for idx in wl_idxs {
+        let ssid = wl_ssid.get(&idx).cloned().unwrap_or_default();
+        let cur = wl_strength
+            .get(&idx)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        specs.push(spec(
+            format!("mt_wifi_link:{idx}"),
+            "MikroTik — Health / Sessions / Wireless / Queues",
+            format!("{desc} - Wireless Link {idx} {ssid} - Signal/CCQ"),
+            format!("mtxrWlStatStrength now {cur:.0} dBm, Tx/Rx CCQ, Tx/Rx rate"),
+            "MikroTik - Wireless",
+            vec![
+                ss(
+                    "signal",
+                    "gauge",
+                    format!(".1.3.6.1.4.1.14988.1.1.1.1.1.4.{idx}"),
+                    None,
+                    "Signal dBm",
+                ),
+                ss(
+                    "tx_ccq",
+                    "gauge",
+                    format!(".1.3.6.1.4.1.14988.1.1.1.1.1.9.{idx}"),
+                    None,
+                    "TX CCQ %",
+                ),
+                ss(
+                    "rx_ccq",
+                    "gauge",
+                    format!(".1.3.6.1.4.1.14988.1.1.1.1.1.10.{idx}"),
+                    None,
+                    "RX CCQ %",
+                ),
+                ss(
+                    "tx_rate",
+                    "gauge",
+                    format!(".1.3.6.1.4.1.14988.1.1.1.1.1.2.{idx}"),
+                    None,
+                    "TX Rate bps",
+                ),
+                ss(
+                    "rx_rate",
+                    "gauge",
+                    format!(".1.3.6.1.4.1.14988.1.1.1.1.1.3.{idx}"),
+                    None,
+                    "RX Rate bps",
+                ),
+            ],
+        ));
+    }
+
+    // Queues: simple queue traffic + tree queue traffic.
+    let q_names = text_map(
+        &target
+            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 2, 1, 1, 2])
+            .await
+            .unwrap_or_default(),
+    );
+    let mut q_idxs: Vec<i64> = q_names.keys().copied().collect();
+    q_idxs.sort_unstable();
+    for idx in q_idxs {
+        let name = q_names.get(&idx).cloned().unwrap_or_default();
+        specs.push(spec(
+            format!("mt_queue_simple:{idx}"),
+            "MikroTik — Health / Sessions / Wireless / Queues",
+            format!("{desc} - Queue Simple - {name}"),
+            "mtxrQueueSimpleBytesIn/Out (Counter64)".into(),
+            "MikroTik - Queues",
+            vec![
+                ss(
+                    "queue_in",
+                    "counter",
+                    format!(".1.3.6.1.4.1.14988.1.1.2.1.1.8.{idx}"),
+                    Some(8.0),
+                    "Inbound",
+                ),
+                ss(
+                    "queue_out",
+                    "counter",
+                    format!(".1.3.6.1.4.1.14988.1.1.2.1.1.9.{idx}"),
+                    Some(8.0),
+                    "Outbound",
+                ),
+            ],
+        ));
+    }
+    let qt_names = text_map(
+        &target
+            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 2, 2, 1, 2])
+            .await
+            .unwrap_or_default(),
+    );
+    let mut qt_idxs: Vec<i64> = qt_names.keys().copied().collect();
+    qt_idxs.sort_unstable();
+    for idx in qt_idxs {
+        let name = qt_names.get(&idx).cloned().unwrap_or_default();
+        specs.push(spec(
+            format!("mt_queue_tree:{idx}"),
+            "MikroTik — Health / Sessions / Wireless / Queues",
+            format!("{desc} - Queue Tree - {name}"),
+            "mtxrQueueTreeHCBytes (Counter64)".into(),
+            "MikroTik - Queues",
+            vec![ss(
+                "queue_bytes",
+                "counter",
+                format!(".1.3.6.1.4.1.14988.1.1.2.2.1.7.{idx}"),
+                Some(8.0),
+                "Traffic",
+            )],
+        ));
+    }
+
+    // BGP peer state (BGP4-MIB bgpPeerState: 6=established) per peer.
+    let bgp = target
+        .walk(&[1, 3, 6, 1, 2, 1, 15, 3, 1, 2])
+        .await
+        .unwrap_or_default();
+    for (oid, v) in &bgp {
+        if oid.len() < 4 {
+            continue;
+        }
+        let peer = oid[oid.len() - 4..]
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(".");
+        let state = v.as_f64().unwrap_or(0.0);
+        specs.push(spec(
+            format!("bgp_peer:{peer}"),
+            "Routing — BGP / OSPF Peers",
+            format!("{desc} - BGP Peer {peer} - State"),
+            format!("bgpPeerState now {state:.0} (6=established)"),
+            "Routing - BGP/OSPF Peers",
+            vec![ss(
+                "bgp_state",
+                "gauge",
+                format!(".1.3.6.1.2.1.15.3.1.2.{peer}"),
+                None,
+                "BGP State",
+            )],
+        ));
+    }
+    if bgp.is_empty() {
+        notes.push("BGP peers: BGP4-MIB bgpPeerTable did not answer.".into());
+    }
+
+    // OSPF neighbor state (OSPF-MIB ospfNbrState: 8=full) per neighbor.
+    let ospf = target
+        .walk(&[1, 3, 6, 1, 2, 1, 14, 10, 1, 6])
+        .await
+        .unwrap_or_default();
+    for (oid, v) in &ospf {
+        if oid.len() < 5 {
+            continue;
+        }
+        let suffix = oid[oid.len() - 5..]
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(".");
+        let nbr = oid[oid.len() - 5..oid.len() - 1]
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(".");
+        let state = v.as_f64().unwrap_or(0.0);
+        specs.push(spec(
+            format!("ospf_nbr:{suffix}"),
+            "Routing — BGP / OSPF Peers",
+            format!("{desc} - OSPF Neighbor {nbr} - State"),
+            format!("ospfNbrState now {state:.0} (8=full)"),
+            "Routing - BGP/OSPF Peers",
+            vec![ss(
+                "ospf_state",
+                "gauge",
+                format!(".1.3.6.1.2.1.14.10.1.6.{suffix}"),
+                None,
+                "OSPF State",
+            )],
+        ));
+    }
+    if ospf.is_empty() {
+        notes.push("OSPF neighbors: OSPF-MIB ospfNbrTable did not answer.".into());
+    }
+
+    // Kerangka vendor: template Huawei/ZTE memakai MIB standar di atas;
+    // OID privat vendor dipetakan saat host nyata pertama di-walk.
+    if let Some(tpl_id) = dev.host_template_id {
+        let tpl_name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM host_templates WHERE id=$1")
+                .bind(tpl_id)
+                .fetch_optional(db)
+                .await
+                .ok()
+                .flatten();
+        match tpl_name.as_deref() {
+            Some(n) if n.contains("Huawei") => notes.push(
+                "Huawei framework template: standard IF-MIB/Host-MIB items above apply; \
+                 Huawei private MIB (1.3.6.1.4.1.2011) CPU/memory/optical mapping is \
+                 pending a walk of the first real Huawei host — no unverified OIDs are offered."
+                    .into(),
+            ),
+            Some(n) if n.contains("ZTE") => notes.push(
+                "ZTE framework template: standard IF-MIB/Host-MIB items above apply; \
+                 ZTE private MIB (1.3.6.1.4.1.3902) CPU/memory/optical mapping is \
+                 pending a walk of the first real ZTE host — no unverified OIDs are offered."
+                    .into(),
+            ),
+            _ => {}
+        }
     }
 
     if specs.is_empty() {
@@ -1792,9 +2273,10 @@ pub async fn create_graphs_page(
         let exists = existing.iter().any(|t| t == &sp.title);
         let _ = write!(
             body,
-            "<div class=\"row\"><label><input type=\"checkbox\" name=\"item\" value=\"{}\"> \
+            "<div class=\"row\"><label><input type=\"checkbox\" name=\"item\" value=\"{}\"{}> \
              <b>{}</b>{}</label><span class=\"topo-hint\">{}</span></div>",
             esc(&sp.key),
+            if exists { "" } else { " checked" },
             esc(&sp.title),
             if exists { " (already exists)" } else { "" },
             esc(&sp.detail)
