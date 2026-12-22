@@ -2910,6 +2910,50 @@ const REFRESH_LOADING_JS: &str = r#"
 })();
 "#;
 
+/// Kelompokkan item discovery per kategori: SATU section per
+/// kategori (discovery menghasilkan traffic/errors/status bergantian
+/// per interface, jadi tanpa grouping section yang sama berulang
+/// satu baris-satu section — halaman sangat panjang di MikroTik
+/// PPPoE). Urutan section = kemunculan pertama. Di section
+/// interface: interface fisik dulu, lalu dinamis/PPPoE, alfabetis.
+/// Berlaku sama untuk data cache maupun discovery segar.
+fn group_specs(specs: &[GraphSpec]) -> Vec<(String, Vec<GraphSpec>)> {
+    let mut groups: Vec<(String, Vec<GraphSpec>)> = Vec::new();
+    for sp in specs {
+        match groups.iter_mut().find(|(name, _)| name == &sp.section) {
+            Some((_, items)) => items.push(sp.clone()),
+            None => groups.push((sp.section.clone(), vec![sp.clone()])),
+        }
+    }
+    for (name, items) in &mut groups {
+        if name.starts_with("Interfaces") {
+            items.sort_by_key(interface_sort_key);
+        }
+    }
+    groups
+}
+
+/// Kunci urut interface: (dinamis?, label alfabetis). Label diambil
+/// dari judul sesudah " - Traffic - " / " - Errors - " /
+/// " - Status - ". Dinamis = nama terbungkus <...> ala RouterOS
+/// (<pppoe-...>, <l2tp-...>) atau berawalan pppoe-/l2tp-/pptp-/
+/// ovpn-/sstp-.
+fn interface_sort_key(sp: &GraphSpec) -> (bool, String) {
+    let label = [" - Traffic - ", " - Errors - ", " - Status - "]
+        .iter()
+        .find_map(|sep| sp.title.split_once(sep).map(|(_, rest)| rest))
+        .unwrap_or(&sp.title)
+        .trim()
+        .to_lowercase();
+    let dynamic = label.starts_with('<')
+        || [
+            "pppoe-", "l2tp-", "pptp-", "ovpn-", "sstp-", "pppoe_", "l2tp_",
+        ]
+        .iter()
+        .any(|prefix| label.starts_with(prefix));
+    (dynamic, label)
+}
+
 /// Render tabel Create Graphs dari cache discovery (tanpa query).
 async fn render_create_graphs(
     db: &PgPool,
@@ -2971,30 +3015,27 @@ async fn render_create_graphs(
         esc(&dev.hostname),
         specs.len()
     );
-    let mut section = String::new();
+    let groups = group_specs(specs);
     let mut section_idx = 0usize;
-    for sp in specs {
-        if sp.section != section {
-            if section_idx > 0 {
-                body.push_str("</tbody></table></div>");
-            }
-            section = sp.section.clone();
-            section_idx += 1;
-            let _ = write!(
-                body,
-                "<div class=\"cg-section-head\"><h2>{}</h2>\
-                 <span class=\"cg-section-actions\">\
-                 <button type=\"button\" class=\"cg-select\" data-cg-section=\"{section_idx}\" data-cg-select=\"all\">Select all</button>\
-                 <button type=\"button\" class=\"cg-select\" data-cg-section=\"{section_idx}\" data-cg-select=\"none\">Select none</button>\
-                 </span></div>\
-                 <div class=\"cg-table-wrap\"><table class=\"data cg-table\">\
-                 <thead><tr><th class=\"cg-check-col\" aria-label=\"Select\"></th>\
-                 <th>Graph title</th><th>Detail / OID</th><th class=\"cg-status-col\">Status</th></tr></thead><tbody>",
-                esc(&section)
-            );
-        }
-        let exists = existing.iter().any(|t| t == &sp.title);
+    for (section, items) in &groups {
+        section_idx += 1;
         let _ = write!(
+            body,
+            "<div class=\"cg-section-head\"><h2>{} <span class=\"cg-section-count\">({} item{})</span></h2>\
+             <span class=\"cg-section-actions\">\
+             <button type=\"button\" class=\"cg-select\" data-cg-section=\"{section_idx}\" data-cg-select=\"all\">Select all</button>\
+             <button type=\"button\" class=\"cg-select\" data-cg-section=\"{section_idx}\" data-cg-select=\"none\">Select none</button>\
+             </span></div>\
+             <div class=\"cg-table-wrap\"><table class=\"data cg-table\">\
+             <thead><tr><th class=\"cg-check-col\" aria-label=\"Select\"></th>\
+             <th>Graph title</th><th>Detail / OID</th><th class=\"cg-status-col\">Status</th></tr></thead><tbody>",
+            esc(section),
+            items.len(),
+            if items.len() == 1 { "" } else { "s" }
+        );
+        for sp in items {
+            let exists = existing.iter().any(|t| t == &sp.title);
+            let _ = write!(
             body,
             "<tr><td class=\"cg-check-col\">\
              <input type=\"checkbox\" name=\"item\" value=\"{}\" data-cg-section=\"{section_idx}\"{} \
@@ -3010,8 +3051,7 @@ async fn render_create_graphs(
             if exists { "cg-badge-exists" } else { "cg-badge-new" },
             if exists { "already exists" } else { "new" }
         );
-    }
-    if section_idx > 0 {
+        }
         body.push_str("</tbody></table></div>");
     }
     if !notes.is_empty() {
@@ -3380,8 +3420,8 @@ pub fn acl_allows(user: &Option<CurrentUser>, device_id: i64) -> bool {
 mod tests {
     use super::{
         create_graphs_bar, device_form_html, fingerprint_from_parts, fmt_wib, format_uptime,
-        probe_alert_html, snmp_value_display, spec, ss, validate_query_oid, DiscoveryCache,
-        GraphSpec,
+        group_specs, probe_alert_html, snmp_value_display, spec, ss, validate_query_oid,
+        DiscoveryCache, GraphSpec,
     };
     use bidara_poller::snmp::SnmpValue;
 
@@ -3525,6 +3565,67 @@ mod tests {
         assert!(html.contains("Saving device and querying SNMP discovery"));
         assert!(html.contains("Saving & querying SNMP"));
         assert!(html.contains("id=\"save-device\""));
+    }
+
+    #[test]
+    fn group_specs_one_section_per_category() {
+        // Discovery MikroTik: traffic/errors/status bergantian per
+        // interface — grouping harus jadi satu section per kategori,
+        // fisik dulu lalu PPPoE alfabetis.
+        let mk = |key: &str, section: &str, title: &str| {
+            spec(key.into(), section, title.into(), "d".into(), "T", vec![])
+        };
+        let specs = vec![
+            mk(
+                "iface:9",
+                "Interfaces — Traffic (SNMP - Interface Statistics)",
+                "ADITYA - Traffic - <pppoe-zeta>",
+            ),
+            mk(
+                "iface_err:9",
+                "Interfaces — Errors/Discards",
+                "ADITYA - Errors - <pppoe-zeta>",
+            ),
+            mk(
+                "iface:2",
+                "Interfaces — Traffic (SNMP - Interface Statistics)",
+                "ADITYA - Traffic - ether2",
+            ),
+            mk(
+                "iface_err:2",
+                "Interfaces — Errors/Discards",
+                "ADITYA - Errors - ether2",
+            ),
+            mk(
+                "iface:1",
+                "Interfaces — Traffic (SNMP - Interface Statistics)",
+                "ADITYA - Traffic - ether1",
+            ),
+            mk(
+                "iface:8",
+                "Interfaces — Traffic (SNMP - Interface Statistics)",
+                "ADITYA - Traffic - <pppoe-alpha>",
+            ),
+            mk(
+                "cpu:0",
+                "System — CPU / Memory / Storage (Host MIB + UCD-SNMP)",
+                "ADITYA - CPU 0",
+            ),
+        ];
+        let groups = group_specs(&specs);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].1.len(), 4);
+        assert_eq!(groups[1].1.len(), 2);
+        let titles: Vec<&str> = groups[0].1.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "ADITYA - Traffic - ether1",
+                "ADITYA - Traffic - ether2",
+                "ADITYA - Traffic - <pppoe-alpha>",
+                "ADITYA - Traffic - <pppoe-zeta>",
+            ]
+        );
     }
 
     #[test]
