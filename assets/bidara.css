@@ -520,3 +520,32 @@ table.cg-table .cg-status-col{width:140px;white-space:nowrap}
 .cg-badge-new{background:#dcfce7;color:#166534}
 .cg-badge-exists{background:var(--card-2);color:var(--ink-3);border:1px solid var(--line)}
 html[data-theme="dark"] .cg-badge-new{background:#14532d;color:#bbf7d0}
+
+/* Probe/discovery saat Save + cache Create Graphs */
+.probe-alert{border:1px solid var(--line);border-left:5px solid var(--sky-2);
+  border-radius:var(--r-sm);padding:12px 14px;margin:12px 0;font-size:13.5px;
+  display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--card)}
+.probe-alert-ok{border-left-color:var(--leaf);background:#f0fdf4;color:#14532d}
+.probe-alert-warn{border-left-color:#ea580c;background:#fff7ed;color:#7c2d12}
+.probe-alert-bad{border-left-color:var(--red);background:var(--red-bg);color:var(--ink)}
+html[data-theme="dark"] .probe-alert-ok{background:#052e16;color:#bbf7d0}
+html[data-theme="dark"] .probe-alert-warn{background:#431407;color:#fed7aa}
+.probe-alert-btn{margin-left:auto}
+.save-loading{display:flex;gap:10px;align-items:center;flex-wrap:wrap;
+  border:1px solid var(--line);border-left:5px solid var(--sky-2);
+  border-radius:var(--r-sm);padding:12px 14px;margin:12px 0;
+  background:var(--card);font-weight:600;font-size:13.5px}
+.save-loading[hidden]{display:none}
+.spinner{width:18px;height:18px;flex:0 0 auto;border-radius:50%;
+  border:3px solid var(--line);border-top-color:var(--blue);
+  animation:bidara-spin .8s linear infinite}
+@keyframes bidara-spin{to{transform:rotate(360deg)}}
+a.btn-create-graphs.is-loading{opacity:.65;pointer-events:none}
+.cg-discovery-bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;
+  justify-content:space-between;border:1px solid var(--line);
+  border-radius:var(--r-sm);background:var(--card);padding:10px 14px;margin:10px 0}
+.cg-refresh-form{display:inline-flex;margin:0}
+button.cg-refresh-btn{height:36px;min-height:36px;padding:0 16px;font-size:13px;
+  display:inline-flex;align-items:center;justify-content:center}
+button.cg-refresh-btn:disabled{opacity:.65;cursor:wait}
+input[type="submit"]:disabled{opacity:.65;cursor:wait}

@@ -385,7 +385,10 @@ fn device_form_html(
         <div id=\"snmp-query-result\" class=\"snmp-result\" hidden></div>\
         </section>\
         {backup_section}\
-        <div class=\"row\"><label></label><input type=\"submit\" value=\"Save\"> \
+        <div id=\"save-loading\" class=\"save-loading\" hidden role=\"status\">\
+        <span class=\"spinner\" aria-hidden=\"true\"></span>\
+        <span>Saving device and querying SNMP discovery — please wait…</span></div>\
+        <div class=\"row\"><label></label><input type=\"submit\" id=\"save-device\" value=\"Save\"> \
         <a href=\"/admin/devices\">Cancel</a></div></form>\
         {create_graphs}\
         <script>{test_js}</script>",
@@ -509,6 +512,21 @@ const TEST_JS: &str = r#"
       out.innerHTML=h;
     }catch(e){out.innerHTML='<div class="snmp-status snmp-bad">● Not responding</div><p class="snmp-error">'+esc(e.message)+'</p>';}
   });
+  var form=document.getElementById('device-form');
+  if(form) form.addEventListener('submit',function(e){
+    var sub=e.submitter;
+    // Duplicate/Disable punya formaction sendiri: bukan Save.
+    if(sub&&sub.getAttribute&&sub.getAttribute('formaction')) return;
+    var banner=document.getElementById('save-loading');
+    if(banner) banner.hidden=false;
+    var btn=document.getElementById('save-device');
+    if(btn){btn.disabled=true;btn.value='Saving & querying SNMP…';}
+    form.querySelectorAll('button[type=submit]').forEach(function(b){b.disabled=true;});
+  });
+  document.addEventListener('click',function(e){
+    var a=e.target.closest?e.target.closest('a.btn-create-graphs'):null;
+    if(a){a.classList.add('is-loading');a.textContent='Loading Create Graphs…';}
+  });
   var pb=document.getElementById('test-ping');
   if(pb) pb.addEventListener('click',async function(){
     var out=document.getElementById('test-ping-result'); out.textContent='Testing…';
@@ -564,10 +582,21 @@ pub async fn device_edit_page(
     let Some(dev) = load_device(db, id).await else {
         return (StatusCode::NOT_FOUND, "device not found").into_response();
     };
-    let msg = params
+    let mut msg = params
         .get("msg")
         .map(|m| format!("<div class=\"notice\">{}</div>", esc(m)))
         .unwrap_or_default();
+    // Sesudah Save: alert hasil probe/discovery yang baru dijalankan.
+    if params.get("saved").map(|v| v == "1").unwrap_or(false) {
+        if let Some(cache) = load_discovery_cache(db, id).await {
+            msg.push_str(&probe_alert_html(
+                id,
+                &cache,
+                true,
+                user.as_ref().is_some_and(|u| u.can("new_graphs.create")),
+            ));
+        }
+    }
     let has_ping: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM graphs WHERE device_id=$1 AND title ILIKE '%advanced ping%')",
     )
@@ -749,10 +778,11 @@ pub async fn device_new_submit(
                 &client_ip(&headers),
             )
             .await;
-            Redirect::to(&format!(
-                "/admin/devices/{device_id}/edit?msg=Device+saved+-+Create+Graphs+is+now+active+below"
-            ))
-            .into_response()
+            // Query/verbose device sekarang juga: probe + discovery
+            // penuh disimpan ke cache untuk Create Graphs, hasilnya
+            // jadi alert di halaman edit (saved=1).
+            let _ = probe_and_discover(db, device_id).await;
+            Redirect::to(&format!("/admin/devices/{device_id}/edit?saved=1")).into_response()
         }
         Err(e) => page(
             "Devices (Add)",
@@ -794,7 +824,8 @@ pub async fn device_edit_submit(
                 &client_ip(&headers),
             )
             .await;
-            Redirect::to(&format!("/admin/devices/{id}/edit?msg=Device+saved")).into_response()
+            let _ = probe_and_discover(db, id).await;
+            Redirect::to(&format!("/admin/devices/{id}/edit?saved=1")).into_response()
         }
         Err(e) => Redirect::to(&format!(
             "/admin/devices/{id}/edit?msg={}",
@@ -1419,54 +1450,51 @@ pub async fn test_ping(Json(form): Json<HashMap<String, String>>) -> Response {
 
 // ---------- Create Graphs: discovery OID + pembuatan idempoten ----------
 
-#[derive(Clone)]
+/// Item graph hasil discovery. String owned + serde supaya hasil
+/// discovery bisa di-cache JSONB di device_discovery_cache dan
+/// halaman Create Graphs tampil seketika tanpa query ulang.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct SeriesSpec {
-    name: &'static str,
-    ds_type: &'static str,
+    name: String,
+    ds_type: String,
     oid: String,
     /// Pengali formula graph (CDEF): bytes->bits 8, KB->bytes 1024, dll.
     multiplier: Option<f64>,
     label: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct GraphSpec {
     key: String,
-    section: &'static str,
+    section: String,
     title: String,
     detail: String,
-    graph_template: &'static str,
+    graph_template: String,
     series: Vec<SeriesSpec>,
 }
 
 fn spec(
     key: String,
-    section: &'static str,
+    section: &str,
     title: String,
     detail: String,
-    graph_template: &'static str,
+    graph_template: &str,
     series: Vec<SeriesSpec>,
 ) -> GraphSpec {
     GraphSpec {
         key,
-        section,
+        section: section.to_string(),
         title,
         detail,
-        graph_template,
+        graph_template: graph_template.to_string(),
         series,
     }
 }
 
-fn ss(
-    name: &'static str,
-    ds_type: &'static str,
-    oid: String,
-    multiplier: Option<f64>,
-    label: &str,
-) -> SeriesSpec {
+fn ss(name: &str, ds_type: &str, oid: String, multiplier: Option<f64>, label: &str) -> SeriesSpec {
     SeriesSpec {
-        name,
-        ds_type,
+        name: name.to_string(),
+        ds_type: ds_type.to_string(),
         oid,
         multiplier,
         label: label.to_string(),
@@ -2451,6 +2479,328 @@ async fn discover(
     Ok((dev, specs, notes))
 }
 
+// ---------- Cache discovery: probe saat Save, Create Graphs seketika ----------
+
+/// Hasil probe + discovery terakhir device (tabel
+/// device_discovery_cache, migrasi 0022). Diisi saat Save dan saat
+/// Refresh/Rediscover; halaman Create Graphs membaca dari sini.
+#[derive(Clone, Default)]
+struct DiscoveryCache {
+    fingerprint: String,
+    /// "ok" | "partial" | "error" | "skipped"
+    status: String,
+    error: String,
+    sys_name: String,
+    sys_descr: String,
+    interface_count: Option<i64>,
+    specs: Vec<GraphSpec>,
+    notes: Vec<String>,
+    discovered_epoch: Option<i64>,
+    probed_epoch: Option<i64>,
+}
+
+impl DiscoveryCache {
+    fn has_specs(&self) -> bool {
+        !self.specs.is_empty()
+    }
+}
+
+/// Fingerprint field yang memengaruhi hasil discovery. Cache hanya
+/// valid bila fingerprint tersimpan sama dengan fingerprint device
+/// saat ini (hostname/description/template/SNMP/kredensial berubah
+/// = cache basi). Kredensial masuk sebagai ciphertext at-rest,
+/// tidak pernah plaintext.
+fn fingerprint_from_parts(parts: &[String]) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    for part in parts {
+        part.hash(&mut h);
+        0xffu8.hash(&mut h);
+    }
+    format!("{:016x}", h.finish())
+}
+
+async fn device_fingerprint(db: &PgPool, id: i64) -> Option<String> {
+    let r = sqlx::query(
+        "SELECT description, hostname, COALESCE(host_template_id,0) AS tpl, \
+                snmp_version, snmp_port, COALESCE(snmp_community,'') AS community, \
+                COALESCE(snmp_community_enc,'') AS community_enc, \
+                snmp_v3_username, snmp_v3_auth_protocol, \
+                COALESCE(snmp_v3_auth_password_enc,'') AS v3_auth_enc, \
+                snmp_v3_priv_protocol, \
+                COALESCE(snmp_v3_priv_password_enc,'') AS v3_priv_enc, \
+                snmp_v3_context_name FROM devices WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()?;
+    let parts: Vec<String> = vec![
+        r.get("description"),
+        r.get("hostname"),
+        r.get::<i64, _>("tpl").to_string(),
+        r.get::<i16, _>("snmp_version").to_string(),
+        r.get::<i32, _>("snmp_port").to_string(),
+        r.get("community"),
+        r.get("community_enc"),
+        r.get("snmp_v3_username"),
+        r.get("snmp_v3_auth_protocol"),
+        r.get("v3_auth_enc"),
+        r.get("snmp_v3_priv_protocol"),
+        r.get("v3_priv_enc"),
+        r.get("snmp_v3_context_name"),
+    ];
+    Some(fingerprint_from_parts(&parts))
+}
+
+async fn load_discovery_cache(db: &PgPool, id: i64) -> Option<DiscoveryCache> {
+    let r = sqlx::query(
+        "SELECT fingerprint, status, error, sys_name, sys_descr, interface_count, \
+                specs, notes, \
+                extract(epoch FROM discovered_at)::bigint AS discovered_epoch, \
+                extract(epoch FROM probed_at)::bigint AS probed_epoch \
+         FROM device_discovery_cache WHERE device_id=$1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()?;
+    Some(DiscoveryCache {
+        fingerprint: r.get("fingerprint"),
+        status: r.get("status"),
+        error: r.get("error"),
+        sys_name: r.get("sys_name"),
+        sys_descr: r.get("sys_descr"),
+        interface_count: r.get("interface_count"),
+        specs: serde_json::from_value(r.get("specs")).unwrap_or_default(),
+        notes: serde_json::from_value(r.get("notes")).unwrap_or_default(),
+        discovered_epoch: r.get("discovered_epoch"),
+        probed_epoch: r.get("probed_epoch"),
+    })
+}
+
+async fn store_discovery_cache(db: &PgPool, id: i64, c: &DiscoveryCache) {
+    let _ = sqlx::query(
+        "INSERT INTO device_discovery_cache \
+         (device_id, fingerprint, status, error, sys_name, sys_descr, \
+          interface_count, item_count, specs, notes, discovered_at, probed_at) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, \
+                 CASE WHEN $11 THEN now() ELSE NULL END, now()) \
+         ON CONFLICT (device_id) DO UPDATE SET \
+          fingerprint=EXCLUDED.fingerprint, status=EXCLUDED.status, \
+          error=EXCLUDED.error, sys_name=EXCLUDED.sys_name, \
+          sys_descr=EXCLUDED.sys_descr, \
+          interface_count=EXCLUDED.interface_count, \
+          item_count=EXCLUDED.item_count, specs=EXCLUDED.specs, \
+          notes=EXCLUDED.notes, \
+          discovered_at=CASE WHEN $11 THEN now() \
+                             ELSE device_discovery_cache.discovered_at END, \
+          probed_at=now()",
+    )
+    .bind(id)
+    .bind(&c.fingerprint)
+    .bind(&c.status)
+    .bind(&c.error)
+    .bind(&c.sys_name)
+    .bind(&c.sys_descr)
+    .bind(c.interface_count)
+    .bind(c.specs.len() as i64)
+    .bind(serde_json::to_value(&c.specs).unwrap_or_else(|_| serde_json::json!([])))
+    .bind(serde_json::to_value(&c.notes).unwrap_or_else(|_| serde_json::json!([])))
+    .bind(c.status == "ok")
+    .execute(db)
+    .await;
+}
+
+/// Probe SNMP + discovery penuh sekarang juga, simpan ke cache.
+/// Dipakai saat Save device dan Refresh/Rediscover. Tidak pernah
+/// menggagalkan save: hasil apa pun (merespon/tidak) dikembalikan
+/// sebagai status untuk alert. Specs lama dipertahankan hanya bila
+/// fingerprint sama (device tidak berubah), supaya list terakhir
+/// tetap bisa dipakai saat refresh sesaat gagal.
+async fn probe_and_discover(db: &PgPool, id: i64) -> DiscoveryCache {
+    let fingerprint = device_fingerprint(db, id).await.unwrap_or_default();
+    let old = load_discovery_cache(db, id).await;
+    let retain = old
+        .as_ref()
+        .filter(|o| o.fingerprint == fingerprint && o.has_specs());
+    let mut cache = DiscoveryCache {
+        fingerprint: fingerprint.clone(),
+        specs: retain.map(|o| o.specs.clone()).unwrap_or_default(),
+        notes: retain.map(|o| o.notes.clone()).unwrap_or_default(),
+        discovered_epoch: retain.and_then(|o| o.discovered_epoch),
+        ..Default::default()
+    };
+    let Some(dev) = load_device(db, id).await else {
+        cache.status = "error".into();
+        cache.error = "device not found".into();
+        return cache;
+    };
+    if dev.snmp_version == 0 {
+        cache.status = "skipped".into();
+        cache.error = "SNMP is set to Not in use on this device".into();
+        cache.specs.clear();
+        cache.notes.clear();
+        store_discovery_cache(db, id, &cache).await;
+        return cache;
+    }
+    // Probe dulu: sysDescr/sysName/uptime/ifNumber.
+    let probe = async {
+        let (_dev, target) = device_target(db, id).await?;
+        let oids: Vec<Vec<u32>> = [
+            ".1.3.6.1.2.1.1.1.0",
+            ".1.3.6.1.2.1.1.5.0",
+            ".1.3.6.1.2.1.1.3.0",
+            ".1.3.6.1.2.1.2.1.0",
+        ]
+        .iter()
+        .filter_map(|s| parse_oid(s))
+        .collect();
+        target.get_many(&oids).await
+    };
+    let probe_map = match tokio::time::timeout(Duration::from_secs(20), probe).await {
+        Ok(Ok(map)) => map,
+        Ok(Err(e)) => {
+            cache.status = "error".into();
+            cache.error = e;
+            store_discovery_cache(db, id, &cache).await;
+            return cache;
+        }
+        Err(_) => {
+            cache.status = "error".into();
+            cache.error = "SNMP probe timed out after 20 s".into();
+            store_discovery_cache(db, id, &cache).await;
+            return cache;
+        }
+    };
+    let text = |oid: &str| match probe_map.get(oid) {
+        Some(SnmpValue::OctetString(s)) => s.trim().to_owned(),
+        Some(v) => v.as_f64().map(|n| n.to_string()).unwrap_or_default(),
+        None => String::new(),
+    };
+    cache.sys_name = text(".1.3.6.1.2.1.1.5.0");
+    cache.sys_descr = text(".1.3.6.1.2.1.1.1.0");
+    cache.interface_count = probe_map
+        .get(".1.3.6.1.2.1.2.1.0")
+        .and_then(|v| v.as_f64())
+        .map(|n| n as i64);
+    // Discovery penuh item graph, batas total 90 detik.
+    match tokio::time::timeout(Duration::from_secs(90), discover(db, id)).await {
+        Ok(Ok((_dev, specs, notes))) => {
+            if cache.interface_count.is_none() {
+                cache.interface_count =
+                    Some(specs.iter().filter(|s| s.key.starts_with("iface:")).count() as i64);
+            }
+            cache.specs = specs;
+            cache.notes = notes;
+            cache.status = "ok".into();
+            cache.error = String::new();
+        }
+        Ok(Err(e)) => {
+            cache.status = "partial".into();
+            cache.error = format!("device answered the probe, but discovery failed: {e}");
+        }
+        Err(_) => {
+            cache.status = "partial".into();
+            cache.error = "device answered the probe, but discovery timed out after 90 s".into();
+        }
+    }
+    store_discovery_cache(db, id, &cache).await;
+    // Baca ulang supaya timestamp discovered/probed akurat dari DB.
+    load_discovery_cache(db, id).await.unwrap_or(cache)
+}
+
+/// Epoch detik -> "YYYY-MM-DD HH:MM:SS WIB" (UTC+7, tanpa chrono).
+fn fmt_wib(epoch: i64) -> String {
+    let t = epoch + 7 * 3600;
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} WIB",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Alert mencolok hasil probe saat Save / Refresh: hijau merespon
+/// (+ tombol Open Create Graphs), orange sebagian, merah tidak
+/// merespon + alasan + petunjuk. `saved` = konteks sesudah Save.
+fn probe_alert_html(id: i64, c: &DiscoveryCache, saved: bool, can_create_graphs: bool) -> String {
+    let prefix = if saved { "Device saved. " } else { "" };
+    let open_btn = if can_create_graphs {
+        format!(
+            " <a class=\"btn-create-graphs probe-alert-btn\" \
+             href=\"/admin/devices/{id}/create-graphs\">Open Create Graphs</a>"
+        )
+    } else {
+        String::new()
+    };
+    match c.status.as_str() {
+        "ok" => {
+            let sys = if c.sys_name.is_empty() {
+                String::new()
+            } else {
+                format!(" sysName <b>{}</b>.", esc(&c.sys_name))
+            };
+            let ifaces = c
+                .interface_count
+                .map(|n| format!("{n} interface(s), "))
+                .unwrap_or_default();
+            format!(
+                "<div class=\"probe-alert probe-alert-ok\" role=\"alert\">\
+                 <b>● SNMP responding.</b> {prefix}{sys} Discovery found \
+                 {ifaces}{} graph item(s) — Create Graphs opens instantly \
+                 from this data.{open_btn}</div>",
+                c.specs.len()
+            )
+        }
+        "partial" => format!(
+            "<div class=\"probe-alert probe-alert-warn\" role=\"alert\">\
+             <b>● SNMP responding, discovery incomplete.</b> {prefix}{} \
+             Use Refresh / Rediscover on the Create Graphs page to retry.{}</div>",
+            esc(&c.error),
+            if c.has_specs() {
+                open_btn
+            } else {
+                String::new()
+            }
+        ),
+        "skipped" => format!(
+            "<div class=\"probe-alert probe-alert-warn\" role=\"alert\">\
+             <b>● SNMP not queried.</b> {prefix}{}. Set an SNMP version \
+             and Save again to run discovery.</div>",
+            esc(&c.error)
+        ),
+        _ => format!(
+            "<div class=\"probe-alert probe-alert-bad\" role=\"alert\">\
+             <b>● SNMP not responding.</b> {prefix}Reason: {} \
+             Check hostname/IP, SNMP version, community or v3 \
+             username/auth/privacy credentials and port, then Save \
+             again or use Test SNMP below.{}</div>",
+            esc(&c.error),
+            if c.has_specs() {
+                format!(" Showing the last successful discovery list meanwhile.{open_btn}")
+            } else {
+                String::new()
+            }
+        ),
+    }
+}
+
 pub async fn create_graphs_page(
     State(state): State<AppState>,
     Extension(user): Extension<Option<CurrentUser>>,
@@ -2460,23 +2810,117 @@ pub async fn create_graphs_page(
     let Some(db) = &state.db else {
         return Redirect::to("/admin/devices").into_response();
     };
-    let msg = params
+    // Loading page (cache kosong/basi) mengarahkan ke ?refresh=1:
+    // probe+discovery dijalankan sekarang, lalu redirect bersih
+    // supaya reload tidak query ulang.
+    if params.get("refresh").map(|v| v == "1").unwrap_or(false) {
+        let _ = probe_and_discover(db, id).await;
+        return Redirect::to(&format!("/admin/devices/{id}/create-graphs?refreshed=1"))
+            .into_response();
+    }
+    let Some(dev) = load_device(db, id).await else {
+        return (StatusCode::NOT_FOUND, "device not found").into_response();
+    };
+    let mut msg = params
         .get("msg")
         .map(|m| format!("<div class=\"notice\">{}</div>", esc(m)))
         .unwrap_or_default();
-    let (dev, specs, notes) = match discover(db, id).await {
-        Ok(v) => v,
-        Err(e) => {
-            let body = format!(
-                "{msg}<div class=\"error\">Discovery failed: {}</div>\
-                 <p>Check SNMP version/community or v3 username/auth/privacy \
-                 credentials and port on the \
-                 <a href=\"/admin/devices/{id}/edit\">device form</a> (Test SNMP button).</p>",
-                esc(&e)
-            );
-            return page("Create Graphs", "console", user_of(&user), &body).into_response();
+    let cache = load_discovery_cache(db, id).await;
+    let fingerprint = device_fingerprint(db, id).await.unwrap_or_default();
+    let valid = cache
+        .as_ref()
+        .filter(|c| !fingerprint.is_empty() && c.fingerprint == fingerprint);
+    if params.get("refreshed").map(|v| v == "1").unwrap_or(false) {
+        if let Some(c) = valid {
+            msg.push_str(&probe_alert_html(id, c, false, false));
         }
+    }
+    match valid {
+        Some(c) if c.has_specs() => {
+            // Cache valid: tampil seketika, tanpa query SNMP.
+            render_create_graphs(db, &user, &dev, c, &msg).await
+        }
+        Some(c) => {
+            // Probe terakhir gagal / SNMP mati: alert jelas + retry,
+            // bukan list kosong diam.
+            let body = format!(
+                "{msg}{}\
+                 <form method=\"post\" action=\"/admin/devices/{id}/create-graphs/refresh\" \
+                 class=\"cg-refresh-form\">\
+                 <button type=\"submit\" class=\"cg-refresh-btn\">Retry discovery</button> \
+                 <a href=\"/admin/devices/{id}/edit\">Back to device form (Test SNMP)</a></form>\
+                 <div class=\"save-loading\" hidden role=\"status\">\
+                 <span class=\"spinner\" aria-hidden=\"true\"></span>\
+                 <span>Querying SNMP discovery — please wait…</span></div>\
+                 <script>{}</script>",
+                probe_alert_html(id, c, false, false),
+                REFRESH_LOADING_JS
+            );
+            page("Create Graphs", "console", user_of(&user), &body).into_response()
+        }
+        None => {
+            // Belum ada cache (device lama) atau setting berubah:
+            // halaman loading jelas, lalu discovery otomatis.
+            let reason = if cache.is_none() {
+                "No discovery data yet for this device."
+            } else {
+                "Device settings changed since the last discovery."
+            };
+            let body = format!(
+                "{msg}<div class=\"save-loading\" role=\"status\">\
+                 <span class=\"spinner\" aria-hidden=\"true\"></span>\
+                 <span>{reason} Querying SNMP discovery for <b>{}</b> ({}) \
+                 — please wait…</span></div>\
+                 <p class=\"snmp-note\">This runs once; afterwards the list is \
+                 cached and opens instantly. \
+                 <a href=\"/admin/devices/{id}/create-graphs?refresh=1\">Run discovery now</a></p>\
+                 <script>setTimeout(function(){{location.replace(\
+                 '/admin/devices/{id}/create-graphs?refresh=1');}},50);</script>",
+                esc(&dev.description),
+                esc(&dev.hostname)
+            );
+            page("Create Graphs", "console", user_of(&user), &body).into_response()
+        }
+    }
+}
+
+/// Refresh/Rediscover manual dari halaman Create Graphs.
+pub async fn create_graphs_refresh(
+    State(state): State<AppState>,
+    Extension(_user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/devices").into_response();
     };
+    let _ = probe_and_discover(db, id).await;
+    Redirect::to(&format!("/admin/devices/{id}/create-graphs?refreshed=1")).into_response()
+}
+
+const REFRESH_LOADING_JS: &str = r#"
+(function(){
+  document.querySelectorAll('form.cg-refresh-form').forEach(function(form){
+    form.addEventListener('submit',function(){
+      var btn=form.querySelector('button[type=submit]');
+      if(btn){btn.disabled=true;btn.textContent='Querying SNMP…';}
+      var banner=document.querySelector('.save-loading[hidden]');
+      if(banner) banner.hidden=false;
+    });
+  });
+})();
+"#;
+
+/// Render tabel Create Graphs dari cache discovery (tanpa query).
+async fn render_create_graphs(
+    db: &PgPool,
+    user: &Option<CurrentUser>,
+    dev: &DeviceRow,
+    cache: &DiscoveryCache,
+    msg: &str,
+) -> Response {
+    let id = dev.id;
+    let specs = &cache.specs;
+    let notes = &cache.notes;
     // Graph yang sudah ada untuk device ini ditandai.
     let existing: Vec<String> = sqlx::query_scalar("SELECT title FROM graphs WHERE device_id=$1")
         .bind(id)
@@ -2490,26 +2934,51 @@ pub async fn create_graphs_page(
         .iter()
         .map(|r| (r.get("id"), r.get("name")))
         .collect();
+    let when = cache
+        .discovered_epoch
+        .or(cache.probed_epoch)
+        .map(fmt_wib)
+        .unwrap_or_else(|| "unknown time".into());
+    let stale_note = if cache.status == "ok" {
+        String::new()
+    } else {
+        format!(
+            "<div class=\"probe-alert probe-alert-warn\" role=\"alert\">\
+             Last probe: {} — list below is the last successful discovery.</div>",
+            esc(&cache.error)
+        )
+    };
     let mut body = format!(
-        "{msg}<p>Create graphs for <b>{}</b> ({}) — items below answered SNMP \
-         discovery just now. Already-existing graphs are marked and re-creating \
-         them is a no-op (idempotent). Poller starts collecting on the next cycle.</p>\
+        "{msg}{stale_note}<p>Create graphs for <b>{}</b> ({}) — {} item(s) \
+         from SNMP discovery. Already-existing graphs are marked and \
+         re-creating them is a no-op (idempotent). Poller starts \
+         collecting on the next cycle.</p>\
+         <div class=\"cg-discovery-bar\">\
+         <span>Discovery data from <b>{when}</b></span>\
+         <form method=\"post\" action=\"/admin/devices/{id}/create-graphs/refresh\" \
+         class=\"cg-refresh-form\">\
+         <button type=\"submit\" class=\"cg-refresh-btn\">Refresh / Rediscover</button></form>\
+         </div>\
+         <div class=\"save-loading\" hidden role=\"status\">\
+         <span class=\"spinner\" aria-hidden=\"true\"></span>\
+         <span>Querying SNMP discovery — please wait…</span></div>\
          <form method=\"post\" action=\"/admin/devices/{id}/create-graphs\" id=\"create-graphs-form\">\
          <div class=\"cg-toolbar\">\
          <button type=\"button\" class=\"cg-select\" data-cg-select=\"all\">Select all</button>\
          <button type=\"button\" class=\"cg-select\" data-cg-select=\"none\">Select none</button>\
          <span class=\"cg-count\" id=\"cg-count\"></span></div>",
         esc(&dev.description),
-        esc(&dev.hostname)
+        esc(&dev.hostname),
+        specs.len()
     );
-    let mut section = "";
+    let mut section = String::new();
     let mut section_idx = 0usize;
-    for sp in &specs {
+    for sp in specs {
         if sp.section != section {
             if section_idx > 0 {
                 body.push_str("</tbody></table></div>");
             }
-            section = sp.section;
+            section = sp.section.clone();
             section_idx += 1;
             let _ = write!(
                 body,
@@ -2521,7 +2990,7 @@ pub async fn create_graphs_page(
                  <div class=\"cg-table-wrap\"><table class=\"data cg-table\">\
                  <thead><tr><th class=\"cg-check-col\" aria-label=\"Select\"></th>\
                  <th>Graph title</th><th>Detail / OID</th><th class=\"cg-status-col\">Status</th></tr></thead><tbody>",
-                esc(section)
+                esc(&section)
             );
         }
         let exists = existing.iter().any(|t| t == &sp.title);
@@ -2547,7 +3016,7 @@ pub async fn create_graphs_page(
     }
     if !notes.is_empty() {
         body.push_str("<h2>Not supported / no answer on this device</h2><ul>");
-        for n in &notes {
+        for n in notes {
             let _ = write!(body, "<li>{}</li>", esc(n));
         }
         body.push_str("</ul>");
@@ -2570,7 +3039,8 @@ pub async fn create_graphs_page(
          boxes(btn.getAttribute('data-cg-section')).forEach(function(b){b.checked=on;});count();});});\
          boxes(null).forEach(function(b){b.addEventListener('change',count);});count();})();</script>",
     );
-    page("Create Graphs", "console", user_of(&user), &body).into_response()
+    let _ = write!(body, "<script>{REFRESH_LOADING_JS}</script>");
+    page("Create Graphs", "console", user_of(user), &body).into_response()
 }
 
 async fn ensure_cdef_multiplier(db: &PgPool, mult: f64) -> Option<i64> {
@@ -2627,7 +3097,7 @@ async fn create_one_graph(
     }
     let graph_template_id: Option<i64> =
         sqlx::query_scalar("SELECT id FROM graph_templates WHERE name=$1 ORDER BY id LIMIT 1")
-            .bind(sp.graph_template)
+            .bind(&sp.graph_template)
             .fetch_optional(db)
             .await
             .ok()
@@ -2669,7 +3139,7 @@ async fn create_one_graph(
             "SELECT id FROM series WHERE data_source_id=$1 AND name=$2 ORDER BY id LIMIT 1",
         )
         .bind(ds_id)
-        .bind(s.name)
+        .bind(&s.name)
         .fetch_optional(db)
         .await
         .map_err(|e| e.to_string())?
@@ -2682,8 +3152,8 @@ async fn create_one_graph(
             )
             .bind(dev.id)
             .bind(input_method_id)
-            .bind(s.name)
-            .bind(s.ds_type)
+            .bind(&s.name)
+            .bind(&s.ds_type)
             .bind(ds_id)
             .bind(&s.oid)
             .fetch_one(db)
@@ -2700,7 +3170,7 @@ async fn create_one_graph(
         .bind(ds_id)
         .bind(dev.id)
         .bind(&dev.hostname)
-        .bind(s.name)
+        .bind(&s.name)
         .bind(&s.oid)
         .execute(db)
         .await
@@ -2804,16 +3274,24 @@ pub async fn create_graphs_submit(
             tree_id = v.parse().ok();
         }
     }
-    let (dev, specs, _notes) = match discover(db, id).await {
-        Ok(v) => v,
-        Err(e) => {
-            return Redirect::to(&format!(
-                "/admin/devices/{id}/create-graphs?msg={}",
-                crate::urlencode(&format!("Discovery failed: {e}"))
-            ))
-            .into_response();
-        }
+    // Item dari cache discovery yang sama dengan yang user lihat;
+    // hanya query ulang bila cache kosong/basi.
+    let Some(dev) = load_device(db, id).await else {
+        return (StatusCode::NOT_FOUND, "device not found").into_response();
     };
+    let fingerprint = device_fingerprint(db, id).await.unwrap_or_default();
+    let cache = match load_discovery_cache(db, id).await {
+        Some(c) if c.fingerprint == fingerprint && c.has_specs() => c,
+        _ => probe_and_discover(db, id).await,
+    };
+    if !cache.has_specs() {
+        return Redirect::to(&format!(
+            "/admin/devices/{id}/create-graphs?msg={}",
+            crate::urlencode(&format!("Discovery failed: {}", cache.error))
+        ))
+        .into_response();
+    }
+    let specs = cache.specs;
     let mut created: Vec<(i64, String)> = Vec::new();
     let mut skipped = 0;
     let mut failed: Vec<String> = Vec::new();
@@ -2901,7 +3379,9 @@ pub fn acl_allows(user: &Option<CurrentUser>, device_id: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_graphs_bar, device_form_html, format_uptime, snmp_value_display, validate_query_oid,
+        create_graphs_bar, device_form_html, fingerprint_from_parts, fmt_wib, format_uptime,
+        probe_alert_html, snmp_value_display, spec, ss, validate_query_oid, DiscoveryCache,
+        GraphSpec,
     };
     use bidara_poller::snmp::SnmpValue;
 
@@ -2953,6 +3433,98 @@ mod tests {
         );
         assert_eq!(format_uptime(8_640_000.0), "1d 0h 0m");
         assert_eq!(format_uptime(360_000.0), "1h 0m");
+    }
+
+    #[test]
+    fn discovery_fingerprint_stable_and_sensitive() {
+        let a = vec![
+            "ADITYA".to_string(),
+            "10.0.0.1".to_string(),
+            "2".to_string(),
+        ];
+        assert_eq!(
+            fingerprint_from_parts(&a),
+            fingerprint_from_parts(&a.clone())
+        );
+        let mut b = a.clone();
+        b[1] = "10.0.0.2".to_string();
+        assert_ne!(fingerprint_from_parts(&a), fingerprint_from_parts(&b));
+        // Batas antar-field tidak ambigu: ["ab","c"] != ["a","bc"].
+        assert_ne!(
+            fingerprint_from_parts(&["ab".into(), "c".into()]),
+            fingerprint_from_parts(&["a".into(), "bc".into()])
+        );
+    }
+
+    #[test]
+    fn discovery_specs_json_roundtrip() {
+        let specs = vec![spec(
+            "iface:4".into(),
+            "Interfaces — Traffic (SNMP - Interface Statistics)",
+            "ADITYA - Traffic - ether4".into(),
+            "ifIndex 4".into(),
+            "Interface - Traffic (bits/sec)",
+            vec![ss(
+                "traffic_in",
+                "counter",
+                ".1.3.6.1.2.1.31.1.1.1.6.4".into(),
+                Some(8.0),
+                "Inbound",
+            )],
+        )];
+        let json = serde_json::to_value(&specs).unwrap();
+        let back: Vec<GraphSpec> = serde_json::from_value(json).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].key, "iface:4");
+        assert_eq!(back[0].series[0].oid, ".1.3.6.1.2.1.31.1.1.1.6.4");
+        assert_eq!(back[0].series[0].multiplier, Some(8.0));
+    }
+
+    #[test]
+    fn probe_alert_ok_and_bad() {
+        let ok = DiscoveryCache {
+            status: "ok".into(),
+            sys_name: "ADITYA".into(),
+            interface_count: Some(12),
+            specs: vec![spec(
+                "iface:1".into(),
+                "S",
+                "T".into(),
+                "D".into(),
+                "Interface - Traffic (bits/sec)",
+                vec![],
+            )],
+            ..Default::default()
+        };
+        let html = probe_alert_html(37, &ok, true, true);
+        assert!(html.contains("SNMP responding"));
+        assert!(html.contains("Device saved."));
+        assert!(html.contains("12 interface(s)"));
+        assert!(html.contains("/admin/devices/37/create-graphs"));
+        let bad = DiscoveryCache {
+            status: "error".into(),
+            error: "timeout".into(),
+            ..Default::default()
+        };
+        let html = probe_alert_html(37, &bad, true, true);
+        assert!(html.contains("SNMP not responding"));
+        assert!(html.contains("timeout"));
+        assert!(!html.contains("Open Create Graphs"));
+    }
+
+    #[test]
+    fn fmt_wib_known_epoch() {
+        // Epoch yang sama dengan test api::fmt_ts: 17:53:40 WIB.
+        assert_eq!(fmt_wib(1_797_936_820), "2026-12-22 17:53:40 WIB");
+    }
+
+    #[test]
+    fn device_form_has_save_loading() {
+        let html = device_form_html(None, &[], "", false, true);
+        assert!(html.contains("id=\"save-loading\""));
+        assert!(html.contains("Saving device and querying SNMP discovery"));
+        assert!(html.contains("Saving & querying SNMP"));
+        assert!(html.contains("id=\"save-device\""));
     }
 
     #[test]

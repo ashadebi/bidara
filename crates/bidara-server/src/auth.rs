@@ -223,7 +223,9 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         | "/admin/devices/snmp-query"
         | "/admin/devices/test-ping" => "devices.create",
         "/admin/devices/bulk" => "devices.edit",
-        p if p.starts_with("/admin/devices/") && p.ends_with("/create-graphs") => {
+        p if p.starts_with("/admin/devices/")
+            && (p.ends_with("/create-graphs") || p.ends_with("/create-graphs/refresh")) =>
+        {
             "new_graphs.create"
         }
         p if p.starts_with("/admin/devices/") && p.ends_with("/delete") => "devices.delete",

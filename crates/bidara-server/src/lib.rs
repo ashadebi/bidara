@@ -4448,6 +4448,10 @@ pub fn router_with_state(state: AppState) -> Router {
             get(devices::create_graphs_page).post(devices::create_graphs_submit),
         )
         .route(
+            "/admin/devices/{id}/create-graphs/refresh",
+            axum::routing::post(devices::create_graphs_refresh),
+        )
+        .route(
             "/admin/devices/{id}/backup",
             get(device_backup_page).post(device_backup_submit),
         )
@@ -4702,7 +4706,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 21);
+        assert_eq!(h.migrations, 22);
     }
 
     #[test]
