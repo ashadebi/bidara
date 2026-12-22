@@ -19,7 +19,9 @@ use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
-use bidara_poller::snmp::{parse_oid, AuthProtocol, PrivProtocol, SnmpTarget, SnmpValue, V3Config};
+use bidara_poller::snmp::{
+    oid_to_string, parse_oid, AuthProtocol, PrivProtocol, SnmpTarget, SnmpValue, V3Config,
+};
 use sqlx::postgres::PgPool;
 use sqlx::Row;
 use std::collections::HashMap;
@@ -363,9 +365,25 @@ fn device_form_html(
         <div class=\"row\"><label>v3 Context Name</label>\
         <input name=\"snmp_v3_context_name\" size=\"40\" value=\"{v3_context}\"> \
         (usually empty; some vendors use a context per VPN instance)</div>\
-        <div class=\"row\"><label></label>\
-        <button type=\"button\" id=\"test-snmp\">Test SNMP</button> \
-        <span id=\"test-snmp-result\"></span></div>\
+        <section class=\"snmp-test\" aria-label=\"SNMP Query Test\">\
+        <h3>SNMP Query Test</h3>\
+        <p>Check whether this host answers SNMP with the values above \
+        (no need to Save first). If it responds, Create Graphs discovery \
+        will list its interfaces and system items right away.</p>\
+        <div class=\"snmp-test-row\">\
+        <button type=\"button\" id=\"test-snmp\">Test SNMP</button>\
+        <span class=\"snmp-test-hint\">Reads sysName, sysDescr, uptime and interface count.</span></div>\
+        <div id=\"test-snmp-result\" class=\"snmp-result\" hidden></div>\
+        <div class=\"snmp-test-row\">\
+        <label class=\"snmp-query-label\">OID\
+        <input id=\"snmp-query-oid\" value=\".1.3.6.1.2.1.1.1.0\" size=\"34\" \
+        spellcheck=\"false\" autocomplete=\"off\"></label>\
+        <label class=\"snmp-query-label\">Mode\
+        <select id=\"snmp-query-mode\"><option value=\"get\">GET</option>\
+        <option value=\"walk\">WALK</option></select></label>\
+        <button type=\"button\" id=\"snmp-query-run\">Run query</button></div>\
+        <div id=\"snmp-query-result\" class=\"snmp-result\" hidden></div>\
+        </section>\
         {backup_section}\
         <div class=\"row\"><label></label><input type=\"submit\" value=\"Save\"> \
         <a href=\"/admin/devices\">Cancel</a></div></form>\
@@ -429,19 +447,76 @@ fn device_form_html(
 const TEST_JS: &str = r#"
 (function(){
   function collect(){var o={};new FormData(document.getElementById('device-form')).forEach(function(v,k){o[k]=v;});return o;}
-  function wire(btnId,url,outId){
-    var b=document.getElementById(btnId); if(!b) return;
-    b.addEventListener('click',async function(){
-      var out=document.getElementById(outId); out.textContent='Testing…';
-      try{
-        var r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(collect())});
-        var j=await r.json();
-        out.textContent=(j.ok?'OK — ':'Failed — ')+(j.detail||r.status);
-      }catch(e){out.textContent='Failed — '+e.message;}
-    });
+  function esc(t){var d=document.createElement('div');d.textContent=t==null?'':String(t);return d.innerHTML;}
+  async function post(url,extra){
+    var body=collect(); if(extra) for(var k in extra) body[k]=extra[k];
+    var r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    return await r.json();
   }
-  wire('test-snmp','/admin/devices/test-snmp','test-snmp-result');
-  wire('test-ping','/admin/devices/test-ping','test-ping-result');
+  function statusLine(j){
+    var cls=j.ok?'snmp-ok':'snmp-bad';
+    var label=j.ok?'● Responding':'● Not responding';
+    var ms=(j.elapsed_ms!=null)?' · '+j.elapsed_ms+' ms':'';
+    return '<div class="snmp-status '+cls+'">'+label+esc(ms)+'</div>';
+  }
+  var tb=document.getElementById('test-snmp');
+  if(tb) tb.addEventListener('click',async function(){
+    var out=document.getElementById('test-snmp-result');
+    out.hidden=false; out.innerHTML='<div class="snmp-status">Testing…</div>';
+    try{
+      var j=await post('/admin/devices/test-snmp');
+      var h=statusLine(j);
+      if(j.ok){
+        h+='<table class="data snmp-kv"><tbody>';
+        if(j.sys_name) h+='<tr><th>sysName</th><td>'+esc(j.sys_name)+'</td></tr>';
+        if(j.sys_descr) h+='<tr><th>sysDescr</th><td>'+esc(j.sys_descr)+'</td></tr>';
+        if(j.uptime) h+='<tr><th>Uptime</th><td>'+esc(j.uptime)+'</td></tr>';
+        if(j.interfaces!=null) h+='<tr><th>Interfaces</th><td>'+esc(j.interfaces)+'</td></tr>';
+        h+='</tbody></table>';
+        if(j.create_graphs_url)
+          h+='<p class="snmp-ready">Ready — discovery should list this host\'s items now. '+
+             '<a class="btn-create-graphs" href="'+esc(j.create_graphs_url)+'">Open Create Graphs</a></p>';
+        else
+          h+='<p class="snmp-ready">Ready — Save the device, then open Create Graphs to list its items.</p>';
+      }else{
+        h+='<p class="snmp-error">'+esc(j.detail||'No answer')+'</p>'+
+           '<p>Check hostname/IP, SNMP version, community or v3 credentials, and port, then test again.</p>';
+      }
+      out.innerHTML=h;
+    }catch(e){out.innerHTML='<div class="snmp-status snmp-bad">● Not responding</div><p class="snmp-error">'+esc(e.message)+'</p>';}
+  });
+  var qb=document.getElementById('snmp-query-run');
+  if(qb) qb.addEventListener('click',async function(){
+    var out=document.getElementById('snmp-query-result');
+    var oid=document.getElementById('snmp-query-oid').value.trim();
+    var mode=document.getElementById('snmp-query-mode').value;
+    out.hidden=false; out.innerHTML='<div class="snmp-status">Running '+esc(mode.toUpperCase())+' '+esc(oid)+'…</div>';
+    try{
+      var j=await post('/admin/devices/snmp-query',{query_oid:oid,query_mode:mode});
+      var h=statusLine(j);
+      if(j.rows&&j.rows.length){
+        h+='<div class="snmp-table-wrap"><table class="data snmp-rows"><thead><tr><th>OID</th><th>Value</th><th>Type</th></tr></thead><tbody>';
+        j.rows.forEach(function(r){
+          h+='<tr><td class="mono">'+esc(r.oid)+'</td><td>'+esc(r.value)+'</td><td>'+esc(r.type)+'</td></tr>';
+        });
+        h+='</tbody></table></div>';
+        if(j.truncated) h+='<p class="snmp-note">Showing first '+j.rows.length+' rows — walk truncated. Narrow the OID to see the rest.</p>';
+      }else if(j.ok){
+        h+='<p class="snmp-note">Device answered, but returned no values under this OID.</p>';
+      }else{
+        h+='<p class="snmp-error">'+esc(j.detail||'No answer')+'</p>';
+      }
+      out.innerHTML=h;
+    }catch(e){out.innerHTML='<div class="snmp-status snmp-bad">● Not responding</div><p class="snmp-error">'+esc(e.message)+'</p>';}
+  });
+  var pb=document.getElementById('test-ping');
+  if(pb) pb.addEventListener('click',async function(){
+    var out=document.getElementById('test-ping-result'); out.textContent='Testing…';
+    try{
+      var j=await post('/admin/devices/test-ping');
+      out.textContent=(j.ok?'OK — ':'Failed — ')+(j.detail||'');
+    }catch(e){out.textContent='Failed — '+e.message;}
+  });
 })();
 "#;
 
@@ -1013,35 +1088,30 @@ fn snmp_target_from_form(form: &HashMap<String, String>) -> Result<SnmpTarget, S
     })
 }
 
-pub async fn test_snmp(
-    State(state): State<AppState>,
-    Extension(_user): Extension<Option<CurrentUser>>,
-    Json(form): Json<HashMap<String, String>>,
-) -> Response {
-    let hostname = f(&form, "hostname");
+/// Target SNMP dari nilai form saat ini (tanpa Save). Community /
+/// password v3 kosong saat edit = pakai yang tersimpan.
+async fn target_from_form(
+    state: &AppState,
+    form: &HashMap<String, String>,
+) -> Result<(SnmpTarget, Option<i64>), String> {
+    let hostname = f(form, "hostname");
     if hostname.is_empty() {
-        return Json(serde_json::json!({"ok": false, "detail": "Hostname/IP is empty"}))
-            .into_response();
+        return Err("Hostname/IP is empty".into());
     }
-    let mut target = match snmp_target_from_form(&form) {
-        Ok(t) => t,
-        Err(e) => {
-            return Json(serde_json::json!({"ok": false, "detail": e})).into_response();
-        }
-    };
-    // Community/password kosong saat edit = pakai yang tersimpan.
-    if let (Some(db), Ok(id)) = (&state.db, f(&form, "device_id").parse::<i64>()) {
+    let mut target = snmp_target_from_form(form)?;
+    let device_id = f(form, "device_id")
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0);
+    if let (Some(db), Some(id)) = (&state.db, device_id) {
         if target.community.is_empty() {
             target.community = device_community(db, id).await;
         }
         if target.version == 3 {
             if let Some(stored) = device_v3_config(db, id).await {
-                // Form values win; blank password fields keep stored ones.
                 let form_cfg = target.v3.take();
                 target.v3 = Some(match form_cfg {
                     Some(mut c) => {
-                        // Rebuild keeping stored passwords when form blank:
-                        // V3Config fields are public except session.
                         if c.auth_password.is_empty() {
                             c.auth_password = stored.auth_password.clone();
                         }
@@ -1058,15 +1128,44 @@ pub async fn test_snmp(
             }
         }
     }
-    let port = fi(&form, "snmp_port", 161).clamp(1, 65535) as u16;
-    target.addr = match resolve(&hostname, port).await {
-        Ok(a) => a,
-        Err(e) => return Json(serde_json::json!({"ok": false, "detail": e})).into_response(),
+    let port = fi(form, "snmp_port", 161).clamp(1, 65535) as u16;
+    target.addr = resolve(&hostname, port).await?;
+    Ok((target, device_id))
+}
+
+fn format_uptime(ticks: f64) -> String {
+    let secs = (ticks / 100.0).max(0.0) as u64;
+    let (d, h, m) = (secs / 86_400, (secs % 86_400) / 3_600, (secs % 3_600) / 60);
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+pub async fn test_snmp(
+    State(state): State<AppState>,
+    Extension(_user): Extension<Option<CurrentUser>>,
+    Json(form): Json<HashMap<String, String>>,
+) -> Response {
+    let started = std::time::Instant::now();
+    let (target, device_id) = match target_from_form(&state, &form).await {
+        Ok(v) => v,
+        Err(e) => {
+            return Json(serde_json::json!({
+                "ok": false, "detail": e,
+                "elapsed_ms": started.elapsed().as_millis() as u64
+            }))
+            .into_response();
+        }
     };
     let oids: Vec<Vec<u32>> = [
         ".1.3.6.1.2.1.1.1.0",
         ".1.3.6.1.2.1.1.5.0",
         ".1.3.6.1.2.1.1.3.0",
+        ".1.3.6.1.2.1.2.1.0",
     ]
     .iter()
     .filter_map(|s| parse_oid(s))
@@ -1078,22 +1177,157 @@ pub async fn test_snmp(
                 Some(v) => v.as_f64().map(|n| n.to_string()).unwrap_or_default(),
                 None => String::new(),
             };
-            let uptime_ticks = map
+            let sys_name = text(".1.3.6.1.2.1.1.5.0");
+            let sys_descr = text(".1.3.6.1.2.1.1.1.0");
+            let uptime = map
                 .get(".1.3.6.1.2.1.1.3.0")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
+                .map(format_uptime);
+            let interfaces = map
+                .get(".1.3.6.1.2.1.2.1.0")
+                .and_then(|v| v.as_f64())
+                .map(|n| n as i64);
             Json(serde_json::json!({
                 "ok": true,
-                "detail": format!(
-                    "sysName={} sysDescr={} uptime={:.1} days",
-                    text(".1.3.6.1.2.1.1.5.0"),
-                    text(".1.3.6.1.2.1.1.1.0"),
-                    uptime_ticks / 8_640_000.0
-                )
+                "detail": format!("sysName={sys_name} sysDescr={sys_descr}"),
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "sys_name": sys_name,
+                "sys_descr": sys_descr,
+                "uptime": uptime,
+                "interfaces": interfaces,
+                "create_graphs_url": device_id.map(|id| format!("/admin/devices/{id}/create-graphs")),
             }))
             .into_response()
         }
-        Err(e) => Json(serde_json::json!({"ok": false, "detail": e})).into_response(),
+        Err(e) => Json(serde_json::json!({
+            "ok": false, "detail": e,
+            "elapsed_ms": started.elapsed().as_millis() as u64
+        }))
+        .into_response(),
+    }
+}
+
+/// Validasi OID dari input user: bentuk numerik bertitik, minimal
+/// dua arc, arc pertama 0..=2, arc kedua < 40 bila arc pertama < 2.
+fn validate_query_oid(raw: &str) -> Result<Vec<u32>, String> {
+    let oid = parse_oid(raw).ok_or_else(|| {
+        "Invalid OID — use numeric dotted form, e.g. .1.3.6.1.2.1.1.1.0".to_string()
+    })?;
+    if oid.len() < 2 || oid.len() > 64 {
+        return Err("Invalid OID — expected between 2 and 64 numeric arcs".into());
+    }
+    if oid[0] > 2 || (oid[0] < 2 && oid[1] >= 40) {
+        return Err(
+            "Invalid OID — first arc must be 0, 1 or 2 (second arc < 40 unless first is 2)".into(),
+        );
+    }
+    Ok(oid)
+}
+
+fn snmp_value_display(v: &SnmpValue) -> (&'static str, String) {
+    match v {
+        SnmpValue::Integer(n) => ("INTEGER", n.to_string()),
+        SnmpValue::Counter32(n) => ("Counter32", n.to_string()),
+        SnmpValue::Counter64(n) => ("Counter64", n.to_string()),
+        SnmpValue::Gauge32(n) => ("Gauge32", n.to_string()),
+        SnmpValue::TimeTicks(n) => ("TimeTicks", format!("{n} ({})", format_uptime(*n as f64))),
+        SnmpValue::OctetString(s) => ("OCTET STRING", s.trim().to_owned()),
+        SnmpValue::Opaque(n) => ("Opaque", n.to_string()),
+        SnmpValue::Null => ("NULL", String::new()),
+        SnmpValue::NoSuchObject => ("NoSuchObject", String::new()),
+        SnmpValue::NoSuchInstance => ("NoSuchInstance", String::new()),
+        SnmpValue::EndOfMibView => ("EndOfMibView", String::new()),
+        SnmpValue::Other => ("Other", String::new()),
+    }
+}
+
+const SNMP_QUERY_MAX_ROWS: usize = 100;
+
+/// Query SNMP interaktif dari form device: GET satu OID atau WALK
+/// subtree (maks 100 baris). Credential dari form / tersimpan,
+/// tidak pernah di-echo atau masuk audit detail.
+pub async fn snmp_query(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    headers: HeaderMap,
+    Json(form): Json<HashMap<String, String>>,
+) -> Response {
+    let started = std::time::Instant::now();
+    let fail = |detail: String| {
+        Json(serde_json::json!({
+            "ok": false, "detail": detail, "rows": [],
+            "elapsed_ms": started.elapsed().as_millis() as u64
+        }))
+        .into_response()
+    };
+    let oid = match validate_query_oid(&f(&form, "query_oid")) {
+        Ok(o) => o,
+        Err(e) => return fail(e),
+    };
+    let mode = f(&form, "query_mode").to_lowercase();
+    if mode != "get" && mode != "walk" {
+        return fail("Mode must be GET or WALK".into());
+    }
+    let (target, device_id) = match target_from_form(&state, &form).await {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    // Batas waktu total interaktif: timeout per request tetap dari
+    // form, walk dibatasi baris + deadline keseluruhan 20 detik.
+    let query = async {
+        if mode == "get" {
+            let map = target.get_many(std::slice::from_ref(&oid)).await?;
+            let rows: Vec<(Vec<u32>, SnmpValue)> = map
+                .into_iter()
+                .filter_map(|(k, v)| parse_oid(&k).map(|o| (o, v)))
+                .collect();
+            Ok::<_, String>((rows, false))
+        } else {
+            target.walk_limited(&oid, SNMP_QUERY_MAX_ROWS).await
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(20), query).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(Ok((rows, truncated))) => {
+            let json_rows: Vec<_> = rows
+                .iter()
+                .map(|(o, v)| {
+                    let (ty, value) = snmp_value_display(v);
+                    serde_json::json!({
+                        "oid": oid_to_string(o), "value": value, "type": ty
+                    })
+                })
+                .collect();
+            if let Some(db) = &state.db {
+                crate::auth::audit(
+                    db,
+                    user.as_ref(),
+                    "",
+                    "device_snmp_query",
+                    &format!(
+                        "device_id={} host={} mode={} oid={} rows={} truncated={}",
+                        device_id
+                            .map(|i| i.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        f(&form, "hostname"),
+                        mode,
+                        oid_to_string(&oid),
+                        json_rows.len(),
+                        truncated
+                    ),
+                    &client_ip(&headers),
+                )
+                .await;
+            }
+            Json(serde_json::json!({
+                "ok": true, "rows": json_rows, "truncated": truncated,
+                "elapsed_ms": elapsed_ms
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => fail(e),
+        Err(_) => fail("Query timed out after 20 s — narrow the OID or raise SNMP timeout".into()),
     }
 }
 
@@ -2260,27 +2494,56 @@ pub async fn create_graphs_page(
         "{msg}<p>Create graphs for <b>{}</b> ({}) — items below answered SNMP \
          discovery just now. Already-existing graphs are marked and re-creating \
          them is a no-op (idempotent). Poller starts collecting on the next cycle.</p>\
-         <form method=\"post\" action=\"/admin/devices/{id}/create-graphs\">",
+         <form method=\"post\" action=\"/admin/devices/{id}/create-graphs\" id=\"create-graphs-form\">\
+         <div class=\"cg-toolbar\">\
+         <button type=\"button\" class=\"cg-select\" data-cg-select=\"all\">Select all</button>\
+         <button type=\"button\" class=\"cg-select\" data-cg-select=\"none\">Select none</button>\
+         <span class=\"cg-count\" id=\"cg-count\"></span></div>",
         esc(&dev.description),
         esc(&dev.hostname)
     );
     let mut section = "";
+    let mut section_idx = 0usize;
     for sp in &specs {
         if sp.section != section {
+            if section_idx > 0 {
+                body.push_str("</tbody></table></div>");
+            }
             section = sp.section;
-            let _ = write!(body, "<h2>{}</h2>", esc(section));
+            section_idx += 1;
+            let _ = write!(
+                body,
+                "<div class=\"cg-section-head\"><h2>{}</h2>\
+                 <span class=\"cg-section-actions\">\
+                 <button type=\"button\" class=\"cg-select\" data-cg-section=\"{section_idx}\" data-cg-select=\"all\">Select all</button>\
+                 <button type=\"button\" class=\"cg-select\" data-cg-section=\"{section_idx}\" data-cg-select=\"none\">Select none</button>\
+                 </span></div>\
+                 <div class=\"cg-table-wrap\"><table class=\"data cg-table\">\
+                 <thead><tr><th class=\"cg-check-col\" aria-label=\"Select\"></th>\
+                 <th>Graph title</th><th>Detail / OID</th><th class=\"cg-status-col\">Status</th></tr></thead><tbody>",
+                esc(section)
+            );
         }
         let exists = existing.iter().any(|t| t == &sp.title);
         let _ = write!(
             body,
-            "<div class=\"row\"><label><input type=\"checkbox\" name=\"item\" value=\"{}\"{}> \
-             <b>{}</b>{}</label><span class=\"topo-hint\">{}</span></div>",
+            "<tr><td class=\"cg-check-col\">\
+             <input type=\"checkbox\" name=\"item\" value=\"{}\" data-cg-section=\"{section_idx}\"{} \
+             aria-label=\"Select {}\"></td>\
+             <td class=\"cg-title\">{}</td>\
+             <td class=\"cg-detail\">{}</td>\
+             <td class=\"cg-status-col\"><span class=\"cg-badge {}\">{}</span></td></tr>",
             esc(&sp.key),
             if exists { "" } else { " checked" },
             esc(&sp.title),
-            if exists { " (already exists)" } else { "" },
-            esc(&sp.detail)
+            esc(&sp.title),
+            esc(&sp.detail),
+            if exists { "cg-badge-exists" } else { "cg-badge-new" },
+            if exists { "already exists" } else { "new" }
         );
+    }
+    if section_idx > 0 {
+        body.push_str("</tbody></table></div>");
     }
     if !notes.is_empty() {
         body.push_str("<h2>Not supported / no answer on this device</h2><ul>");
@@ -2296,7 +2559,16 @@ pub async fn create_graphs_page(
     body.push_str(
         "</select></div><div class=\"row\"><label></label>\
          <input type=\"submit\" value=\"Create selected graphs\"> \
-         <a href=\"/admin/devices\">Back to Devices</a></div></form>",
+         <a href=\"/admin/devices\">Back to Devices</a></div></form>\
+         <script>(function(){\
+         var boxes=function(sec){return Array.prototype.slice.call(document.querySelectorAll(\
+         'input[name=item]'+(sec?'[data-cg-section=\"'+sec+'\"]':'')));};\
+         var count=function(){var all=boxes(null);var n=all.filter(function(b){return b.checked;}).length;\
+         var el=document.getElementById('cg-count');if(el)el.textContent=n+' of '+all.length+' selected';};\
+         document.querySelectorAll('[data-cg-select]').forEach(function(btn){\
+         btn.addEventListener('click',function(){var on=btn.getAttribute('data-cg-select')==='all';\
+         boxes(btn.getAttribute('data-cg-section')).forEach(function(b){b.checked=on;});count();});});\
+         boxes(null).forEach(function(b){b.addEventListener('change',count);});count();})();</script>",
     );
     page("Create Graphs", "console", user_of(&user), &body).into_response()
 }
@@ -2628,7 +2900,10 @@ pub fn acl_allows(user: &Option<CurrentUser>, device_id: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::create_graphs_bar;
+    use super::{
+        create_graphs_bar, device_form_html, format_uptime, snmp_value_display, validate_query_oid,
+    };
+    use bidara_poller::snmp::SnmpValue;
 
     #[test]
     fn create_graphs_disabled_before_save() {
@@ -2649,5 +2924,45 @@ mod tests {
     fn create_graphs_hidden_without_permission() {
         assert!(create_graphs_bar(Some(42), false).is_empty());
         assert!(create_graphs_bar(None, false).is_empty());
+    }
+
+    #[test]
+    fn query_oid_validation() {
+        assert_eq!(
+            validate_query_oid(".1.3.6.1.2.1.1.1.0").unwrap(),
+            vec![1, 3, 6, 1, 2, 1, 1, 1, 0]
+        );
+        assert!(validate_query_oid("1.3.6.1").is_ok());
+        assert!(validate_query_oid("").is_err());
+        assert!(validate_query_oid("sysDescr").is_err());
+        assert!(validate_query_oid(".1").is_err());
+        assert!(validate_query_oid(".3.6.1").is_err());
+        assert!(validate_query_oid(".1.40.1").is_err());
+        assert!(validate_query_oid(".1.3.6.1.2.1.1.1.0; rm").is_err());
+    }
+
+    #[test]
+    fn snmp_value_and_uptime_format() {
+        assert_eq!(
+            snmp_value_display(&SnmpValue::Counter64(123)),
+            ("Counter64", "123".to_string())
+        );
+        assert_eq!(
+            snmp_value_display(&SnmpValue::OctetString(" RouterOS ".into())),
+            ("OCTET STRING", "RouterOS".to_string())
+        );
+        assert_eq!(format_uptime(8_640_000.0), "1d 0h 0m");
+        assert_eq!(format_uptime(360_000.0), "1h 0m");
+    }
+
+    #[test]
+    fn device_form_has_snmp_query_test() {
+        let html = device_form_html(None, &[], "", false, true);
+        assert!(html.contains("SNMP Query Test"));
+        assert!(html.contains("id=\"snmp-query-oid\""));
+        assert!(html.contains("value=\".1.3.6.1.2.1.1.1.0\""));
+        assert!(html.contains("id=\"snmp-query-run\""));
+        assert!(html.contains("/admin/devices/snmp-query"));
+        assert!(html.contains("Open Create Graphs"));
     }
 }

@@ -442,6 +442,17 @@ impl SnmpTarget {
 
     /// Walk a subtree. v2c uses GETBULK, v1 GETNEXT.
     pub async fn walk(&self, base: &[u32]) -> Result<Vec<(Oid, SnmpValue)>, String> {
+        Ok(self.walk_limited(base, 100_000).await?.0)
+    }
+
+    /// Walk a subtree, stopping after `max_rows` values.
+    /// Returns the rows and whether more values were left unread
+    /// (truncated), so interactive queries stay bounded.
+    pub async fn walk_limited(
+        &self,
+        base: &[u32],
+        max_rows: usize,
+    ) -> Result<(Vec<(Oid, SnmpValue)>, bool), String> {
         let mut out = Vec::new();
         let mut current: Oid = base.to_vec();
         for _ in 0..10_000 {
@@ -458,10 +469,13 @@ impl SnmpTarget {
             let mut progressed = false;
             for (oid, value) in varbinds {
                 if value == SnmpValue::EndOfMibView || !oid.starts_with(base) {
-                    return Ok(out);
+                    return Ok((out, false));
                 }
                 if oid <= current {
                     continue;
+                }
+                if out.len() >= max_rows {
+                    return Ok((out, true));
                 }
                 current = oid.clone();
                 progressed = true;
@@ -471,7 +485,7 @@ impl SnmpTarget {
                 break;
             }
         }
-        Ok(out)
+        Ok((out, false))
     }
 }
 

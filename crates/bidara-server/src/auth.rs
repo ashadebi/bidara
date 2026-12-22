@@ -218,9 +218,10 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         }
         "/admin/data-sources" | "/admin/retention" => "data_sources.view",
         "/admin/devices" => "devices.view",
-        "/admin/devices/new" | "/admin/devices/test-snmp" | "/admin/devices/test-ping" => {
-            "devices.create"
-        }
+        "/admin/devices/new"
+        | "/admin/devices/test-snmp"
+        | "/admin/devices/snmp-query"
+        | "/admin/devices/test-ping" => "devices.create",
         "/admin/devices/bulk" => "devices.edit",
         p if p.starts_with("/admin/devices/") && p.ends_with("/create-graphs") => {
             "new_graphs.create"

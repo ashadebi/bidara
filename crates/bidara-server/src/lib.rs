@@ -4416,6 +4416,10 @@ pub fn router_with_state(state: AppState) -> Router {
             axum::routing::post(devices::test_snmp),
         )
         .route(
+            "/admin/devices/snmp-query",
+            axum::routing::post(devices::snmp_query),
+        )
+        .route(
             "/admin/devices/test-ping",
             axum::routing::post(devices::test_ping),
         )
