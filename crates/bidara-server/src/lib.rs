@@ -300,13 +300,7 @@ pub fn dashboard_html() -> String {
 
 #[must_use]
 pub fn dashboard_html_counts(counts: Option<Counts>, user: Option<&CurrentUser>) -> String {
-    let mut body = String::from(
-        "<h1>Console</h1>\
-         <p>Welcome to <b>Bidara</b> — network monitoring replacing \
-         Cacti 0.8.8h, Rust + PostgreSQL/TimescaleDB backend (no RRD), \
-         modern graphs, real poller every 60 seconds. \
-         <span style=\"color:var(--ink-3)\">Version 0.1.0</span></p>",
-    );
+    let mut body = String::from("<h1>Console</h1>");
     match counts {
         Some(c) => {
             let down_class = if c.devices_down > 0 { "bad" } else { "good" };
@@ -1188,11 +1182,11 @@ pub(crate) async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<ser
         "WITH ping_ds AS ( \
            SELECT ds.device_id, s.id AS series_id, s.name AS sname \
            FROM data_sources ds JOIN series s ON s.data_source_id=ds.id \
-           WHERE ds.name ILIKE '%advanced ping%' AND s.name IN ('avg','loss') \
+           WHERE ds.name ILIKE '%advanced ping%' AND s.name IN ('avg','loss','min','max','dev') \
              AND ds.device_id IS NOT NULL \
          ), latest AS ( \
-           SELECT p.series_id, l.rate FROM ping_ds p \
-           CROSS JOIN LATERAL (SELECT m.rate FROM metric_samples m \
+           SELECT p.series_id, l.rate, l.ts FROM ping_ds p \
+           CROSS JOIN LATERAL (SELECT m.rate, m.ts FROM metric_samples m \
              WHERE m.series_id=p.series_id AND m.rate IS NOT NULL \
              ORDER BY m.ts DESC LIMIT 1) l \
          ), avg60 AS ( \
@@ -1204,7 +1198,11 @@ pub(crate) async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<ser
            SELECT p.device_id, \
              max(l.rate) FILTER (WHERE p.sname='avg') AS ping_cur, \
              max(a.a) AS ping_avg, \
-             max(l.rate) FILTER (WHERE p.sname='loss') AS ping_loss \
+             max(l.rate) FILTER (WHERE p.sname='loss') AS ping_loss, \
+             max(l.rate) FILTER (WHERE p.sname='min') AS ping_min, \
+             max(l.rate) FILTER (WHERE p.sname='max') AS ping_max, \
+             max(l.rate) FILTER (WHERE p.sname='dev') AS ping_dev, \
+             max(l.ts) AS ping_ts \
            FROM ping_ds p \
            LEFT JOIN latest l ON l.series_id=p.series_id \
            LEFT JOIN avg60 a ON a.series_id=p.series_id \
@@ -1222,7 +1220,7 @@ pub(crate) async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<ser
          SELECT d.id, d.description, d.hostname, d.status, d.disabled, \
                 coalesce(pi.items_ok,0) AS items_ok, \
                 coalesce(pi.items_total,0) AS items_total, \
-                ping.ping_cur, ping.ping_avg, ping.ping_loss, pg.ping_graph \
+                ping.ping_cur, ping.ping_avg, ping.ping_loss, ping.ping_min, ping.ping_max, ping.ping_dev, to_char(ping.ping_ts AT TIME ZONE 'Asia/Jakarta','YYYY-MM-DD HH24:MI:SS') AS ping_ts, pg.ping_graph \
          FROM devices d \
          LEFT JOIN pi ON pi.device_id=d.id \
          LEFT JOIN ping ON ping.device_id=d.id \
@@ -1258,6 +1256,10 @@ pub(crate) async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<ser
                 "ping_cur_ms": r.get::<Option<f64>, _>("ping_cur"),
                 "ping_avg_ms": r.get::<Option<f64>, _>("ping_avg"),
                 "ping_loss_pct": r.get::<Option<f64>, _>("ping_loss"),
+                "ping_min_ms": r.get::<Option<f64>, _>("ping_min"),
+                "ping_max_ms": r.get::<Option<f64>, _>("ping_max"),
+                "ping_dev_ms": r.get::<Option<f64>, _>("ping_dev"),
+                "ping_ts": r.get::<Option<String>, _>("ping_ts"),
                 "ping_graph_id": r.get::<Option<i64>, _>("ping_graph"),
             })
         })
@@ -1275,6 +1277,19 @@ async fn monitor_status_api(
             Json(serde_json::json!({"devices": devices})).into_response()
         }
     }
+}
+
+fn ap_tooltip(d: &serde_json::Value) -> String {
+    let f = |k: &str| match d[k].as_f64() {
+        Some(x) => format!("{x:.2}"),
+        None => "-".to_string(),
+    };
+    format!(
+        "Advanced Ping\nCurrent avg: {} ms\nMin: {} ms\nMax: {} ms\nDeviation: {} ms\nLoss: {} %\nAverage (60 min): {} ms\nLast sample: {} WIB",
+        f("ping_cur_ms"), f("ping_min_ms"), f("ping_max_ms"), f("ping_dev_ms"),
+        f("ping_loss_pct"), f("ping_avg_ms"),
+        d["ping_ts"].as_str().unwrap_or("-")
+    )
 }
 
 async fn monitor_page(
@@ -1332,7 +1347,7 @@ async fn monitor_page(
                 };
                 let _ = write!(
                     body,
-                    "<div class=\"hostcard {class}\" data-device-id=\"{}\" data-status=\"{status}\">\
+                    "<div class=\"hostcard {class}\" data-device-id=\"{}\" data-status=\"{status}\" data-ap=\"{}\" title=\"{}\">\
                      <b><a href=\"/graphs?device_id={}\">{}</a></b><br>{}<br>\
                      Status: <span class=\"mstatus\">{label}</span><br>\
                      Current (ms): <span class=\"mcur\">{}</span><br>\
@@ -1340,6 +1355,8 @@ async fn monitor_page(
                      Loss (%): <span class=\"mloss\">{}</span><br>\
                      Availability (item ok): {avail}{ping_link}</div>",
                     d["id"].as_i64().unwrap_or(0),
+                    esc(&ap_tooltip(d)),
+                    esc(&ap_tooltip(d)),
                     d["id"].as_i64().unwrap_or(0),
                     esc(d["description"].as_str().unwrap_or("")),
                     esc(d["hostname"].as_str().unwrap_or("")),
@@ -1373,6 +1390,11 @@ async function refreshMonitor() {
       card.querySelector(".mcur").textContent = f(d.ping_cur_ms);
       card.querySelector(".mavg").textContent = f(d.ping_avg_ms);
       card.querySelector(".mloss").textContent = f(d.ping_loss_pct);
+      const tip = "Advanced Ping\nCurrent avg: " + f(d.ping_cur_ms) + " ms\nMin: " + f(d.ping_min_ms) +
+        " ms\nMax: " + f(d.ping_max_ms) + " ms\nDeviation: " + f(d.ping_dev_ms) +
+        " ms\nLoss: " + f(d.ping_loss_pct) + " %\nAverage (60 min): " + f(d.ping_avg_ms) +
+        " ms\nLast sample: " + (d.ping_ts || "-") + " WIB";
+      card.dataset.ap = tip; card.title = tip;
     });
     window.BidaraAlert.setDown(down, "devices");
   } catch (e) { /* keep last state */ }
