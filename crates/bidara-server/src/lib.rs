@@ -837,7 +837,7 @@ async fn devices_page(
          <option value=\"up\"{}>Up</option><option value=\"down\"{}>Down</option>\
          <option value=\"disabled\"{}>Disabled</option></select></label>\
          <label>Search <input name=\"q\" value=\"{}\"></label>\
-         <input type=\"submit\" value=\"Go\"> <a href=\"/admin/devices\">Clear</a></form>",
+         <input type=\"submit\" value=\"Go\"> <a class=\"btn-clear\" href=\"/admin/devices\">Clear</a></form>",
         if status_f == "up" { " selected" } else { "" },
         if status_f == "down" { " selected" } else { "" },
         if status_f == "disabled" {
@@ -1689,7 +1689,7 @@ async fn graphs_page(
          <label>Thumbnails <input type=\"checkbox\" checked></label>\
          <label>Refresh <select><option>Never</option></select></label>\
          <label>Timespan <select><option>Last Day</option></select></label>\
-         <input type=\"submit\" value=\"Go\"> <a href=\"/graphs\">Clear</a></form>",
+         <input type=\"submit\" value=\"Go\"> <a class=\"btn-clear\" href=\"/graphs\">Clear</a></form>",
         esc(&q)
     );
     match &state.db {
@@ -2123,7 +2123,7 @@ async fn table_page(
     let mut body = format!(
         "<form method=\"get\" action=\"{path}\" class=\"filterbar\"><label>Search \
          <input name=\"q\" value=\"{}\"></label><input type=\"submit\" value=\"Go\"> \
-         <a href=\"{path}\">Clear</a></form><p>{intro}</p>",
+         <a class=\"btn-clear\" href=\"{path}\">Clear</a></form><p>{intro}</p>",
         esc(q)
     );
     match &state.db {

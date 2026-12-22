@@ -114,7 +114,23 @@ table.data td{padding:7px 10px;border-bottom:1px solid var(--line-2);vertical-al
 table.data tr:nth-child(even) td{background:var(--row-alt)}
 table.data tr:hover td{background:var(--row-hover)}
 .filterbar{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);
-  padding:10px 12px;margin-bottom:10px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:13px}
+  padding:10px 12px;margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:13px}
+.filterbar label{display:inline-flex;align-items:center;gap:8px;width:auto;text-align:left;
+  padding:0;margin:0;color:var(--ink-2);font-weight:600;font-size:13px;white-space:nowrap}
+.filterbar input:not([type="checkbox"]):not([type="radio"]),.filterbar select{height:38px;min-height:38px}
+.filterbar input[name="q"]{min-width:min(260px,55vw)}
+.filterbar input[type="submit"],.filterbar button{height:38px;min-height:38px;padding:0 18px;
+  display:inline-flex;align-items:center;justify-content:center}
+.filterbar .btn-clear{display:inline-flex;align-items:center;justify-content:center;height:38px;
+  padding:0 18px;border-radius:9px;background:var(--orange);color:#fff;font-size:13.5px;
+  font-weight:700;line-height:1;white-space:nowrap}
+.filterbar .btn-clear:hover{background:#c2410c;color:#fff;text-decoration:none}
+@media (max-width:560px){
+  .filterbar label{flex:1 1 100%}
+  .filterbar label input:not([type="checkbox"]):not([type="radio"]),
+  .filterbar label select{flex:1 1 auto;min-width:0}
+  .filterbar input[name="q"]{min-width:0}
+}
 .pagination{background:var(--card-2);border:1px solid var(--line-2);border-radius:var(--r-sm);
   padding:6px 10px;margin:8px 0;font-size:13px}
 .addlink{float:right;font-weight:700;background:linear-gradient(90deg,var(--blue),var(--blue-2));
