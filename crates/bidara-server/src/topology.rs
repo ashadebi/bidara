@@ -1790,9 +1790,7 @@ async fn snmp_interfaces(db: &PgPool, device_id: i64) -> Result<Vec<SnmpIface>, 
     if version == 0 {
         return Err("SNMP is disabled on this device".to_string());
     }
-    if version == 3 {
-        return Err("SNMPv3 walk is not supported yet".to_string());
-    }
+
     let hostname: String = row.get("hostname");
     let port: i32 = row.get("snmp_port");
     let timeout_ms: i32 = row.get("snmp_timeout_ms");
@@ -1803,6 +1801,11 @@ async fn snmp_interfaces(db: &PgPool, device_id: i64) -> Result<Vec<SnmpIface>, 
         addr,
         version: version as u8,
         community: crate::devices::device_community(db, device_id).await,
+        v3: if version == 3 {
+            crate::devices::device_v3_config(db, device_id).await
+        } else {
+            None
+        },
         timeout: std::time::Duration::from_millis(timeout_ms.clamp(500, 3000) as u64),
         retries: 1,
     };

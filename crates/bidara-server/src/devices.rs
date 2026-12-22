@@ -2,8 +2,8 @@
 //! Bidara (PostgreSQL/TimescaleDB, poller SNMP v1/v2c native).
 //!
 //! Form Add/Edit mengikuti field host Cacti 0.8.8h: general, SNMP
-//! (versi/community/port/timeout/retries/max OID, v3 tersimpan
-//! terenkripsi tapi poller jujur belum mendukung v3), ping
+//! (versi/community/port/timeout/retries/max OID, v3 USM penuh
+//! dengan password terenkripsi), ping
 //! (method/port/timeout/retries), availability, notes, disabled,
 //! Advanced Ping, dan seksi Router Backup yang sudah ada.
 //! Community/password tidak pernah tampil plaintext sesudah
@@ -19,7 +19,7 @@ use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
-use bidara_poller::snmp::{parse_oid, SnmpTarget, SnmpValue};
+use bidara_poller::snmp::{parse_oid, AuthProtocol, PrivProtocol, SnmpTarget, SnmpValue, V3Config};
 use sqlx::postgres::PgPool;
 use sqlx::Row;
 use std::collections::HashMap;
@@ -72,6 +72,7 @@ struct DeviceRow {
     v3_username: String,
     v3_auth_protocol: String,
     v3_priv_protocol: String,
+    v3_context_name: String,
     has_v3_auth: bool,
     has_v3_priv: bool,
 }
@@ -83,7 +84,7 @@ async fn load_device(db: &PgPool, id: i64) -> Option<DeviceRow> {
                 availability_method, ping_method, ping_port, ping_timeout_ms, \
                 ping_retries, notes, disabled, \
                 (COALESCE(snmp_community,'')<>'' OR COALESCE(snmp_community_enc,'')<>'') AS has_community, \
-                snmp_v3_username, snmp_v3_auth_protocol, snmp_v3_priv_protocol, \
+                snmp_v3_username, snmp_v3_auth_protocol, snmp_v3_priv_protocol, snmp_v3_context_name, \
                 COALESCE(snmp_v3_auth_password_enc,'')<>'' AS has_v3_auth, \
                 COALESCE(snmp_v3_priv_password_enc,'')<>'' AS has_v3_priv \
          FROM devices WHERE id=$1",
@@ -114,6 +115,7 @@ async fn load_device(db: &PgPool, id: i64) -> Option<DeviceRow> {
         v3_username: r.get("snmp_v3_username"),
         v3_auth_protocol: r.get("snmp_v3_auth_protocol"),
         v3_priv_protocol: r.get("snmp_v3_priv_protocol"),
+        v3_context_name: r.get("snmp_v3_context_name"),
         has_v3_auth: r.get("has_v3_auth"),
         has_v3_priv: r.get("has_v3_priv"),
     })
@@ -141,6 +143,37 @@ pub(crate) async fn device_community(db: &PgPool, id: i64) -> String {
         }
         None => String::new(),
     }
+}
+
+/// Kredensial USM device (password didekripsi dari at-rest).
+pub(crate) async fn device_v3_config(db: &PgPool, id: i64) -> Option<V3Config> {
+    let r = sqlx::query(
+        "SELECT snmp_v3_username, snmp_v3_auth_protocol, \
+                COALESCE(snmp_v3_auth_password_enc,'') AS auth_enc, \
+                snmp_v3_priv_protocol, \
+                COALESCE(snmp_v3_priv_password_enc,'') AS priv_enc, \
+                snmp_v3_context_name FROM devices WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()?;
+    let dec = |enc: String| {
+        if enc.is_empty() {
+            String::new()
+        } else {
+            secrets::decrypt(&enc).unwrap_or_default()
+        }
+    };
+    Some(V3Config::new(
+        r.get("snmp_v3_username"),
+        AuthProtocol::parse(&r.get::<String, _>("snmp_v3_auth_protocol")),
+        dec(r.get("auth_enc")),
+        PrivProtocol::parse(&r.get::<String, _>("snmp_v3_priv_protocol")),
+        dec(r.get("priv_enc")),
+        r.get("snmp_v3_context_name"),
+    ))
 }
 
 /// Bar Create Graphs di bagian bawah form Add/Edit Device.
@@ -292,7 +325,7 @@ fn device_form_html(
         <option value=\"0\"{sv0}>Not in use</option>\
         <option value=\"1\"{sv1}>Version 1</option>\
         <option value=\"2\"{sv2}>Version 2c</option>\
-        <option value=\"3\"{sv3}>Version 3 (stored; poller support pending)</option></select></div>\
+        <option value=\"3\"{sv3}>Version 3 (USM)</option></select></div>\
         <div class=\"row\"><label>SNMP Community</label>\
         <input name=\"snmp_community\" type=\"password\" size=\"40\" autocomplete=\"new-password\"> \
         ({community_note}; stored encrypted, never shown again)</div>\
@@ -304,23 +337,32 @@ fn device_form_html(
         <input name=\"snmp_retries\" size=\"6\" value=\"{snmp_retries}\"></div>\
         <div class=\"row\"><label>Maximum OID's per GET</label>\
         <input name=\"snmp_max_oid\" size=\"6\" value=\"{snmp_max_oid}\"></div>\
-        <h3>SNMPv3 (stored encrypted; poller currently v1/v2c only)</h3>\
+        <h3>SNMPv3 USM (passwords stored encrypted, never shown again)</h3>\
+        <p>Security level follows the protocols below: no auth = noAuthNoPriv, \
+        auth only = authNoPriv, auth + privacy = authPriv.</p>\
         <div class=\"row\"><label>v3 Username</label>\
         <input name=\"snmp_v3_username\" size=\"40\" value=\"{v3_user}\"></div>\
         <div class=\"row\"><label>v3 Auth Protocol</label>\
         <select name=\"snmp_v3_auth_protocol\">\
         <option value=\"\"{va0}>[None]</option><option value=\"MD5\"{vamd5}>MD5</option>\
-        <option value=\"SHA\"{vasha}>SHA</option><option value=\"SHA256\"{vasha256}>SHA256</option></select></div>\
+        <option value=\"SHA\"{vasha}>SHA</option><option value=\"SHA224\"{vasha224}>SHA224</option>\
+        <option value=\"SHA256\"{vasha256}>SHA256</option><option value=\"SHA384\"{vasha384}>SHA384</option>\
+        <option value=\"SHA512\"{vasha512}>SHA512</option></select></div>\
         <div class=\"row\"><label>v3 Auth Password</label>\
         <input name=\"snmp_v3_auth_password\" type=\"password\" size=\"40\" autocomplete=\"new-password\"> \
         ({v3_auth_note})</div>\
         <div class=\"row\"><label>v3 Privacy Protocol</label>\
         <select name=\"snmp_v3_priv_protocol\">\
         <option value=\"\"{vp0}>[None]</option><option value=\"DES\"{vpdes}>DES</option>\
-        <option value=\"AES\"{vpaes}>AES</option><option value=\"AES256\"{vpaes256}>AES256</option></select></div>\
+        <option value=\"AES128\"{vpaes}>AES128</option><option value=\"AES192\"{vpaes192}>AES192</option>\
+        <option value=\"AES256\"{vpaes256}>AES256</option><option value=\"AES192C\"{vpaes192c}>AES192C (Cisco/Reeder)</option>\
+        <option value=\"AES256C\"{vpaes256c}>AES256C (Cisco/Reeder)</option></select></div>\
         <div class=\"row\"><label>v3 Privacy Password</label>\
         <input name=\"snmp_v3_priv_password\" type=\"password\" size=\"40\" autocomplete=\"new-password\"> \
         ({v3_priv_note})</div>\
+        <div class=\"row\"><label>v3 Context Name</label>\
+        <input name=\"snmp_v3_context_name\" size=\"40\" value=\"{v3_context}\"> \
+        (usually empty; some vendors use a context per VPN instance)</div>\
         <div class=\"row\"><label></label>\
         <button type=\"button\" id=\"test-snmp\">Test SNMP</button> \
         <span id=\"test-snmp-result\"></span></div>\
@@ -358,11 +400,18 @@ fn device_form_html(
         va0 = sel(&d.v3_auth_protocol, ""),
         vamd5 = sel(&d.v3_auth_protocol, "MD5"),
         vasha = sel(&d.v3_auth_protocol, "SHA"),
+        vasha224 = sel(&d.v3_auth_protocol, "SHA224"),
         vasha256 = sel(&d.v3_auth_protocol, "SHA256"),
+        vasha384 = sel(&d.v3_auth_protocol, "SHA384"),
+        vasha512 = sel(&d.v3_auth_protocol, "SHA512"),
         vp0 = sel(&d.v3_priv_protocol, ""),
         vpdes = sel(&d.v3_priv_protocol, "DES"),
-        vpaes = sel(&d.v3_priv_protocol, "AES"),
+        vpaes = sel(if d.v3_priv_protocol == "AES" { "AES128" } else { &d.v3_priv_protocol }, "AES128"),
+        vpaes192 = sel(&d.v3_priv_protocol, "AES192"),
         vpaes256 = sel(&d.v3_priv_protocol, "AES256"),
+        vpaes192c = sel(&d.v3_priv_protocol, "AES192C"),
+        vpaes256c = sel(&d.v3_priv_protocol, "AES256C"),
+        v3_context = esc(&d.v3_context_name),
         v3_auth_note = if d.has_v3_auth {
             "saved (encrypted) — leave blank to keep"
         } else {
@@ -511,6 +560,7 @@ async fn save_device(
         f(form, "snmp_v3_username"),
         f(form, "snmp_v3_auth_protocol"),
         f(form, "snmp_v3_priv_protocol"),
+        f(form, "snmp_v3_context_name"),
     );
     let device_id = match id {
         None => {
@@ -519,9 +569,9 @@ async fn save_device(
                  snmp_version, snmp_port, snmp_timeout_ms, snmp_retries, snmp_max_oid, \
                  availability_method, ping_method, ping_port, ping_timeout_ms, \
                  ping_retries, notes, disabled, snmp_v3_username, \
-                 snmp_v3_auth_protocol, snmp_v3_priv_protocol, \
+                 snmp_v3_auth_protocol, snmp_v3_priv_protocol, snmp_v3_context_name, \
                  snmp_community_enc, snmp_v3_auth_password_enc, snmp_v3_priv_password_enc) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) \
                  RETURNING id",
             )
             .bind(&args.0)
@@ -542,6 +592,7 @@ async fn save_device(
             .bind(&args.15)
             .bind(&args.16)
             .bind(&args.17)
+            .bind(&args.18)
             .bind(&community_enc)
             .bind(&v3_auth_enc)
             .bind(&v3_priv_enc)
@@ -556,11 +607,11 @@ async fn save_device(
                  snmp_max_oid=$9, availability_method=$10, ping_method=$11, \
                  ping_port=$12, ping_timeout_ms=$13, ping_retries=$14, notes=$15, \
                  disabled=$16, snmp_v3_username=$17, snmp_v3_auth_protocol=$18, \
-                 snmp_v3_priv_protocol=$19, \
-                 snmp_community_enc=COALESCE($20, snmp_community_enc), \
-                 snmp_community=CASE WHEN $20 IS NULL THEN snmp_community ELSE NULL END, \
-                 snmp_v3_auth_password_enc=COALESCE($21, snmp_v3_auth_password_enc), \
-                 snmp_v3_priv_password_enc=COALESCE($22, snmp_v3_priv_password_enc), \
+                 snmp_v3_priv_protocol=$19, snmp_v3_context_name=$20, \
+                 snmp_community_enc=COALESCE($21, snmp_community_enc), \
+                 snmp_community=CASE WHEN $21 IS NULL THEN snmp_community ELSE NULL END, \
+                 snmp_v3_auth_password_enc=COALESCE($22, snmp_v3_auth_password_enc), \
+                 snmp_v3_priv_password_enc=COALESCE($23, snmp_v3_priv_password_enc), \
                  updated_at=now() WHERE id=$1",
             )
             .bind(id)
@@ -582,6 +633,7 @@ async fn save_device(
             .bind(&args.15)
             .bind(&args.16)
             .bind(&args.17)
+            .bind(&args.18)
             .bind(&community_enc)
             .bind(&v3_auth_enc)
             .bind(&v3_priv_enc)
@@ -693,12 +745,12 @@ pub async fn device_duplicate(
          snmp_community, snmp_community_enc, snmp_port, snmp_timeout_ms, snmp_retries, \
          snmp_max_oid, availability_method, ping_method, ping_port, ping_timeout_ms, \
          ping_retries, notes, disabled, snmp_v3_username, snmp_v3_auth_protocol, \
-         snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc) \
+         snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc, snmp_v3_context_name) \
          SELECT host_template_id, description || ' (copy)', hostname, snmp_version, \
          snmp_community, snmp_community_enc, snmp_port, snmp_timeout_ms, snmp_retries, \
          snmp_max_oid, availability_method, ping_method, ping_port, ping_timeout_ms, \
          ping_retries, notes, TRUE, snmp_v3_username, snmp_v3_auth_protocol, \
-         snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc \
+         snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc, snmp_v3_context_name \
          FROM devices WHERE id=$1 RETURNING id",
     )
     .bind(id)
@@ -939,15 +991,23 @@ fn snmp_target_from_form(form: &HashMap<String, String>) -> Result<SnmpTarget, S
     if version == 0 {
         return Err("SNMP is set to Not in use".into());
     }
-    if version == 3 {
-        return Err(
-            "SNMPv3 is stored but the poller/test does not support v3 yet (v1/v2c only)".into(),
-        );
-    }
+    let v3 = if version == 3 {
+        Some(V3Config::new(
+            f(form, "snmp_v3_username"),
+            AuthProtocol::parse(&f(form, "snmp_v3_auth_protocol")),
+            f(form, "snmp_v3_auth_password"),
+            PrivProtocol::parse(&f(form, "snmp_v3_priv_protocol")),
+            f(form, "snmp_v3_priv_password"),
+            f(form, "snmp_v3_context_name"),
+        ))
+    } else {
+        None
+    };
     Ok(SnmpTarget {
         addr: std::net::SocketAddr::from(([0, 0, 0, 0], 161)),
         version: version as u8,
         community: f(form, "snmp_community"),
+        v3,
         timeout: Duration::from_millis(fi(form, "snmp_timeout_ms", 500).clamp(100, 5000) as u64),
         retries: fi(form, "snmp_retries", 3).clamp(0, 5) as u8,
     })
@@ -969,10 +1029,33 @@ pub async fn test_snmp(
             return Json(serde_json::json!({"ok": false, "detail": e})).into_response();
         }
     };
-    // Community kosong saat edit = pakai yang tersimpan device itu.
-    if target.community.is_empty() {
-        if let (Some(db), Ok(id)) = (&state.db, f(&form, "device_id").parse::<i64>()) {
+    // Community/password kosong saat edit = pakai yang tersimpan.
+    if let (Some(db), Ok(id)) = (&state.db, f(&form, "device_id").parse::<i64>()) {
+        if target.community.is_empty() {
             target.community = device_community(db, id).await;
+        }
+        if target.version == 3 {
+            if let Some(stored) = device_v3_config(db, id).await {
+                // Form values win; blank password fields keep stored ones.
+                let form_cfg = target.v3.take();
+                target.v3 = Some(match form_cfg {
+                    Some(mut c) => {
+                        // Rebuild keeping stored passwords when form blank:
+                        // V3Config fields are public except session.
+                        if c.auth_password.is_empty() {
+                            c.auth_password = stored.auth_password.clone();
+                        }
+                        if c.priv_password.is_empty() {
+                            c.priv_password = stored.priv_password.clone();
+                        }
+                        if c.username.is_empty() {
+                            c.username = stored.username.clone();
+                        }
+                        c
+                    }
+                    None => stored,
+                });
+            }
         }
     }
     let port = fi(&form, "snmp_port", 161).clamp(1, 65535) as u16;
@@ -1161,9 +1244,6 @@ async fn device_target(db: &PgPool, id: i64) -> Result<(DeviceRow, SnmpTarget), 
     if dev.snmp_version == 0 {
         return Err("SNMP is disabled on this device".into());
     }
-    if dev.snmp_version == 3 {
-        return Err("SNMPv3 discovery is not supported yet (poller v1/v2c only)".into());
-    }
     let addr = resolve(&dev.hostname, dev.snmp_port.clamp(1, 65535) as u16).await?;
     Ok((
         dev.clone(),
@@ -1171,6 +1251,11 @@ async fn device_target(db: &PgPool, id: i64) -> Result<(DeviceRow, SnmpTarget), 
             addr,
             version: dev.snmp_version as u8,
             community: device_community(db, id).await,
+            v3: if dev.snmp_version == 3 {
+                device_v3_config(db, id).await
+            } else {
+                None
+            },
             timeout: Duration::from_millis(dev.snmp_timeout_ms.clamp(200, 3000) as u64),
             retries: dev.snmp_retries.clamp(0, 3) as u8,
         },
@@ -1202,10 +1287,12 @@ async fn discover(
     let desc = dev.description.clone();
 
     // --- Interface (IF-MIB ifTable + ifXTable) ---
-    let names = target
-        .walk(&[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1])
-        .await
-        .unwrap_or_default();
+    // Error walk pertama disimpan: bila tidak ada item sama sekali,
+    // discovery gagal dengan alasan SNMP yang jelas (auth v3 salah,
+    // timeout, dst), bukan list kosong tanpa penjelasan.
+    let names_result = target.walk(&[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1]).await;
+    let first_walk_error = names_result.as_ref().err().cloned();
+    let names = names_result.unwrap_or_default();
     let descrs = target
         .walk(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 2])
         .await
@@ -1641,6 +1728,11 @@ async fn discover(
         ));
     }
 
+    if specs.is_empty() {
+        if let Some(e) = first_walk_error {
+            return Err(format!("no items discovered — first SNMP walk failed: {e}"));
+        }
+    }
     Ok((dev, specs, notes))
 }
 
@@ -1662,7 +1754,8 @@ pub async fn create_graphs_page(
         Err(e) => {
             let body = format!(
                 "{msg}<div class=\"error\">Discovery failed: {}</div>\
-                 <p>Check SNMP version/community/port on the \
+                 <p>Check SNMP version/community or v3 username/auth/privacy \
+                 credentials and port on the \
                  <a href=\"/admin/devices/{id}/edit\">device form</a> (Test SNMP button).</p>",
                 esc(&e)
             );

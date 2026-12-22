@@ -2067,6 +2067,45 @@ async fn default_graph_id(state: &AppState, user: &Option<CurrentUser>) -> i64 {
 
 // ---------- Halaman list generik pola Cacti ----------
 
+/// Pola ILIKE aman untuk search list: escape %, _ dan backslash.
+fn search_pattern(q: &str) -> String {
+    let mut out = String::from("%");
+    for c in q.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+/// Bungkus SQL list dengan filter search pada seluruh kolom tampil
+/// (representasi teks baris). Placeholder pola sesudah bind ACL bila
+/// ada. Saat search aktif LIMIT bawaan dilepas supaya hasil tidak
+/// terpotong halaman pertama, lalu dibatasi 500 baris hasil filter.
+fn table_search_sql(sql: &str, acl_bind: bool, q: &str) -> String {
+    let placeholder = if acl_bind { "$2" } else { "$1" };
+    let base = sql.trim().trim_end_matches(';');
+    let base = if q.is_empty() {
+        base.to_owned()
+    } else if let Some(idx) = base.to_ascii_uppercase().rfind(" LIMIT ") {
+        let tail = &base[idx + 7..];
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            base[..idx].to_owned()
+        } else {
+            base.to_owned()
+        }
+    } else {
+        base.to_owned()
+    };
+    format!(
+        "SELECT * FROM ({base}) AS bidara_list \
+         WHERE {placeholder}::text = '%%' OR bidara_list::text ILIKE {placeholder} ESCAPE '\' \
+         LIMIT 500"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn table_page(
     state: &AppState,
@@ -2077,20 +2116,25 @@ async fn table_page(
     headers: &[&str],
     sql: &str,
     acl_bind: bool,
+    path: &str,
+    q: &str,
 ) -> Html<String> {
+    let q = q.trim();
     let mut body = format!(
-        "<form method=\"get\" class=\"filterbar\"><label>Search \
-         <input name=\"q\"></label><input type=\"submit\" value=\"Go\"> \
-         <a href=\"#\">Clear</a></form><p>{intro}</p>"
+        "<form method=\"get\" action=\"{path}\" class=\"filterbar\"><label>Search \
+         <input name=\"q\" value=\"{}\"></label><input type=\"submit\" value=\"Go\"> \
+         <a href=\"{path}\">Clear</a></form><p>{intro}</p>",
+        esc(q)
     );
     match &state.db {
         None => body.push_str("<p><b>Database not connected.</b></p>"),
         Some(db) => {
             let acl = acl_of(user);
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(table_search_sql(sql, acl_bind, q)));
             if acl_bind {
                 query = query.bind(&acl);
             }
+            query = query.bind(search_pattern(q));
             match query.fetch_all(db).await {
                 Ok(recs) => {
                     body.push_str("<table class=\"data\"><tr>");
@@ -2119,13 +2163,18 @@ async fn table_page(
                     body.push_str("</table>");
                     let _ = write!(
                         body,
-                        "<div class=\"pagination\">{} rows</div>\
+                        "<div class=\"pagination\">{} rows{}</div>\
                          <div class=\"bulkbar\">Choose an action: \
                          <select><option>Delete</option><option>Duplicate</option></select> \
                          <input type=\"submit\" value=\"Go\" disabled> \
                          (bulk actions not active yet) &nbsp; Select All \
                          <input type=\"checkbox\" disabled></div>",
-                        recs.len()
+                        recs.len(),
+                        if q.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" matching search \"{}\"", esc(q))
+                        }
                     );
                 }
                 Err(e) => {
@@ -2140,6 +2189,7 @@ async fn table_page(
 async fn graph_management_page(
     State(state): State<AppState>,
     Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
     table_page(
         &state,
@@ -2157,6 +2207,8 @@ async fn graph_management_page(
          WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
          ORDER BY g.id LIMIT 200",
         true,
+        "/admin/graphs",
+        params.get("q").map_or("", String::as_str),
     )
     .await
 }
@@ -2164,6 +2216,7 @@ async fn graph_management_page(
 async fn aggregate_page(
     State(state): State<AppState>,
     Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
     table_page(
         &state,
@@ -2178,6 +2231,8 @@ async fn aggregate_page(
          LEFT JOIN aggregate_color_template_items i ON i.template_id=t.id \
          GROUP BY t.name ORDER BY t.name",
         false,
+        "/admin/aggregate",
+        params.get("q").map_or("", String::as_str),
     )
     .await
 }
@@ -2185,6 +2240,7 @@ async fn aggregate_page(
 async fn cleanup_page(
     State(state): State<AppState>,
     Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
     table_page(
         &state,
@@ -2202,6 +2258,8 @@ async fn cleanup_page(
         "SELECT name, name_cache, size_bytes, data_template_name \
          FROM legacy_cleanup_candidates ORDER BY size_bytes DESC LIMIT 200",
         false,
+        "/admin/data-cleanup",
+        params.get("q").map_or("", String::as_str),
     )
     .await
 }
@@ -2236,6 +2294,8 @@ async fn settings_page(
         &["Name", "Value"],
         "SELECT name, value FROM settings ORDER BY name LIMIT 500",
         false,
+        "/admin/settings",
+        params.get("q").map_or("", String::as_str),
     )
     .await;
     html.0 = html.0.replace(
@@ -2501,6 +2561,7 @@ async fn utilities_page(
 async fn audit_page(
     State(state): State<AppState>,
     Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
     table_page(
         &state,
@@ -2514,6 +2575,8 @@ async fn audit_page(
                 username, action, detail, ip \
          FROM audit_log ORDER BY id DESC LIMIT 200",
         false,
+        "/admin/audit",
+        params.get("q").map_or("", String::as_str),
     )
     .await
 }
@@ -3975,13 +4038,23 @@ async fn roles_submit(
 // ---------- Halaman menu lain (data nyata / antrean jujur) ----------
 
 macro_rules! list_page {
-    ($name:ident, $title:expr, $intro:expr, $headers:expr, $sql:expr, $acl:expr) => {
+    ($name:ident, $path:expr, $title:expr, $intro:expr, $headers:expr, $sql:expr, $acl:expr) => {
         async fn $name(
             State(state): State<AppState>,
             Extension(user): Extension<Option<CurrentUser>>,
+            Query(params): Query<HashMap<String, String>>,
         ) -> Html<String> {
             table_page(
-                &state, &user, $title, "console", $intro, $headers, $sql, $acl,
+                &state,
+                &user,
+                $title,
+                "console",
+                $intro,
+                $headers,
+                $sql,
+                $acl,
+                $path,
+                params.get("q").map_or("", String::as_str),
             )
             .await
         }
@@ -3990,6 +4063,7 @@ macro_rules! list_page {
 
 list_page!(
     data_sources_page,
+    "/admin/data-sources",
     "Data Sources",
     "Imported data sources (the real poller reads their poller_items).",
     &["Name", "ID", "Poller Interval", "Active"],
@@ -4001,6 +4075,7 @@ list_page!(
 );
 list_page!(
     retention_page,
+    "/admin/retention",
     "Retention & Aggregates",
     "No RRD archives: raw samples live in the TimescaleDB hypertable and \
      long ranges read the 5m/1h/1d continuous aggregates below \
@@ -4013,6 +4088,7 @@ list_page!(
 );
 list_page!(
     data_queries_page,
+    "/admin/data-queries",
     "Data Queries",
     "Imported data queries (SNMP queries); XML definitions preserved.",
     &["Name", "ID", "XML Path"],
@@ -4021,6 +4097,7 @@ list_page!(
 );
 list_page!(
     data_inputs_page,
+    "/admin/data-inputs",
     "Data Input Methods",
     "Imported input methods; common script/script-server ones already have native Rust equivalents \
      in the poller (see the Poller page).",
@@ -4030,6 +4107,7 @@ list_page!(
 );
 list_page!(
     graph_templates_page,
+    "/admin/graph-templates",
     "Graph Templates",
     "Imported graph templates.",
     &["Title", "ID"],
@@ -4038,6 +4116,7 @@ list_page!(
 );
 list_page!(
     host_templates_page,
+    "/admin/host-templates",
     "Host Templates",
     "Imported host templates.",
     &["Title", "ID"],
@@ -4046,6 +4125,7 @@ list_page!(
 );
 list_page!(
     data_templates_page,
+    "/admin/data-templates",
     "Data Templates",
     "Imported data templates.",
     &["Title", "ID"],
@@ -4529,6 +4609,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn table_search_pattern_escapes_wildcards() {
+        assert_eq!(search_pattern("JAENURI"), "%JAENURI%");
+        assert_eq!(search_pattern(""), "%%");
+        assert_eq!(search_pattern("a%b_c\\d"), "%a\\%b\\_c\\\\d%");
+    }
+
+    #[test]
+    fn table_search_sql_acl_placeholder_and_limit() {
+        let sql = "SELECT g.title FROM graphs g \
+                   WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+                   ORDER BY g.id LIMIT 200";
+        let filtered = table_search_sql(sql, true, "JAENURI");
+        assert!(
+            filtered.contains("bidara_list::text ILIKE $2"),
+            "{filtered}"
+        );
+        assert!(!filtered.contains("LIMIT 200"), "{filtered}");
+        assert!(filtered.ends_with("LIMIT 500"), "{filtered}");
+        let unfiltered = table_search_sql(sql, true, "");
+        assert!(unfiltered.contains("LIMIT 200"), "{unfiltered}");
+        let no_acl = table_search_sql(
+            "SELECT name FROM settings ORDER BY name LIMIT 500",
+            false,
+            "x",
+        );
+        assert!(no_acl.contains("ILIKE $1"), "{no_acl}");
+    }
+
+    #[test]
     fn dashboard_lists_exact_sidebar() {
         let html = dashboard_html();
         for section in [
@@ -4589,7 +4698,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 18);
+        assert_eq!(h.migrations, 19);
     }
 
     #[test]

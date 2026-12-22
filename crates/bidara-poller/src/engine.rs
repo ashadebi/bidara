@@ -4,7 +4,9 @@
 //! Keamanan: community SNMP dan argumen script mentah (yang di Cacti lama
 //! memuat community plaintext) tidak pernah dicetak ke log/dashboard.
 
-use crate::snmp::{oid_to_string, parse_oid, Oid, SnmpTarget, SnmpValue};
+use crate::snmp::{
+    oid_to_string, parse_oid, AuthProtocol, Oid, PrivProtocol, SnmpTarget, SnmpValue, V3Config,
+};
 use bidara_core::{rate, DsType, RawSample};
 use serde::Serialize;
 use sqlx::postgres::PgPool;
@@ -122,6 +124,7 @@ struct Item {
     hostname: String,
     snmp_version: i16,
     community: String,
+    v3: Option<V3Config>,
     snmp_port: i32,
     targets: Vec<SeriesTarget>,
 }
@@ -290,9 +293,9 @@ fn single_outcome(item: &Item, value: &SnmpValue) -> Outcome {
 }
 
 async fn resolve_target(item: &Item, cfg: &EngineConfig) -> Result<SnmpTarget, String> {
-    if item.snmp_version != 1 && item.snmp_version != 2 {
+    if !(1..=3).contains(&item.snmp_version) {
         return Err(format!(
-            "SNMP version {} not supported yet (v1/v2c only)",
+            "SNMP version {} not supported (v1/v2c/v3)",
             item.snmp_version
         ));
     }
@@ -310,6 +313,7 @@ async fn resolve_target(item: &Item, cfg: &EngineConfig) -> Result<SnmpTarget, S
         addr,
         version: item.snmp_version as u8,
         community: item.community.clone(),
+        v3: item.v3.clone(),
         timeout: Duration::from_millis(cfg.snmp_timeout_ms),
         retries: cfg.snmp_retries,
     })
@@ -326,6 +330,12 @@ async fn load_items(pool: &PgPool, cfg: &EngineConfig) -> Result<Vec<Item>, sqlx
                 COALESCE(d.snmp_version,0)::smallint AS snmp_version, \
                 COALESCE(d.snmp_community,'') AS community, \
                 COALESCE(d.snmp_community_enc,'') AS community_enc, \
+                COALESCE(d.snmp_v3_username,'') AS v3_username, \
+                COALESCE(d.snmp_v3_auth_protocol,'') AS v3_auth_protocol, \
+                COALESCE(d.snmp_v3_auth_password_enc,'') AS v3_auth_enc, \
+                COALESCE(d.snmp_v3_priv_protocol,'') AS v3_priv_protocol, \
+                COALESCE(d.snmp_v3_priv_password_enc,'') AS v3_priv_enc, \
+                COALESCE(d.snmp_v3_context_name,'') AS v3_context, \
                 COALESCE(d.snmp_port,161) AS snmp_port, \
                 s.id AS series_id, s.name AS series_name, s.ds_type, \
                 s.min_value, s.max_value, s.heartbeat_secs \
@@ -359,6 +369,18 @@ async fn load_items(pool: &PgPool, cfg: &EngineConfig) -> Result<Vec<Item>, sqlx
                     } else {
                         decrypt_community(&enc)
                     }
+                },
+                v3: if r.get::<i16, _>("snmp_version") == 3 {
+                    Some(V3Config::new(
+                        r.get("v3_username"),
+                        AuthProtocol::parse(&r.get::<String, _>("v3_auth_protocol")),
+                        decrypt_community(&r.get::<String, _>("v3_auth_enc")),
+                        PrivProtocol::parse(&r.get::<String, _>("v3_priv_protocol")),
+                        decrypt_community(&r.get::<String, _>("v3_priv_enc")),
+                        r.get("v3_context"),
+                    ))
+                } else {
+                    None
                 },
                 snmp_port: r.get("snmp_port"),
                 targets: Vec::new(),

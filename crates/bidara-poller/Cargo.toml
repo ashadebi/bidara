@@ -3,7 +3,7 @@ name = "bidara-poller"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Bidara poller: SNMP v1/v2c + native script inputs, TimescaleDB writer"
+description = "Bidara poller: SNMP v1/v2c/v3 (USM) + native script inputs, TimescaleDB writer"
 
 [dependencies]
 bidara-core.workspace = true
@@ -16,3 +16,7 @@ libc = "0.2"
 chacha20poly1305 = "0.10"
 base64 = "0.22"
 sha2 = "0.10"
+md-5 = "0.10"
+sha1 = "0.10"
+aes = "0.9"
+des = "0.9"
