@@ -309,6 +309,12 @@ pub const MENU: &[MenuItem] = &[
     },
     MenuItem {
         section: "Utilities",
+        title: "API Access",
+        legacy_file: "bidara:api",
+        route: "/admin/api-tokens",
+    },
+    MenuItem {
+        section: "Utilities",
         title: "User Management",
         legacy_file: "user_admin.php",
         route: "/admin/users",
@@ -404,6 +410,6 @@ mod tests {
         assert!(MENU.iter().any(|m| m.title == "Mikrotik Users"));
         assert!(MENU.iter().any(|m| m.title == "Router Backups"));
         assert!(MENU.iter().any(|m| m.title == "Reports"));
-        assert_eq!(MENU.len(), 27);
+        assert_eq!(MENU.len(), 28);
     }
 }

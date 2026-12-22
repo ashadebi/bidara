@@ -288,9 +288,9 @@ pub async fn check_api(Query(q): Query<CheckQuery>) -> Json<serde_json::Value> {
     if let Some(vis) = visibility.pointer("/data/visibilities").and_then(|v| v.as_array()) {
         for v in vis {
             for fam in ["ipv4", "ipv6"] {
-                let cnt = v.get(&format!("{fam}_full_table_peer_count"))
+                let cnt = v.get(format!("{fam}_full_table_peer_count"))
                     .and_then(|x| x.as_u64()).unwrap_or(0);
-                let not = v.get(&format!("{fam}_full_table_peers_not_seeing"))
+                let not = v.get(format!("{fam}_full_table_peers_not_seeing"))
                     .and_then(|x| x.as_array()).map(|a| a.len() as u64).unwrap_or(0);
                 total += cnt;
                 seen += cnt.saturating_sub(not);

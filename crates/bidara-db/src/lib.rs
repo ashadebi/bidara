@@ -96,9 +96,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0015_device_crud",
         include_str!("../migrations/0015_device_crud.sql"),
     ),
+    ("0016_ipam", include_str!("../migrations/0016_ipam.sql")),
     (
-        "0016_ipam",
-        include_str!("../migrations/0016_ipam.sql"),
+        "0017_api_tokens",
+        include_str!("../migrations/0017_api_tokens.sql"),
     ),
 ];
 
@@ -108,7 +109,7 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 16);
+        assert_eq!(MIGRATIONS.len(), 17);
         assert!(MIGRATIONS[0].1.contains("CREATE TABLE devices"));
         assert!(MIGRATIONS[1].1.contains("create_hypertable"));
         assert!(MIGRATIONS[2].1.contains("CREATE TABLE plugins"));

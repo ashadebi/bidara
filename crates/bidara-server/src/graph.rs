@@ -103,7 +103,21 @@ pub fn build_response(
     items: &[GraphItemDef],
     values: &HashMap<i64, HashMap<i64, f64>>,
 ) -> GraphResponse {
-    let end = now - now.rem_euclid(spec.bucket_secs);
+    build_response_at(graph_id, title, spec, now, items, values)
+}
+
+/// Sama seperti `build_response`, tetapi ujung jendela (`end_ts`,
+/// epoch detik) bisa historis — dipakai API eksternal from/to.
+#[must_use]
+pub fn build_response_at(
+    graph_id: i64,
+    title: String,
+    spec: RangeSpec,
+    end_ts: i64,
+    items: &[GraphItemDef],
+    values: &HashMap<i64, HashMap<i64, f64>>,
+) -> GraphResponse {
+    let end = end_ts - end_ts.rem_euclid(spec.bucket_secs);
     let start = end - spec.span_secs + spec.bucket_secs;
     let timestamps: Vec<i64> = (0..=(spec.span_secs / spec.bucket_secs))
         .map(|i| start + i * spec.bucket_secs)

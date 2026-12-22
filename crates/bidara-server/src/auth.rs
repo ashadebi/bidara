@@ -72,6 +72,7 @@ pub const PERMISSIONS: &[&str] = &[
     "reports.send",
     "ipam.view",
     "ipam.edit",
+    "api_tokens.manage",
 ];
 
 /// Default permission per role (override di DB: role_permissions,
@@ -189,7 +190,11 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         "/api/monitor/status" => "monitor.view",
         "/propagation" => "monitor.view",
         "/ipam" => {
-            if post { "ipam.edit" } else { "ipam.view" }
+            if post {
+                "ipam.edit"
+            } else {
+                "ipam.view"
+            }
         }
         p if p.starts_with("/ipam/") => "ipam.edit",
         "/api/ipam/prefixes" => "ipam.view",
@@ -273,6 +278,8 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         }
         p if p.starts_with("/admin/telegram/") => "telegram_settings.edit",
         "/admin/plugins" => "plugin_management.view",
+        "/admin/api-tokens" => "api_tokens.manage",
+        p if p.starts_with("/admin/api-tokens/") => "api_tokens.manage",
         "/admin/utilities" | "/admin/audit" => "system_utilities.view",
         "/admin/monitor" => "monitor.view",
         "/admin/aggregate" => "aggregate.view",

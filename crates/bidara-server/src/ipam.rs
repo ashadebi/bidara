@@ -104,7 +104,7 @@ impl Net {
             let s = n.to_string();
             let mut out = String::new();
             for (i, c) in s.chars().enumerate() {
-                if i > 0 && (s.len() - i) % 3 == 0 {
+                if i > 0 && (s.len() - i).is_multiple_of(3) {
                     out.push('.');
                 }
                 out.push(c);
@@ -283,7 +283,7 @@ async fn fetch_vlans(db: &PgPool) -> Vec<Vlan> {
         .collect()
 }
 
-fn children_of<'a>(all: &'a [Prefix], id: i64) -> Vec<&'a Prefix> {
+fn children_of(all: &[Prefix], id: i64) -> Vec<&Prefix> {
     all.iter().filter(|p| p.parent_id == Some(id)).collect()
 }
 

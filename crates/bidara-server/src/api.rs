@@ -1,0 +1,1269 @@
+//! API eksternal `/api/v1` + manajemen token (menu Utilities →
+//! API Access). Token read-only per aplikasi: scope graphs/devices/
+//! monitor, ACL device/graph opsional, expiry, rate limit per menit.
+//! Plaintext token ditampilkan sekali; DB hanya menyimpan SHA-256.
+
+use axum::extract::{Extension, Form, Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::Json;
+use sqlx::postgres::PgPool;
+use sqlx::Row;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::sync::{Mutex, OnceLock};
+
+use crate::auth::{self, CurrentUser};
+use crate::{
+    client_ip, esc, export_png, fetch_graph_response_at, graph, monitor_rows, page, status_label,
+    user_of, AppState,
+};
+
+pub const SCOPES: &[(&str, &str)] = &[
+    ("graphs:read", "Read graphs & graph data"),
+    ("devices:read", "Read devices"),
+    ("monitor:read", "Read monitor status"),
+];
+
+fn err(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({"error": {"code": code, "message": message}})),
+    )
+        .into_response()
+}
+
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Token baru: `bidara_live_<prefix8>_<secret64hex>`.
+fn generate_token() -> (String, String) {
+    let prefix = random_hex(4);
+    let token = format!("bidara_live_{prefix}_{}", random_hex(32));
+    (format!("bidara_live_{prefix}"), token)
+}
+
+#[derive(Clone, Debug)]
+pub struct ApiToken {
+    pub id: i64,
+    pub name: String,
+    pub scopes: HashSet<String>,
+    pub device_ids: Option<Vec<i64>>,
+    pub graph_ids: Option<Vec<i64>>,
+    pub rate_limit_per_min: i64,
+}
+
+impl ApiToken {
+    fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.contains(scope)
+    }
+    fn device_allowed(&self, device_id: Option<i64>) -> bool {
+        match (&self.device_ids, device_id) {
+            (None, _) => true,
+            (Some(ids), Some(d)) => ids.contains(&d),
+            (Some(_), None) => false,
+        }
+    }
+    fn graph_allowed(&self, graph_id: i64, device_id: Option<i64>) -> bool {
+        self.device_allowed(device_id)
+            && self
+                .graph_ids
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&graph_id))
+    }
+    /// CurrentUser sintetis agar fetch graph memakai ACL yang sama.
+    fn synthetic_user(&self) -> Option<CurrentUser> {
+        Some(CurrentUser {
+            id: 0,
+            username: format!("api:{}", self.name),
+            role: "api".to_string(),
+            must_change_password: false,
+            permissions: ["graphs.view".to_string()].into_iter().collect(),
+            device_acl: self
+                .device_ids
+                .as_ref()
+                .map(|ids| ids.iter().copied().collect()),
+            tree_acl: Some(HashSet::new()),
+        })
+    }
+}
+
+fn rate_map() -> &'static Mutex<HashMap<i64, (i64, i64)>> {
+    static MAP: OnceLock<Mutex<HashMap<i64, (i64, i64)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn audit_fail_map() -> &'static Mutex<HashMap<String, i64>> {
+    static MAP: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn presented_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(v) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(t) = v
+            .strip_prefix("Bearer ")
+            .or_else(|| v.strip_prefix("bearer "))
+        {
+            let t = t.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// Autentikasi token API. Err = respons JSON siap kirim.
+async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &str,
+) -> Result<(PgPool, ApiToken), Response> {
+    let Some(db) = &state.db else {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "db_unavailable",
+            "database not connected",
+        ));
+    };
+    let Some(plain) = presented_token(headers) else {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "missing_token",
+            "send Authorization: Bearer <token> or X-API-Key: <token>",
+        ));
+    };
+    let hash = crate::secrets::sha256_hex(plain.as_bytes());
+    let row = sqlx::query(
+        "SELECT id, name, scopes, device_ids, graph_ids, rate_limit_per_min, \
+                extract(epoch FROM expires_at)::bigint AS expires_epoch, \
+                extract(epoch FROM revoked_at)::bigint AS revoked_epoch \
+         FROM api_tokens WHERE token_hash=$1",
+    )
+    .bind(&hash)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else {
+        // Audit kegagalan, di-throttle 1x/menit per prefix agar
+        // token ngawur tidak membanjiri audit_log.
+        let prefix: String = plain.chars().take(20).collect();
+        let minute = now_epoch() / 60;
+        let should_audit = {
+            let mut map = audit_fail_map().lock().unwrap();
+            if map.get(&prefix) == Some(&minute) {
+                false
+            } else {
+                map.insert(prefix.clone(), minute);
+                true
+            }
+        };
+        if should_audit {
+            auth::audit(
+                db,
+                None,
+                "api",
+                "api_token_auth_failed",
+                &format!("unknown token prefix {prefix}"),
+                &client_ip(headers),
+            )
+            .await;
+        }
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "token not recognized",
+        ));
+    };
+    let revoked: Option<i64> = row.get("revoked_epoch");
+    let expires: Option<i64> = row.get("expires_epoch");
+    if revoked.is_some() {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "token_revoked",
+            "token has been revoked",
+        ));
+    }
+    if expires.is_some_and(|e| e <= now_epoch()) {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "token_expired",
+            "token has expired",
+        ));
+    }
+    let token = ApiToken {
+        id: row.get("id"),
+        name: row.get("name"),
+        scopes: row.get::<Vec<String>, _>("scopes").into_iter().collect(),
+        device_ids: row.get("device_ids"),
+        graph_ids: row.get("graph_ids"),
+        rate_limit_per_min: i64::from(row.get::<i32, _>("rate_limit_per_min")),
+    };
+    if !token.has_scope(scope) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            &format!("token does not have scope {scope}"),
+        ));
+    }
+    // Rate limit jendela menit (in-memory; reset saat restart wajar).
+    let minute = now_epoch() / 60;
+    let over = {
+        let mut map = rate_map().lock().unwrap();
+        let entry = map.entry(token.id).or_insert((minute, 0));
+        if entry.0 != minute {
+            *entry = (minute, 0);
+        }
+        entry.1 += 1;
+        entry.1 > token.rate_limit_per_min
+    };
+    if over {
+        let mut resp = err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "rate limit exceeded for this token",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, "60".parse().unwrap());
+        return Err(resp);
+    }
+    let _ = sqlx::query(
+        "UPDATE api_tokens SET last_used_at=now() WHERE id=$1 \
+         AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')",
+    )
+    .bind(token.id)
+    .execute(db)
+    .await;
+    Ok((db.clone(), token))
+}
+
+fn pagination(params: &HashMap<String, String>) -> (i64, i64) {
+    let page = params
+        .get("page")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let per_page = params
+        .get("per_page")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(50)
+        .clamp(1, 100);
+    (page, per_page)
+}
+
+fn page_meta(page: i64, per_page: i64, total: i64) -> serde_json::Value {
+    serde_json::json!({
+        "page": page, "per_page": per_page, "total": total,
+        "total_pages": (total + per_page - 1) / per_page,
+    })
+}
+
+/// Filter ACL graph untuk SQL: device_ids + graph_ids token.
+fn graph_acl_binds(token: &ApiToken) -> (Option<Vec<i64>>, Option<Vec<i64>>) {
+    (token.device_ids.clone(), token.graph_ids.clone())
+}
+
+pub async fn v1_graphs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let (db, token) = match authenticate(&state, &headers, "graphs:read").await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (page, per_page) = pagination(&params);
+    let q = params.get("q").cloned().unwrap_or_default();
+    let device_id: Option<i64> = params.get("device_id").and_then(|v| v.parse().ok());
+    if device_id.is_some_and(|d| !token.device_allowed(Some(d))) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "out_of_scope",
+            "device is outside this token's ACL",
+        );
+    }
+    let (acl_devices, acl_graphs) = graph_acl_binds(&token);
+    let pattern = format!("%{q}%");
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM graphs g \
+         WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+           AND ($2::bigint[] IS NULL OR g.id=ANY($2)) \
+           AND ($3::bigint IS NULL OR g.device_id=$3) AND g.title ILIKE $4",
+    )
+    .bind(&acl_devices)
+    .bind(&acl_graphs)
+    .bind(device_id)
+    .bind(&pattern)
+    .fetch_one(&db)
+    .await
+    .unwrap_or(0);
+    let rows = sqlx::query(
+        "SELECT g.id, g.title, g.device_id, COALESCE(d.description,'') AS device, \
+                COALESCE(d.hostname,'') AS hostname \
+         FROM graphs g LEFT JOIN devices d ON d.id=g.device_id \
+         WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+           AND ($2::bigint[] IS NULL OR g.id=ANY($2)) \
+           AND ($3::bigint IS NULL OR g.device_id=$3) AND g.title ILIKE $4 \
+         ORDER BY g.id LIMIT $5 OFFSET $6",
+    )
+    .bind(&acl_devices)
+    .bind(&acl_graphs)
+    .bind(device_id)
+    .bind(&pattern)
+    .bind(per_page)
+    .bind((page - 1) * per_page)
+    .fetch_all(&db)
+    .await
+    .unwrap_or_default();
+    let data: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "title": r.get::<String, _>("title"),
+                "device_id": r.get::<Option<i64>, _>("device_id"),
+                "device": r.get::<String, _>("device"),
+                "hostname": r.get::<String, _>("hostname"),
+                "data_url": format!("/api/v1/graphs/{}/data", r.get::<i64, _>("id")),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({"data": data, "pagination": page_meta(page, per_page, total)}))
+        .into_response()
+}
+
+async fn graph_meta(
+    db: &PgPool,
+    token: &ApiToken,
+    id: i64,
+) -> Result<(String, Option<i64>, String), Response> {
+    let row = sqlx::query(
+        "SELECT g.title, g.device_id, COALESCE(d.description,'') AS device \
+         FROM graphs g LEFT JOIN devices d ON d.id=g.device_id WHERE g.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else {
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            "graph_not_found",
+            "graph does not exist",
+        ));
+    };
+    let device_id: Option<i64> = row.get("device_id");
+    if !token.graph_allowed(id, device_id) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "out_of_scope",
+            "graph is outside this token's ACL",
+        ));
+    }
+    Ok((row.get("title"), device_id, row.get("device")))
+}
+
+pub async fn v1_graph(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let (db, token) = match authenticate(&state, &headers, "graphs:read").await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (title, device_id, device) = match graph_meta(&db, &token, id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    // Legend/series dari respons 1h tanpa nilai.
+    let spec = graph::range_spec("1h");
+    let resp = fetch_graph_response_at(&state, &token.synthetic_user(), id, spec, now_epoch())
+        .await
+        .ok();
+    let series: Vec<_> = resp
+        .as_ref()
+        .map(|r| {
+            r.series
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "name": s.name, "color": s.color,
+                        "current": s.current, "average": s.average, "maximum": s.maximum,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(serde_json::json!({
+        "id": id, "title": title, "device_id": device_id, "device": device,
+        "unit": resp.map(|r| r.unit).unwrap_or_default(),
+        "series": series,
+        "data_url": format!("/api/v1/graphs/{id}/data"),
+        "png_url": format!("/api/v1/graphs/{id}/export.png"),
+    }))
+    .into_response()
+}
+
+/// Tentukan RangeSpec + ujung jendela dari query range/from/to/step.
+fn data_window(params: &HashMap<String, String>) -> (graph::RangeSpec, i64) {
+    let now = now_epoch();
+    let from: Option<i64> = params.get("from").and_then(|v| v.parse().ok());
+    let to: Option<i64> = params.get("to").and_then(|v| v.parse().ok());
+    if from.is_none() && to.is_none() {
+        let spec = graph::range_spec(params.get("range").map(String::as_str).unwrap_or("24h"));
+        return (spec, now);
+    }
+    let end = to.unwrap_or(now).min(now);
+    let start = from.unwrap_or(end - 86_400);
+    let span = (end - start).clamp(300, 366 * 86_400);
+    let mut bucket: i64 = params
+        .get("step")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(match span {
+            s if s <= 6 * 3600 => 60,
+            s if s <= 2 * 86_400 => 300,
+            s if s <= 14 * 86_400 => 3600,
+            _ => 86_400,
+        })
+        .clamp(60, 86_400);
+    // Batas titik wajar per respons.
+    while span / bucket > 2000 {
+        bucket *= 2;
+    }
+    let source = if bucket >= 86_400 {
+        "metric_1d"
+    } else if bucket >= 3600 {
+        "metric_1h"
+    } else if bucket >= 300 {
+        "metric_5m"
+    } else {
+        "raw"
+    };
+    (
+        graph::RangeSpec {
+            name: "custom",
+            span_secs: span,
+            bucket_secs: bucket,
+            source,
+        },
+        end,
+    )
+}
+
+pub async fn v1_graph_data(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let (db, token) = match authenticate(&state, &headers, "graphs:read").await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (title, device_id, device) = match graph_meta(&db, &token, id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (spec, end) = data_window(&params);
+    match fetch_graph_response_at(&state, &token.synthetic_user(), id, spec, end).await {
+        Ok(resp) => Json(serde_json::json!({
+            "graph": {"id": id, "title": title, "device_id": device_id,
+                      "device": device, "unit": resp.unit},
+            "range": resp.range,
+            "from": resp.timestamps.first().copied(),
+            "to": resp.timestamps.last().copied(),
+            "step": resp.bucket_secs,
+            "source": resp.source,
+            "timestamps": resp.timestamps,
+            "series": resp.series.iter().map(|s| serde_json::json!({
+                "name": s.name, "color": s.color, "values": s.values,
+                "current": s.current, "average": s.average, "maximum": s.maximum,
+            })).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(_) => err(
+            StatusCode::FORBIDDEN,
+            "out_of_scope",
+            "graph is outside this token's ACL",
+        ),
+    }
+}
+
+pub async fn v1_graph_png(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let (db, token) = match authenticate(&state, &headers, "graphs:read").await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = graph_meta(&db, &token, id).await {
+        return r;
+    }
+    let (spec, end) = data_window(&params);
+    let resp = match fetch_graph_response_at(&state, &token.synthetic_user(), id, spec, end).await {
+        Ok(r) => r,
+        Err(_) => {
+            return err(
+                StatusCode::FORBIDDEN,
+                "out_of_scope",
+                "graph is outside this token's ACL",
+            )
+        }
+    };
+    let exported_wib: String = sqlx::query_scalar(
+        "SELECT to_char(now() AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI:SS')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap_or_default();
+    match export_png::render_graph_png(&resp, &resp.unit.clone(), spec.name, &exported_wib) {
+        Ok(png) => ([(header::CONTENT_TYPE, "image/png")], png).into_response(),
+        Err(e) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "render_failed",
+            &format!("PNG export failed: {e}"),
+        ),
+    }
+}
+
+pub async fn v1_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let (db, token) = match authenticate(&state, &headers, "devices:read").await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (page, per_page) = pagination(&params);
+    let q = params.get("q").cloned().unwrap_or_default();
+    let pattern = format!("%{q}%");
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM devices d \
+         WHERE ($1::bigint[] IS NULL OR d.id=ANY($1)) \
+           AND (d.description ILIKE $2 OR d.hostname ILIKE $2)",
+    )
+    .bind(&token.device_ids)
+    .bind(&pattern)
+    .fetch_one(&db)
+    .await
+    .unwrap_or(0);
+    let rows = sqlx::query(
+        "SELECT d.id, d.description, d.hostname, d.status, d.disabled, \
+                (SELECT count(*) FROM graphs g WHERE g.device_id=d.id) AS graphs \
+         FROM devices d \
+         WHERE ($1::bigint[] IS NULL OR d.id=ANY($1)) \
+           AND (d.description ILIKE $2 OR d.hostname ILIKE $2) \
+         ORDER BY d.description LIMIT $3 OFFSET $4",
+    )
+    .bind(&token.device_ids)
+    .bind(&pattern)
+    .bind(per_page)
+    .bind((page - 1) * per_page)
+    .fetch_all(&db)
+    .await
+    .unwrap_or_default();
+    let data: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "description": r.get::<String, _>("description"),
+                "hostname": r.get::<String, _>("hostname"),
+                "status": status_label(r.get("status"), r.get("disabled")),
+                "disabled": r.get::<bool, _>("disabled"),
+                "graphs": r.get::<i64, _>("graphs"),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({"data": data, "pagination": page_meta(page, per_page, total)}))
+        .into_response()
+}
+
+pub async fn v1_device_graphs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    // Daftar graph device butuh scope graphs; device di luar ACL = 403.
+    let (db, token) = match authenticate(&state, &headers, "graphs:read").await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !token.device_allowed(Some(device_id)) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "out_of_scope",
+            "device is outside this token's ACL",
+        );
+    }
+    let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM devices WHERE id=$1")
+        .bind(device_id)
+        .fetch_one(&db)
+        .await
+        .unwrap_or(0);
+    if exists == 0 {
+        return err(
+            StatusCode::NOT_FOUND,
+            "device_not_found",
+            "device does not exist",
+        );
+    }
+    let mut p = params.clone();
+    p.insert("device_id".to_string(), device_id.to_string());
+    // Reuse logika daftar graph dengan token yang sama.
+    graphs_list(&db, &token, &p).await
+}
+
+async fn graphs_list(db: &PgPool, token: &ApiToken, params: &HashMap<String, String>) -> Response {
+    let (page, per_page) = pagination(params);
+    let q = params.get("q").cloned().unwrap_or_default();
+    let device_id: Option<i64> = params.get("device_id").and_then(|v| v.parse().ok());
+    let (acl_devices, acl_graphs) = graph_acl_binds(token);
+    let pattern = format!("%{q}%");
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM graphs g \
+         WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+           AND ($2::bigint[] IS NULL OR g.id=ANY($2)) \
+           AND ($3::bigint IS NULL OR g.device_id=$3) AND g.title ILIKE $4",
+    )
+    .bind(&acl_devices)
+    .bind(&acl_graphs)
+    .bind(device_id)
+    .bind(&pattern)
+    .fetch_one(db)
+    .await
+    .unwrap_or(0);
+    let rows = sqlx::query(
+        "SELECT g.id, g.title, g.device_id FROM graphs g \
+         WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+           AND ($2::bigint[] IS NULL OR g.id=ANY($2)) \
+           AND ($3::bigint IS NULL OR g.device_id=$3) AND g.title ILIKE $4 \
+         ORDER BY g.id LIMIT $5 OFFSET $6",
+    )
+    .bind(&acl_devices)
+    .bind(&acl_graphs)
+    .bind(device_id)
+    .bind(&pattern)
+    .bind(per_page)
+    .bind((page - 1) * per_page)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    let data: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "title": r.get::<String, _>("title"),
+                "device_id": r.get::<Option<i64>, _>("device_id"),
+                "data_url": format!("/api/v1/graphs/{}/data", r.get::<i64, _>("id")),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({"data": data, "pagination": page_meta(page, per_page, total)}))
+        .into_response()
+}
+
+pub async fn v1_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (db, token) = match authenticate(&state, &headers, "monitor:read").await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    // ACL status mengikuti device_ids; bila hanya graph_ids yang
+    // dibatasi, device pemilik graph itu yang terlihat.
+    let acl: Option<Vec<i64>> = match (&token.device_ids, &token.graph_ids) {
+        (Some(ids), _) => Some(ids.clone()),
+        (None, Some(gids)) => Some(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT DISTINCT device_id FROM graphs \
+                 WHERE id=ANY($1) AND device_id IS NOT NULL",
+            )
+            .bind(gids)
+            .fetch_all(&db)
+            .await
+            .unwrap_or_default(),
+        ),
+        (None, None) => None,
+    };
+    let devices = monitor_rows(&db, &acl).await;
+    let count = |s: &str| {
+        devices
+            .iter()
+            .filter(|d| d["status"].as_str() == Some(s))
+            .count()
+    };
+    let down: Vec<_> = devices
+        .iter()
+        .filter(|d| d["status"].as_str() == Some("down"))
+        .take(100)
+        .cloned()
+        .collect();
+    Json(serde_json::json!({
+        "summary": {
+            "total": devices.len(),
+            "up": count("up"),
+            "down": count("down"),
+            "recovering": count("recovering"),
+            "unknown": count("unknown"),
+        },
+        "down_devices": down,
+    }))
+    .into_response()
+}
+
+pub async fn v1_openapi() -> Response {
+    Json(serde_json::json!({
+        "openapi": "3.0.3",
+        "info": {"title": "Bidara API", "version": "1.0.0",
+                 "description": "Read-only graph/device/monitor access for external applications. Authenticate with Authorization: Bearer <token> or X-API-Key: <token>. Tokens are managed in Utilities > API Access."},
+        "servers": [{"url": "/api/v1"}],
+        "components": {"securitySchemes": {
+            "bearerAuth": {"type": "http", "scheme": "bearer"},
+            "apiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"}
+        }},
+        "security": [{"bearerAuth": []}, {"apiKey": []}],
+        "paths": {
+            "/graphs": {"get": {"summary": "List graphs visible to the token (scope graphs:read)",
+                "parameters": [
+                    {"name": "q", "in": "query", "schema": {"type": "string"}},
+                    {"name": "device_id", "in": "query", "schema": {"type": "integer"}},
+                    {"name": "page", "in": "query", "schema": {"type": "integer", "default": 1}},
+                    {"name": "per_page", "in": "query", "schema": {"type": "integer", "default": 50, "maximum": 100}}],
+                "responses": {"200": {"description": "Paginated graph list"}}}},
+            "/graphs/{id}": {"get": {"summary": "Graph metadata + series legend (scope graphs:read)",
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}],
+                "responses": {"200": {"description": "Graph metadata"}, "403": {"description": "Outside token ACL"}, "404": {"description": "Not found"}}}},
+            "/graphs/{id}/data": {"get": {"summary": "Graph time-series data (scope graphs:read)",
+                "parameters": [
+                    {"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
+                    {"name": "range", "in": "query", "schema": {"type": "string", "enum": ["1h", "6h", "24h", "7d", "30d", "1y"], "default": "24h"}},
+                    {"name": "from", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds; overrides range with to/step"},
+                    {"name": "to", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds"},
+                    {"name": "step", "in": "query", "schema": {"type": "integer"}, "description": "Bucket seconds (60..86400), auto-downsampled to max 2000 points"}],
+                "responses": {"200": {"description": "timestamps + per-series values (null = gap)"}}}},
+            "/graphs/{id}/export.png": {"get": {"summary": "Graph PNG export (scope graphs:read)",
+                "parameters": [
+                    {"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
+                    {"name": "range", "in": "query", "schema": {"type": "string", "default": "24h"}}],
+                "responses": {"200": {"description": "PNG image"}}}},
+            "/devices": {"get": {"summary": "List devices visible to the token (scope devices:read)",
+                "parameters": [
+                    {"name": "q", "in": "query", "schema": {"type": "string"}},
+                    {"name": "page", "in": "query", "schema": {"type": "integer", "default": 1}},
+                    {"name": "per_page", "in": "query", "schema": {"type": "integer", "default": 50, "maximum": 100}}],
+                "responses": {"200": {"description": "Paginated device list"}}}},
+            "/devices/{id}/graphs": {"get": {"summary": "Graphs of one device (scope graphs:read)",
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}],
+                "responses": {"200": {"description": "Paginated graph list"}}}},
+            "/status": {"get": {"summary": "Monitor summary + down devices (scope monitor:read)",
+                "responses": {"200": {"description": "Status summary"}}}}
+        }
+    }))
+    .into_response()
+}
+
+// ---------- UI manajemen token (Utilities → API Access) ----------
+
+fn parse_ids(raw: &str) -> Vec<i64> {
+    raw.split([',', ' ', ';'])
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .collect()
+}
+
+fn form_get<'a>(form: &'a [(String, String)], key: &str) -> &'a str {
+    form.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("")
+}
+
+/// Epoch detik -> "YYYY-MM-DD HH:MM WIB" tanpa dependensi chrono.
+fn fmt_ts(v: Option<i64>) -> String {
+    let Some(epoch) = v else {
+        return "-".to_string();
+    };
+    let t = epoch + 7 * 3600;
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400);
+    // Algoritma civil-from-days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} WIB",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
+pub async fn api_tokens_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    api_tokens_render(&state, &user, params.get("msg").map(String::as_str), None).await
+}
+
+async fn api_tokens_render(
+    state: &AppState,
+    user: &Option<CurrentUser>,
+    msg: Option<&str>,
+    new_token: Option<(&str, &str)>,
+) -> Html<String> {
+    let mut body = String::new();
+    if let Some(m) = msg {
+        let _ = write!(body, "<div class=\"notice\">{}</div>", esc(m));
+    }
+    if let Some((name, plain)) = new_token {
+        let _ = write!(
+            body,
+            "<div class=\"panel\" style=\"border:2px solid #b45309\">\
+             <h2 style=\"margin-top:0\">New API token for {}</h2>\
+             <p>Copy it now — it is shown <b>only once</b> and stored hashed. \
+             Anyone with this token can read the scoped data.</p>\
+             <p><code style=\"font-size:15px;word-break:break-all\">{}</code></p>\
+             <pre>curl -H \"Authorization: Bearer {}\" \\\n  http://HOST:8383/api/v1/graphs?per_page=5</pre></div>",
+            esc(name),
+            esc(plain),
+            esc(plain)
+        );
+    }
+    body.push_str(
+        "<p>API tokens let other applications read Bidara graph, device and \
+         monitor data over <code>/api/v1</code> (read-only). Create one token \
+         per application, limit its scope and ACL, and revoke it here when \
+         the application is retired.</p>",
+    );
+    // Form buat token.
+    body.push_str(
+        "<div class=\"panel\"><h2 style=\"margin-top:0\">Create token</h2>\
+        <form method=\"post\" action=\"/admin/api-tokens\">\
+        <div class=\"row\"><label>Application name</label>\
+        <input name=\"name\" required placeholder=\"e.g. billing-app\"></div>\
+        <div class=\"row\"><label>Scopes</label><span>",
+    );
+    for (scope, label) in SCOPES {
+        let checked = if *scope == "graphs:read" {
+            " checked"
+        } else {
+            ""
+        };
+        let _ = write!(
+            body,
+            "<label style=\"display:inline-block;margin-right:14px\">\
+             <input type=\"checkbox\" name=\"scope\" value=\"{scope}\"{checked}> {label} \
+             <code>{scope}</code></label>"
+        );
+    }
+    body.push_str(
+        "</span></div>\
+        <div class=\"row\"><label>ACL</label><select name=\"acl_mode\">\
+        <option value=\"all\">All devices &amp; graphs</option>\
+        <option value=\"devices\">Only these device IDs</option>\
+        <option value=\"graphs\">Only these graph IDs</option>\
+        <option value=\"both\">Device IDs and graph IDs</option></select></div>\
+        <div class=\"row\"><label>Device IDs</label>\
+        <input name=\"device_ids\" placeholder=\"e.g. 12, 45, 78 (see Devices page)\"></div>\
+        <div class=\"row\"><label>Graph IDs</label>\
+        <input name=\"graph_ids\" placeholder=\"e.g. 6114, 6115 (see graph URL)\"></div>\
+        <div class=\"row\"><label>Expiry</label><select name=\"expiry\">\
+        <option value=\"never\">Never</option><option value=\"30\">30 days</option>\
+        <option value=\"90\">90 days</option><option value=\"365\">365 days</option>\
+        <option value=\"custom\">Custom date</option></select> \
+        <input type=\"date\" name=\"expiry_date\"></div>\
+        <div class=\"row\"><label>Rate limit / minute</label>\
+        <input name=\"rate_limit\" type=\"number\" value=\"120\" min=\"10\" max=\"6000\"></div>\
+        <input type=\"submit\" value=\"Create token\"></form></div>",
+    );
+    // Daftar token.
+    body.push_str("<h2>Tokens</h2>");
+    match &state.db {
+        None => body.push_str("<p><b>Database not connected.</b></p>"),
+        Some(db) => {
+            let rows = sqlx::query(
+                "SELECT id, name, token_prefix, scopes, device_ids, graph_ids, \
+                        rate_limit_per_min, \
+                        extract(epoch FROM expires_at)::bigint AS expires_epoch, \
+                        extract(epoch FROM revoked_at)::bigint AS revoked_epoch, \
+                        extract(epoch FROM last_used_at)::bigint AS last_used_epoch, \
+                        created_by_name, \
+                        extract(epoch FROM created_at)::bigint AS created_epoch \
+                 FROM api_tokens ORDER BY id DESC LIMIT 200",
+            )
+            .fetch_all(db)
+            .await
+            .unwrap_or_default();
+            if rows.is_empty() {
+                body.push_str("<p>No API tokens yet.</p>");
+            } else {
+                body.push_str(
+                    "<table class=\"data\"><tr><th>Name</th><th>Prefix</th><th>Scopes</th>\
+                     <th>ACL</th><th>Rate/min</th><th>Created</th><th>By</th>\
+                     <th>Last used</th><th>Expires</th><th>Status</th><th>Actions</th></tr>",
+                );
+                for r in &rows {
+                    let id: i64 = r.get("id");
+                    let revoked: Option<i64> = r.get("revoked_epoch");
+                    let expires: Option<i64> = r.get("expires_epoch");
+                    let status = if revoked.is_some() {
+                        "<span class=\"bad\">revoked</span>"
+                    } else if expires.is_some_and(|e| e <= now_epoch()) {
+                        "<span class=\"bad\">expired</span>"
+                    } else {
+                        "<span class=\"good\">active</span>"
+                    };
+                    let acl = match (
+                        r.get::<Option<Vec<i64>>, _>("device_ids"),
+                        r.get::<Option<Vec<i64>>, _>("graph_ids"),
+                    ) {
+                        (None, None) => "all".to_string(),
+                        (Some(d), None) => format!("devices {d:?}"),
+                        (None, Some(g)) => format!("graphs {g:?}"),
+                        (Some(d), Some(g)) => format!("devices {d:?} + graphs {g:?}"),
+                    };
+                    let actions = if revoked.is_some() {
+                        "-".to_string()
+                    } else {
+                        format!(
+                            "<form method=\"post\" action=\"/admin/api-tokens/{id}/rotate\" \
+                             style=\"display:inline\"><input type=\"submit\" value=\"Rotate\"></form> \
+                             <form method=\"post\" action=\"/admin/api-tokens/{id}/revoke\" \
+                             style=\"display:inline\" onsubmit=\"return confirm('Revoke this token? Applications using it will stop working.')\">\
+                             <input type=\"submit\" value=\"Revoke\"></form>"
+                        )
+                    };
+                    let _ = write!(
+                        body,
+                        "<tr><td>{}</td><td><code>{}…</code></td><td>{}</td><td>{}</td>\
+                         <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+                         <td>{status}</td><td>{actions}</td></tr>",
+                        esc(&r.get::<String, _>("name")),
+                        esc(&r.get::<String, _>("token_prefix")),
+                        esc(&r.get::<Vec<String>, _>("scopes").join(", ")),
+                        esc(&acl),
+                        r.get::<i32, _>("rate_limit_per_min"),
+                        fmt_ts(r.get("created_epoch")),
+                        esc(&r.get::<String, _>("created_by_name")),
+                        fmt_ts(r.get("last_used_epoch")),
+                        expires
+                            .map(|e| fmt_ts(Some(e)))
+                            .unwrap_or_else(|| "never".into()),
+                    );
+                }
+                body.push_str("</table>");
+            }
+        }
+    }
+    // Dokumentasi ringkas di UI.
+    body.push_str(
+        "<div class=\"panel\"><h2 style=\"margin-top:0\">Using the API</h2>\
+         <p>Authenticate every request with the token (either header works):</p>\
+         <pre>curl -H \"Authorization: Bearer bidara_live_...\" http://HOST:8383/api/v1/graphs?q=traffic&amp;per_page=5\n\
+         curl -H \"X-API-Key: bidara_live_...\" \"http://HOST:8383/api/v1/graphs/6114/data?range=24h\"\n\
+         curl -H \"Authorization: Bearer bidara_live_...\" \"http://HOST:8383/api/v1/graphs/6114/data?from=1766000000&amp;to=1766086400&amp;step=300\"\n\
+         curl -H \"Authorization: Bearer bidara_live_...\" http://HOST:8383/api/v1/devices\n\
+         curl -H \"Authorization: Bearer bidara_live_...\" http://HOST:8383/api/v1/status\n\
+         curl -H \"Authorization: Bearer bidara_live_...\" -o graph.png \"http://HOST:8383/api/v1/graphs/6114/export.png?range=24h\"</pre>\
+         <p>Graph data returns <code>timestamps</code> (epoch seconds) plus one \
+         <code>series</code> entry per legend line with <code>values</code> aligned \
+         to the timestamps (<code>null</code> = gap), the graph <code>unit</code> \
+         (e.g. bps), and current/average/maximum per series. Ranges: \
+         <code>1h 6h 24h 7d 30d 1y</code>, or <code>from</code>/<code>to</code>/\
+         <code>step</code> epoch seconds (max 2000 points, auto-downsampled). \
+         Errors are JSON <code>{\"error\":{\"code\":...,\"message\":...}}</code>: \
+         401 missing/invalid/revoked/expired token, 403 scope or ACL, \
+         429 rate limit. Full spec: <a href=\"/api/v1/openapi.json\">/api/v1/openapi.json</a>. \
+         To stop an application, <b>Revoke</b> its token above — it fails \
+         immediately. <b>Rotate</b> issues a new secret for the same token \
+         settings and invalidates the old one.</p></div>",
+    );
+    page("API Access", "console", user_of(user), &body)
+}
+
+pub async fn api_token_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/api-tokens?msg=Database+not+connected").into_response();
+    };
+    let name = form_get(&form, "name").trim().to_string();
+    if name.is_empty() {
+        return Redirect::to("/admin/api-tokens?msg=Application+name+is+required").into_response();
+    }
+    let scopes: Vec<String> = form
+        .iter()
+        .filter(|(k, _)| k == "scope")
+        .map(|(_, v)| v.clone())
+        .filter(|s| SCOPES.iter().any(|(known, _)| known == s))
+        .collect();
+    if scopes.is_empty() {
+        return Redirect::to("/admin/api-tokens?msg=Pick+at+least+one+scope").into_response();
+    }
+    let acl_mode = form_get(&form, "acl_mode");
+    let device_ids = match acl_mode {
+        "devices" | "both" => Some(parse_ids(form_get(&form, "device_ids"))),
+        _ => None,
+    };
+    let graph_ids = match acl_mode {
+        "graphs" | "both" => Some(parse_ids(form_get(&form, "graph_ids"))),
+        _ => None,
+    };
+    if device_ids.as_ref().is_some_and(Vec::is_empty)
+        || graph_ids.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Redirect::to("/admin/api-tokens?msg=ACL+mode+selected+but+no+IDs+given")
+            .into_response();
+    }
+    let expires_sql: Option<String> = match form_get(&form, "expiry") {
+        "30" => Some("now() + interval '30 days'".into()),
+        "90" => Some("now() + interval '90 days'".into()),
+        "365" => Some("now() + interval '365 days'".into()),
+        "custom" => {
+            let d = form_get(&form, "expiry_date").trim();
+            if d.is_empty() {
+                return Redirect::to("/admin/api-tokens?msg=Custom+expiry+date+is+required")
+                    .into_response();
+            }
+            // Tanggal divalidasi formatnya sebelum masuk SQL literal.
+            let ok = d.len() == 10
+                && d.chars().enumerate().all(|(i, c)| {
+                    if i == 4 || i == 7 {
+                        c == '-'
+                    } else {
+                        c.is_ascii_digit()
+                    }
+                });
+            if !ok {
+                return Redirect::to("/admin/api-tokens?msg=Invalid+expiry+date").into_response();
+            }
+            Some(format!("'{d} 23:59:59+07'::timestamptz"))
+        }
+        _ => None,
+    };
+    let rate_limit: i64 = form_get(&form, "rate_limit")
+        .parse()
+        .unwrap_or(120)
+        .clamp(10, 6000);
+    let (prefix, plain) = generate_token();
+    let hash = crate::secrets::sha256_hex(plain.as_bytes());
+    let sql = format!(
+        "INSERT INTO api_tokens (name, token_prefix, token_hash, scopes, \
+         device_ids, graph_ids, rate_limit_per_min, expires_at, \
+         created_by, created_by_name) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,{},$8,$9)",
+        expires_sql.as_deref().unwrap_or("NULL")
+    );
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&name)
+        .bind(&prefix)
+        .bind(&hash)
+        .bind(&scopes)
+        .bind(&device_ids)
+        .bind(&graph_ids)
+        .bind(rate_limit as i32)
+        .bind(user.as_ref().map(|u| u.id))
+        .bind(
+            user.as_ref()
+                .map(|u| u.username.clone())
+                .unwrap_or_default(),
+        )
+        .execute(db)
+        .await;
+    match result {
+        Ok(_) => {
+            auth::audit(
+                db,
+                user.as_ref(),
+                "",
+                "api_token_created",
+                &format!("name={name} prefix={prefix} scopes={}", scopes.join(",")),
+                &client_ip(&headers),
+            )
+            .await;
+            api_tokens_render(&state, &user, None, Some((&name, &plain)))
+                .await
+                .into_response()
+        }
+        Err(e) => Redirect::to(&format!(
+            "/admin/api-tokens?msg={}",
+            urlencoding(&format!("Failed to create token: {e}"))
+        ))
+        .into_response(),
+    }
+}
+
+fn urlencoding(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' => c.to_string(),
+            ' ' => "+".to_string(),
+            _ => format!("%{:02X}", c as u32),
+        })
+        .collect()
+}
+
+pub async fn api_token_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path((id, action)): Path<(i64, String)>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/api-tokens?msg=Database+not+connected").into_response();
+    };
+    match action.as_str() {
+        "revoke" => {
+            let _ = sqlx::query(
+                "UPDATE api_tokens SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL",
+            )
+            .bind(id)
+            .execute(db)
+            .await;
+            auth::audit(
+                db,
+                user.as_ref(),
+                "",
+                "api_token_revoked",
+                &format!("token_id={id}"),
+                &client_ip(&headers),
+            )
+            .await;
+            Redirect::to("/admin/api-tokens?msg=Token+revoked").into_response()
+        }
+        "rotate" => {
+            let name: Option<String> = sqlx::query_scalar(
+                "SELECT name FROM api_tokens WHERE id=$1 AND revoked_at IS NULL",
+            )
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+            let Some(name) = name else {
+                return Redirect::to("/admin/api-tokens?msg=Token+not+found+or+revoked")
+                    .into_response();
+            };
+            let (prefix, plain) = generate_token();
+            let hash = crate::secrets::sha256_hex(plain.as_bytes());
+            let _ = sqlx::query(
+                "UPDATE api_tokens SET token_prefix=$2, token_hash=$3, \
+                 last_used_at=NULL WHERE id=$1",
+            )
+            .bind(id)
+            .bind(&prefix)
+            .bind(&hash)
+            .execute(db)
+            .await;
+            auth::audit(
+                db,
+                user.as_ref(),
+                "",
+                "api_token_rotated",
+                &format!("token_id={id} name={name} prefix={prefix}"),
+                &client_ip(&headers),
+            )
+            .await;
+            api_tokens_render(&state, &user, None, Some((&name, &plain)))
+                .await
+                .into_response()
+        }
+        _ => Redirect::to("/admin/api-tokens").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(device_ids: Option<Vec<i64>>, graph_ids: Option<Vec<i64>>) -> ApiToken {
+        ApiToken {
+            id: 1,
+            name: "uji".into(),
+            scopes: ["graphs:read".to_string()].into_iter().collect(),
+            device_ids,
+            graph_ids,
+            rate_limit_per_min: 120,
+        }
+    }
+
+    #[test]
+    fn token_format_and_hash_only() {
+        let (prefix, plain) = generate_token();
+        assert!(plain.starts_with("bidara_live_"));
+        assert!(plain.starts_with(&prefix));
+        assert_eq!(plain.len(), "bidara_live_".len() + 8 + 1 + 64);
+        assert_ne!(crate::secrets::sha256_hex(plain.as_bytes()), plain);
+    }
+
+    #[test]
+    fn acl_logic() {
+        let all = token(None, None);
+        assert!(all.graph_allowed(9, Some(3)));
+        assert!(all.graph_allowed(9, None));
+        let dev = token(Some(vec![3]), None);
+        assert!(dev.graph_allowed(9, Some(3)));
+        assert!(!dev.graph_allowed(9, Some(4)));
+        assert!(!dev.graph_allowed(9, None));
+        let both = token(Some(vec![3]), Some(vec![9]));
+        assert!(both.graph_allowed(9, Some(3)));
+        assert!(!both.graph_allowed(10, Some(3)));
+        assert!(!both.graph_allowed(9, Some(4)));
+    }
+
+    #[test]
+    fn data_window_downsamples() {
+        let mut p = HashMap::new();
+        p.insert("from".to_string(), "0".to_string());
+        p.insert("to".to_string(), (30 * 86_400).to_string());
+        p.insert("step".to_string(), "60".to_string());
+        let (spec, _) = data_window(&p);
+        assert!(spec.span_secs / spec.bucket_secs <= 2000);
+        let (spec, _) = data_window(&HashMap::new());
+        assert_eq!(spec.name, "24h");
+    }
+
+    #[test]
+    fn parse_ids_tolerant() {
+        assert_eq!(parse_ids("1, 2;3 x"), vec![1, 2, 3]);
+        assert!(parse_ids("").is_empty());
+    }
+}

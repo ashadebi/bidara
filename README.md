@@ -377,6 +377,44 @@ services are configured by environment variables:
   matrix; assign devices/trees to clients so they only see their own
   traffic.
 
+## External API (`/api/v1`)
+
+Other applications can read graph, device and monitor data with a
+per-application API token. An admin creates tokens in
+**Utilities → API Access**: name, read-only scopes (`graphs:read`,
+`devices:read`, `monitor:read`), optional device/graph ACL, expiry,
+and a per-minute rate limit. The token (`bidara_live_...`) is shown
+**once** and stored only as a SHA-256 hash; revoke or rotate it in
+the same menu (revocation is immediate). Authenticate with either
+header:
+
+```bash
+curl -H "Authorization: Bearer bidara_live_..." \
+  "http://HOST:8383/api/v1/graphs?q=traffic&per_page=5"
+curl -H "X-API-Key: bidara_live_..." \
+  "http://HOST:8383/api/v1/graphs/6114/data?range=24h"
+curl -H "Authorization: Bearer bidara_live_..." \
+  "http://HOST:8383/api/v1/graphs/6114/data?from=1766000000&to=1766086400&step=300"
+curl -H "Authorization: Bearer bidara_live_..." http://HOST:8383/api/v1/devices
+curl -H "Authorization: Bearer bidara_live_..." http://HOST:8383/api/v1/status
+curl -H "Authorization: Bearer bidara_live_..." -o graph.png \
+  "http://HOST:8383/api/v1/graphs/6114/export.png?range=24h"
+```
+
+Endpoints: `GET /api/v1/graphs` (search `q`, `device_id`, pagination
+`page`/`per_page` ≤ 100), `GET /api/v1/graphs/{id}` (metadata +
+series legend), `GET /api/v1/graphs/{id}/data` (`range`
+`1h|6h|24h|7d|30d|1y` or `from`/`to`/`step` epoch seconds, max 2000
+points, auto-downsampled via Timescale aggregates; returns
+`timestamps` plus per-series `values` aligned to them, `null` = gap,
+graph `unit`, current/average/maximum), `GET
+/api/v1/graphs/{id}/export.png`, `GET /api/v1/devices`,
+`GET /api/v1/devices/{id}/graphs`, `GET /api/v1/status` (monitor
+summary + down devices). Errors are JSON
+`{"error":{"code":...,"message":...}}`: 401 missing/invalid/revoked/
+expired token, 403 scope or ACL, 404 not found, 429 rate limit.
+OpenAPI spec: `GET /api/v1/openapi.json`.
+
 ## Security notes
 
 - Dependencies are audited with `cargo audit` (RustSec); the vendored

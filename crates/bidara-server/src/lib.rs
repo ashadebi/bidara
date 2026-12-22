@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 pub mod alarm;
+pub mod api;
 pub mod auth;
 pub mod backup;
 pub mod devices;
@@ -350,7 +351,7 @@ pub fn dashboard_html_counts(counts: Option<Counts>, user: Option<&CurrentUser>)
     shell("Console", "console", user, &body)
 }
 
-fn status_label(status: i16, disabled: bool) -> &'static str {
+pub(crate) fn status_label(status: i16, disabled: bool) -> &'static str {
     if disabled {
         "disabled"
     } else {
@@ -688,6 +689,12 @@ async fn auth_middleware(
 ) -> Response {
     let path = req.uri().path().to_owned();
     let method = req.method().as_str().to_owned();
+    // API eksternal /api/v1 memakai token Bearer/X-API-Key sendiri
+    // (diautentikasi di handler api.rs), bukan session cookie.
+    if path.starts_with("/api/v1/") {
+        req.extensions_mut().insert(Option::<CurrentUser>::None);
+        return next.run(req).await;
+    }
     let public = matches!(
         path.as_str(),
         "/login"
@@ -1759,6 +1766,18 @@ pub(crate) async fn fetch_graph_response(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    fetch_graph_response_at(state, user, id, spec, now).await
+}
+
+/// Varian dengan ujung jendela eksplisit (API eksternal from/to).
+pub(crate) async fn fetch_graph_response_at(
+    state: &AppState,
+    user: &Option<CurrentUser>,
+    id: i64,
+    spec: graph::RangeSpec,
+    end_ts: i64,
+) -> Result<graph::GraphResponse, Response> {
+    let now = end_ts;
     let empty = |title: String| graph::build_response(id, title, spec, now, &[], &HashMap::new());
     let Some(db) = &state.db else {
         return Ok(empty(format!("Graph #{id}")));
@@ -1817,32 +1836,49 @@ pub(crate) async fn fetch_graph_response(
         }
     }
     let from = now - spec.span_secs - spec.bucket_secs;
+    // Selalu time_bucket ke bucket_secs yang diminta: aggregate
+    // 5m/1h/1d bisa di-downsample ke step lebih besar (API eksternal),
+    // dan jendela historis dibatasi ts < end+bucket.
     let sql = match spec.source {
         "raw" => {
             "SELECT series_id, \
                     extract(epoch FROM time_bucket(make_interval(secs => $3), ts))::bigint AS bucket, \
                     avg(rate) AS v \
              FROM metric_samples \
-             WHERE series_id = ANY($1) AND ts >= to_timestamp($2) AND rate IS NOT NULL \
+             WHERE series_id = ANY($1) AND ts >= to_timestamp($2) \
+               AND ts < to_timestamp($4) AND rate IS NOT NULL \
              GROUP BY series_id, bucket"
         }
         "metric_5m" => {
-            "SELECT series_id, extract(epoch FROM bucket)::bigint AS bucket, avg_rate AS v \
-             FROM metric_5m WHERE series_id = ANY($1) AND bucket >= to_timestamp($2)"
+            "SELECT series_id, \
+                    extract(epoch FROM time_bucket(make_interval(secs => $3), bucket))::bigint AS bucket, \
+                    avg(avg_rate) AS v \
+             FROM metric_5m WHERE series_id = ANY($1) AND bucket >= to_timestamp($2) \
+               AND bucket < to_timestamp($4) \
+             GROUP BY series_id, bucket"
         }
         "metric_1h" => {
-            "SELECT series_id, extract(epoch FROM bucket)::bigint AS bucket, avg_rate AS v \
-             FROM metric_1h WHERE series_id = ANY($1) AND bucket >= to_timestamp($2)"
+            "SELECT series_id, \
+                    extract(epoch FROM time_bucket(make_interval(secs => $3), bucket))::bigint AS bucket, \
+                    avg(avg_rate) AS v \
+             FROM metric_1h WHERE series_id = ANY($1) AND bucket >= to_timestamp($2) \
+               AND bucket < to_timestamp($4) \
+             GROUP BY series_id, bucket"
         }
         _ => {
-            "SELECT series_id, extract(epoch FROM bucket)::bigint AS bucket, avg_rate AS v \
-             FROM metric_1d WHERE series_id = ANY($1) AND bucket >= to_timestamp($2)"
+            "SELECT series_id, \
+                    extract(epoch FROM time_bucket(make_interval(secs => $3), bucket))::bigint AS bucket, \
+                    avg(avg_rate) AS v \
+             FROM metric_1d WHERE series_id = ANY($1) AND bucket >= to_timestamp($2) \
+               AND bucket < to_timestamp($4) \
+             GROUP BY series_id, bucket"
         }
     };
-    let mut query = sqlx::query(sql).bind(&series_ids).bind(from);
-    if spec.source == "raw" {
-        query = query.bind(spec.bucket_secs as f64);
-    }
+    let query = sqlx::query(sql)
+        .bind(&series_ids)
+        .bind(from)
+        .bind(spec.bucket_secs as f64)
+        .bind(now + spec.bucket_secs);
     let rows = query.fetch_all(db).await.unwrap_or_default();
     let mut values: HashMap<i64, HashMap<i64, f64>> = HashMap::new();
     for r in rows {
@@ -4169,20 +4205,53 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/propagation", get(propagation::propagation_page))
         .route("/api/propagation/check", get(propagation::check_api))
         .route("/api/propagation/asn/{asn}", get(propagation::asn_api))
-        .route("/api/propagation/traceroute", axum::routing::post(propagation::traceroute_api))
+        .route(
+            "/api/propagation/traceroute",
+            axum::routing::post(propagation::traceroute_api),
+        )
         .route("/ipam", get(ipam::ipam_page))
         .route("/ipam/prefixes", axum::routing::post(ipam::prefix_create))
-        .route("/ipam/prefixes/{id}/edit", axum::routing::post(ipam::prefix_edit))
-        .route("/ipam/prefixes/{id}/delete", axum::routing::post(ipam::prefix_delete))
-        .route("/ipam/prefixes/{id}/split", axum::routing::post(ipam::prefix_split))
-        .route("/ipam/prefixes/{id}/allocate-subnet", axum::routing::post(ipam::allocate_subnet))
-        .route("/ipam/prefixes/{id}/allocate-ip", axum::routing::post(ipam::allocate_ip))
-        .route("/ipam/prefixes/{id}/revoke", axum::routing::post(ipam::prefix_revoke))
-        .route("/ipam/prefixes/{id}/join", axum::routing::post(ipam::prefix_join))
-        .route("/ipam/addresses/{id}/revoke", axum::routing::post(ipam::address_revoke))
+        .route(
+            "/ipam/prefixes/{id}/edit",
+            axum::routing::post(ipam::prefix_edit),
+        )
+        .route(
+            "/ipam/prefixes/{id}/delete",
+            axum::routing::post(ipam::prefix_delete),
+        )
+        .route(
+            "/ipam/prefixes/{id}/split",
+            axum::routing::post(ipam::prefix_split),
+        )
+        .route(
+            "/ipam/prefixes/{id}/allocate-subnet",
+            axum::routing::post(ipam::allocate_subnet),
+        )
+        .route(
+            "/ipam/prefixes/{id}/allocate-ip",
+            axum::routing::post(ipam::allocate_ip),
+        )
+        .route(
+            "/ipam/prefixes/{id}/revoke",
+            axum::routing::post(ipam::prefix_revoke),
+        )
+        .route(
+            "/ipam/prefixes/{id}/join",
+            axum::routing::post(ipam::prefix_join),
+        )
+        .route(
+            "/ipam/addresses/{id}/revoke",
+            axum::routing::post(ipam::address_revoke),
+        )
         .route("/ipam/vlans", axum::routing::post(ipam::vlan_create))
-        .route("/ipam/vlans/{id}/edit", axum::routing::post(ipam::vlan_edit))
-        .route("/ipam/vlans/{id}/delete", axum::routing::post(ipam::vlan_delete))
+        .route(
+            "/ipam/vlans/{id}/edit",
+            axum::routing::post(ipam::vlan_edit),
+        )
+        .route(
+            "/ipam/vlans/{id}/delete",
+            axum::routing::post(ipam::vlan_delete),
+        )
         .route("/api/ipam/prefixes", get(ipam::prefixes_api))
         .route("/api/poller/status", get(poller_status_api))
         .route("/api/menu", get(menu_api))
@@ -4352,6 +4421,22 @@ pub fn router_with_state(state: AppState) -> Router {
             "/admin/users/{id}/{kind}",
             axum::routing::post(user_acl_or_permissions),
         )
+        .route(
+            "/admin/api-tokens",
+            get(api::api_tokens_page).post(api::api_token_create),
+        )
+        .route(
+            "/admin/api-tokens/{id}/{action}",
+            axum::routing::post(api::api_token_action),
+        )
+        .route("/api/v1/openapi.json", get(api::v1_openapi))
+        .route("/api/v1/graphs", get(api::v1_graphs))
+        .route("/api/v1/graphs/{id}", get(api::v1_graph))
+        .route("/api/v1/graphs/{id}/data", get(api::v1_graph_data))
+        .route("/api/v1/graphs/{id}/export.png", get(api::v1_graph_png))
+        .route("/api/v1/devices", get(api::v1_devices))
+        .route("/api/v1/devices/{id}/graphs", get(api::v1_device_graphs))
+        .route("/api/v1/status", get(api::v1_status))
         .route("/health", get(health))
         .route("/api/auth/state", get(auth_state))
         .route("/assets/logo.png", get(logo))
@@ -4460,7 +4545,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 16);
+        assert_eq!(h.migrations, 17);
     }
 
     #[test]
