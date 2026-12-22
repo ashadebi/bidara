@@ -2655,6 +2655,50 @@ async fn cleanup_page(
     .await
 }
 
+async fn spike_settings_section(state: &AppState, user: &Option<CurrentUser>, saved: bool) -> String {
+    let (mut enabled, mut max_gbps, mut mult) = (true, 400.0f64, 1.5f64);
+    if let Some(db) = &state.db {
+        if let Ok(rows) = sqlx::query("SELECT name, value FROM settings WHERE name LIKE 'spike_killer_%'").fetch_all(db).await {
+            for r in rows {
+                let (n, v): (String, String) = (r.get("name"), r.get("value"));
+                match n.as_str() {
+                    "spike_killer_enabled" => enabled = v != "0",
+                    "spike_killer_max_bps" => if let Ok(x) = v.parse::<f64>() { max_gbps = x / 1e9; },
+                    "spike_killer_speed_multiplier" => if let Ok(x) = v.parse::<f64>() { mult = x; },
+                    _ => {}
+                }
+            }
+        }
+    }
+    let can = user.as_ref().is_some_and(|u| u.can("settings.edit"));
+    format!("<h2 id=\"spike\">Spike Killer</h2>{}<p>Impossible counter rates (wrap/reset/reboot spikes) are dropped by the poller; the raw counter is kept for the next cycle.</p><form method=\"post\" action=\"/admin/settings/spike\"><label><input type=\"checkbox\" name=\"enabled\" value=\"1\"{} {}> Enabled</label><label>Max rate (Gbps) <input name=\"max_gbps\" type=\"number\" step=\"any\" min=\"1\" value=\"{max_gbps}\" {}></label><label>Interface speed multiplier <input name=\"multiplier\" type=\"number\" step=\"any\" min=\"1\" value=\"{mult}\" {}></label>{}</form>",
+        if saved { "<div class=\"notice\">Spike Killer settings saved.</div>" } else { "" },
+        if enabled { " checked" } else { "" }, if can { "" } else { "disabled" },
+        if can { "" } else { "disabled" }, if can { "" } else { "disabled" },
+        if can { "<button type=\"submit\">Save</button>" } else { "<span>settings.edit permission required</span>" })
+}
+
+async fn spike_settings_save(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    axum::Form(form): axum::Form<HashMap<String, String>>,
+) -> Response {
+    if !user.as_ref().is_some_and(|u| u.can("settings.edit")) {
+        return (StatusCode::FORBIDDEN, "settings.edit required").into_response();
+    }
+    let Some(db) = &state.db else { return (StatusCode::SERVICE_UNAVAILABLE, "no db").into_response(); };
+    let enabled = if form.contains_key("enabled") { "1" } else { "0" };
+    let max_bps = form.get("max_gbps").and_then(|v| v.parse::<f64>().ok()).filter(|x| *x >= 1.0).unwrap_or(400.0) * 1e9;
+    let mult = form.get("multiplier").and_then(|v| v.parse::<f64>().ok()).filter(|x| *x >= 1.0).unwrap_or(1.5);
+    for (n, v) in [("spike_killer_enabled", enabled.to_string()), ("spike_killer_max_bps", max_bps.to_string()), ("spike_killer_speed_multiplier", mult.to_string())] {
+        let _ = sqlx::query("INSERT INTO settings(name,value) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value").bind(n).bind(&v).execute(db).await;
+    }
+    let _ = sqlx::query("INSERT INTO audit_log(user_id,username,action,detail) VALUES($1,$2,'spike_killer_settings',$3)")
+        .bind(user.as_ref().map(|u| u.id)).bind(user.as_ref().map(|u| u.username.clone()).unwrap_or_default())
+        .bind(format!("enabled={enabled} max_bps={max_bps} multiplier={mult}")).execute(db).await;
+    Redirect::to("/admin/settings?spike_saved=1#spike").into_response()
+}
+
 async fn settings_page(
     State(state): State<AppState>,
     Extension(user): Extension<Option<CurrentUser>>,
@@ -2667,7 +2711,7 @@ async fn settings_page(
         <a href=\"/admin/settings\">Authentication</a><a href=\"/admin/settings\">Mail/DNS</a>\
         <a href=\"/admin/settings\">Misc</a><a href=\"/admin/settings\">MikroTik</a>\
         <a href=\"/admin/settings\">GPS Map</a>\
-        <a href=\"/admin/settings#alarm\">Alarm Sound</a>\
+        <a href=\"/admin/settings#spike\">Spike Killer</a><a href=\"/admin/settings#alarm\">Alarm Sound</a>\
         <a href=\"/admin/telegram\">Telegram</a></div>";
     let alarm_prefs = alarm::load_prefs(state.db.as_ref(), user.as_ref()).await;
     let alarm_section = alarm::settings_section_html(
@@ -2675,6 +2719,7 @@ async fn settings_page(
         user.as_ref().is_some_and(|u| u.can("settings.edit")),
         params.contains_key("alarm_saved"),
     );
+    let spike_section = spike_settings_section(&state, &user, params.contains_key("spike_saved")).await;
     let mut html = table_page(
         &state,
         &user,
@@ -2693,7 +2738,7 @@ async fn settings_page(
     .await;
     html.0 = html.0.replace(
         "<h1>Settings</h1>",
-        &format!("<h1>Settings</h1>{tabs}{alarm_section}<h2>Imported Cacti Settings</h2>"),
+        &format!("<h1>Settings</h1>{tabs}{spike_section}{alarm_section}<h2>Imported Cacti Settings</h2>"),
     );
     html
 }
@@ -2739,6 +2784,7 @@ async fn plugins_page(
         ("superlinks", "native: Topologi tab"),
         ("usertrack", "native: audit log"),
         ("rrdclean", "native: Data Cleanup dry-run"),
+        ("spikekill", "native: Spike Killer in Settings"),
     ];
     let mut body = String::from(
         "<div class=\"notice\"><b>Plugin source discrepancy (unresolved):</b> \
@@ -4887,6 +4933,7 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/admin/import", get(import_page))
         .route("/admin/export", get(export_page))
         .route("/admin/settings", get(settings_page))
+        .route("/admin/settings/spike", axum::routing::post(spike_settings_save))
         .route(
             "/admin/settings/alarm",
             axum::routing::post(alarm::alarm_settings_save),

@@ -1009,6 +1009,8 @@ pub async fn run_cycle(
     let mut st_error: Vec<Option<String>> = Vec::new();
     let mut st_value: Vec<Option<f64>> = Vec::new();
 
+    let spike_cfg = load_spike_cfg(pool).await;
+    let mut spikes_dropped: i64 = 0;
     for outcome in &outcomes {
         stats.items_total += 1;
         let (status, error_text) = match &outcome.error {
@@ -1045,7 +1047,11 @@ pub async fn run_cycle(
         st_error.push(error_text);
         st_value.push(outcome.first_value);
         for sample in &outcome.samples {
-            let computed = compute_rate(sample, prev.get(&sample.series_id).copied(), cycle_ts);
+            let computed = compute_rate_cfg(sample, prev.get(&sample.series_id).copied(), cycle_ts, &spike_cfg);
+            if computed.is_none() && sample.ds_type != "gauge" && prev.contains_key(&sample.series_id) {
+                // Kandidat spike/min-max/heartbeat; hitung kasar untuk log.
+                spikes_dropped += 1;
+            }
             s_ids.push(sample.series_id);
             s_raw.push(sample.raw);
             s_rate.push(computed);
@@ -1096,6 +1102,8 @@ pub async fn run_cycle(
         "per_device": cfg.per_device,
         "snmp_timeout_ms": cfg.snmp_timeout_ms,
         "snmp_retries": cfg.snmp_retries,
+        "spike_killer_enabled": spike_cfg.enabled,
+        "spike_rates_dropped": spikes_dropped,
     });
     sqlx::query(
         "UPDATE poller_runs SET finished_at = now(), duration_ms = $2, \
@@ -1114,6 +1122,42 @@ pub async fn run_cycle(
     .execute(pool)
     .await?;
     Ok(stats)
+}
+
+#[derive(Debug, Clone)]
+pub struct SpikeCfg { pub enabled: bool, pub max_bps: f64, pub speed_multiplier: f64 }
+impl Default for SpikeCfg { fn default() -> Self { Self { enabled: true, max_bps: 400e9, speed_multiplier: 1.5 } } }
+
+async fn load_spike_cfg(pool: &PgPool) -> SpikeCfg {
+    let mut cfg = SpikeCfg::default();
+    if let Ok(rows) = sqlx::query("SELECT name, value FROM settings WHERE name LIKE 'spike_killer_%'").fetch_all(pool).await {
+        for r in rows {
+            let (n, v): (String, String) = (r.get("name"), r.get("value"));
+            match n.as_str() {
+                "spike_killer_enabled" => cfg.enabled = v != "0" && !v.eq_ignore_ascii_case("false"),
+                "spike_killer_max_bps" => if let Ok(x) = v.parse::<f64>() { if x > 0.0 { cfg.max_bps = x; } },
+                "spike_killer_speed_multiplier" => if let Ok(x) = v.parse::<f64>() { if x > 0.0 { cfg.speed_multiplier = x; } },
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+/// Spike Killer: rate counter mustahil dibuang (raw tetap disimpan).
+/// Batas: max_bps absolut (rate byte/s * 8) dan, bila max_value series
+/// diketahui (kecepatan interface), speed_multiplier x max_value.
+fn spike_kill(sample: &SampleOut, value: f64, cfg: &SpikeCfg) -> bool {
+    if !cfg.enabled || sample.ds_type == "gauge" { return false; }
+    if value < 0.0 { return true; }
+    if value * 8.0 > cfg.max_bps { return true; }
+    if let Some(max) = sample.max_value { if max > 0.0 && value > max * cfg.speed_multiplier { return true; } }
+    false
+}
+
+fn compute_rate_cfg(sample: &SampleOut, prev: Option<(i64, f64)>, cycle_ts: i64, cfg: &SpikeCfg) -> Option<f64> {
+    let v = compute_rate(sample, prev, cycle_ts)?;
+    if spike_kill(sample, v, cfg) { None } else { Some(v) }
 }
 
 fn compute_rate(sample: &SampleOut, prev: Option<(i64, f64)>, cycle_ts: i64) -> Option<f64> {
@@ -1277,5 +1321,22 @@ mod tests {
             }
         };
         assert_eq!(compute_rate(&gauge, None, 60), None);
+    }
+
+    #[test]
+    fn spike_killer_cases() {
+        let cfg = SpikeCfg::default();
+        let mk = |raw: f64, max: Option<f64>| SampleOut { series_id: 1, raw, wrap_bits: 64, ds_type: "counter".into(), min_value: Some(0.0), max_value: max, heartbeat_secs: 120 };
+        // Normal 10 Gbps = 1.25 GB/s selama 60 dtk lolos.
+        assert!(compute_rate_cfg(&mk(75e9, None), Some((0, 0.0)), 60, &cfg).is_some());
+        // Spike mustahil >400 Gbps dibuang.
+        assert_eq!(compute_rate_cfg(&mk(1e16, None), Some((0, 0.0)), 60, &cfg), None);
+        // Reboot: counter turun, wrap 64-bit menghasilkan rate raksasa -> dibuang.
+        assert_eq!(compute_rate_cfg(&mk(1000.0, None), Some((0, 5e12)), 60, &cfg), None);
+        // Di atas kecepatan interface (max 125 MB/s = 1 Gbps, x1.5) dibuang.
+        assert_eq!(compute_rate_cfg(&mk(60e9, Some(125e6)), Some((0, 0.0)), 60, &cfg), None);
+        // Disabled: lolos.
+        let off = SpikeCfg { enabled: false, ..SpikeCfg::default() };
+        assert!(compute_rate_cfg(&mk(1e16, None), Some((0, 0.0)), 60, &off).is_some());
     }
 }
