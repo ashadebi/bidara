@@ -202,6 +202,7 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         "/api/poller/status" => "poller.view",
         "/api/menu" => "console.view",
         "/admin/graphs" => "graph_management.view",
+        "/admin/graphs/bulk" => "graph_management.delete",
         "/admin/trees" => {
             if post {
                 "graph_trees.edit"

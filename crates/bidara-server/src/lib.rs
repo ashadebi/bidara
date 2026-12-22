@@ -2191,26 +2191,367 @@ async fn graph_management_page(
     Extension(user): Extension<Option<CurrentUser>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
-    table_page(
-        &state,
-        &user,
-        "Graph Management",
-        "console",
-        "Graphs stored in PostgreSQL, rendered with uPlot from TimescaleDB \
+    let q = params.get("q").map_or("", String::as_str).trim().to_owned();
+    let can_delete = user
+        .as_ref()
+        .is_some_and(|u| u.can("graph_management.delete"));
+    let mut body = format!(
+        "<form method=\"get\" action=\"/admin/graphs\" class=\"filterbar\"><label>Search \
+         <input name=\"q\" value=\"{}\"></label><input type=\"submit\" value=\"Go\"> \
+         <a class=\"btn-clear\" href=\"/admin/graphs\">Clear</a></form>\
+         <p>Graphs stored in PostgreSQL, rendered with uPlot from TimescaleDB \
          (no RRD). <a href=\"/admin/aggregate\">Aggregate graphs</a> are native; \
-         the aggregate builder comes in stage 4.",
-        &["Graph Title", "ID", "Template Name", "Host Description"],
-        "SELECT g.title, g.id, COALESCE(gt.name,'') AS tpl, \
-                COALESCE(d.description,'') AS dev \
-         FROM graphs g LEFT JOIN graph_templates gt ON gt.id=g.graph_template_id \
-         LEFT JOIN devices d ON d.id=g.device_id \
-         WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
-         ORDER BY g.id LIMIT 200",
-        true,
-        "/admin/graphs",
-        params.get("q").map_or("", String::as_str),
+         the aggregate builder comes in stage 4.</p>",
+        esc(&q)
+    );
+    if let Some(msg) = params.get("msg") {
+        let _ = write!(body, "<div class=\"notice\">{}</div>", esc(msg));
+    }
+    match &state.db {
+        None => body.push_str("<p><b>Database not connected.</b></p>"),
+        Some(db) => {
+            let sql = "SELECT g.title, g.id, COALESCE(gt.name,'') AS tpl, \
+                       COALESCE(d.description,'') AS dev \
+                       FROM graphs g LEFT JOIN graph_templates gt ON gt.id=g.graph_template_id \
+                       LEFT JOIN devices d ON d.id=g.device_id \
+                       WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+                       ORDER BY g.id LIMIT 200";
+            let acl = acl_of(&user);
+            let recs = sqlx::query(sqlx::AssertSqlSafe(table_search_sql(sql, true, &q)))
+                .bind(&acl)
+                .bind(search_pattern(&q))
+                .fetch_all(db)
+                .await
+                .unwrap_or_default();
+            body.push_str("<form method=\"post\" action=\"/admin/graphs/bulk\">");
+            let _ = write!(body, "<input type=\"hidden\" name=\"q\" value=\"{}\">", esc(&q));
+            body.push_str(
+                "<table class=\"data\"><tr><th>Graph Title **</th><th>ID **</th>\
+                 <th>Template Name **</th><th>Host Description **</th><th></th></tr>",
+            );
+            for r in &recs {
+                let id: i64 = r.try_get("id").unwrap_or_default();
+                let _ = write!(
+                    body,
+                    "<tr><td>{}</td><td>{id}</td><td>{}</td><td>{}</td>\
+                     <td><input type=\"checkbox\" name=\"graph\" value=\"{id}\"{}></td></tr>",
+                    esc(&r.try_get::<String, _>("title").unwrap_or_default()),
+                    esc(&r.try_get::<String, _>("tpl").unwrap_or_default()),
+                    esc(&r.try_get::<String, _>("dev").unwrap_or_default()),
+                    if can_delete { "" } else { " disabled" }
+                );
+            }
+            body.push_str("</table>");
+            let _ = write!(
+                body,
+                "<div class=\"pagination\">{} rows{}</div>\
+                 <div class=\"bulkbar\">Choose an action: \
+                 <select name=\"action\"><option value=\"delete\">Delete</option></select> \
+                 <input type=\"submit\" value=\"Go\"{}> \
+                 {} &nbsp; Select All \
+                 <input type=\"checkbox\" id=\"graph-select-all\"{}></div></form>\
+                 <script>(function(){{var a=document.getElementById('graph-select-all');\
+                 if(a){{a.addEventListener('change',function(){{\
+                 document.querySelectorAll('input[name=\"graph\"]').forEach(function(c){{c.checked=a.checked;}});\
+                 }});}}}})();</script>",
+                recs.len(),
+                if q.is_empty() {
+                    String::new()
+                } else {
+                    format!(" matching search \"{}\"", esc(&q))
+                },
+                if can_delete { "" } else { " disabled" },
+                if can_delete {
+                    "(bulk action for checked graphs)"
+                } else {
+                    "(no graph_management.delete permission)"
+                },
+                if can_delete { "" } else { " disabled" }
+            );
+        }
+    }
+    page("Graph Management", "console", user_of(&user), &body)
+}
+
+/// Parse body form bulk graph: action, q, confirmed, graph=<id> berulang.
+/// Nilai q di-urldecode sederhana (+ dan %XX) supaya search dipertahankan.
+fn parse_graph_bulk(body: &str) -> (String, String, bool, Vec<i64>) {
+    fn decode(v: &str) -> String {
+        let bytes = v.replace('+', " ").into_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(n) = u8::from_str_radix(
+                    std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
+                    16,
+                ) {
+                    out.push(n);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    let (mut action, mut q, mut confirmed) = (String::new(), String::new(), false);
+    let mut ids: Vec<i64> = Vec::new();
+    for pair in body.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "action" => action = decode(v),
+            "q" => q = decode(v),
+            "confirmed" => confirmed = v == "1",
+            "graph" => {
+                if let Ok(id) = v.parse::<i64>() {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (action, q, confirmed, ids)
+}
+
+fn graphs_redirect(q: &str, msg: &str) -> Response {
+    let mut url = format!("/admin/graphs?msg={}", urlencode(msg));
+    if !q.is_empty() {
+        let _ = write!(url, "&q={}", urlencode(q));
+    }
+    Redirect::to(&url).into_response()
+}
+
+/// Hapus graph terpilih (sudah difilter ACL) dalam satu transaksi:
+/// tree item, graph item, graph; series yang jadi orphan (tidak dipakai
+/// graph lain) ikut dihapus beserta sampelnya, lalu data source/poller
+/// item yang tidak lagi punya series. Series/data source yang masih
+/// dipakai graph lain dipertahankan.
+async fn delete_graphs(
+    db: &PgPool,
+    ids: &[i64],
+    acl: &Option<Vec<i64>>,
+) -> Result<(Vec<(i64, String)>, i64, i64), String> {
+    let mut tx = db.begin().await.map_err(|e| e.to_string())?;
+    let rows = sqlx::query(
+        "SELECT id, title FROM graphs \
+         WHERE id=ANY($1) AND ($2::bigint[] IS NULL OR device_id=ANY($2)) \
+         ORDER BY id FOR UPDATE",
     )
+    .bind(ids)
+    .bind(acl)
+    .fetch_all(&mut *tx)
     .await
+    .map_err(|e| e.to_string())?;
+    let deleted: Vec<(i64, String)> = rows
+        .iter()
+        .map(|r| (r.get("id"), r.get("title")))
+        .collect();
+    if deleted.is_empty() {
+        return Ok((deleted, 0, 0));
+    }
+    let del_ids: Vec<i64> = deleted.iter().map(|(id, _)| *id).collect();
+    // Series kandidat orphan = series yang dipakai graph terpilih.
+    let cand_series: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT series_id FROM graph_items \
+         WHERE graph_id=ANY($1) AND series_id IS NOT NULL",
+    )
+    .bind(&del_ids)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    for sql in [
+        "DELETE FROM graph_tree_items WHERE graph_id=ANY($1)",
+        "UPDATE topology_link_graphs SET graph_a_id=NULL WHERE graph_a_id=ANY($1)",
+        "UPDATE topology_link_graphs SET graph_b_id=NULL WHERE graph_b_id=ANY($1)",
+        "DELETE FROM graph_items WHERE graph_id=ANY($1)",
+        "DELETE FROM graphs WHERE id=ANY($1)",
+    ] {
+        sqlx::query(sql)
+            .bind(&del_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    // Orphan: kandidat yang sesudah penghapusan tidak dipakai graph mana pun.
+    let orphan_series: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM series WHERE id=ANY($1) AND NOT EXISTS \
+         (SELECT 1 FROM graph_items gi WHERE gi.series_id=series.id)",
+    )
+    .bind(&cand_series)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut orphan_ds: Vec<i64> = Vec::new();
+    if !orphan_series.is_empty() {
+        orphan_ds = sqlx::query_scalar(
+            "SELECT DISTINCT data_source_id FROM series \
+             WHERE id=ANY($1) AND data_source_id IS NOT NULL",
+        )
+        .bind(&orphan_series)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM metric_samples WHERE series_id=ANY($1)")
+            .bind(&orphan_series)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM series WHERE id=ANY($1)")
+            .bind(&orphan_series)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let mut ds_deleted = 0i64;
+    if !orphan_ds.is_empty() {
+        // Data source hanya dibersihkan bila tidak ada series tersisa.
+        let dead_ds: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM data_sources WHERE id=ANY($1) AND NOT EXISTS \
+             (SELECT 1 FROM series s WHERE s.data_source_id=data_sources.id)",
+        )
+        .bind(&orphan_ds)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if !dead_ds.is_empty() {
+            sqlx::query(
+                "DELETE FROM poller_items WHERE data_source_id=ANY($1) \
+                 OR legacy_data_source_id IN \
+                 (SELECT legacy_id FROM data_sources WHERE id=ANY($1) AND legacy_id IS NOT NULL)",
+            )
+            .bind(&dead_ds)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            ds_deleted = sqlx::query("DELETE FROM data_sources WHERE id=ANY($1)")
+                .bind(&dead_ds)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?
+                .rows_affected() as i64;
+        }
+    }
+    let series_deleted = orphan_series.len() as i64;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok((deleted, series_deleted, ds_deleted))
+}
+
+async fn graph_bulk_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    body: String,
+) -> Response {
+    let (action, q, confirmed, ids) = parse_graph_bulk(&body);
+    let Some(db) = &state.db else {
+        return graphs_redirect(&q, "Database not connected");
+    };
+    if !user
+        .as_ref()
+        .is_some_and(|u| u.can("graph_management.delete"))
+    {
+        return (StatusCode::FORBIDDEN, "graph_management.delete required").into_response();
+    }
+    if action != "delete" {
+        return graphs_redirect(&q, "Unknown bulk action");
+    }
+    if ids.is_empty() {
+        return graphs_redirect(&q, "No graphs selected");
+    }
+    let acl = acl_of(&user);
+    if !confirmed {
+        // Halaman konfirmasi: jumlah + judul graph yang akan dihapus.
+        let rows = sqlx::query(
+            "SELECT id, title FROM graphs \
+             WHERE id=ANY($1) AND ($2::bigint[] IS NULL OR device_id=ANY($2)) ORDER BY id",
+        )
+        .bind(&ids)
+        .bind(&acl)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+        if rows.is_empty() {
+            return graphs_redirect(&q, "No accessible graphs selected");
+        }
+        let mut body_html = format!(
+            "<div class=\"error\">Delete {} graph(s)?</div><ul>",
+            rows.len()
+        );
+        for r in &rows {
+            let _ = write!(
+                body_html,
+                "<li>{} (ID {})</li>",
+                esc(&r.get::<String, _>("title")),
+                r.get::<i64, _>("id")
+            );
+        }
+        body_html.push_str(
+            "</ul><p>Graph items and graph-tree entries are removed. Data sources, \
+             series and poller items that become orphaned (not used by any other \
+             graph) are cleaned up with their samples; shared ones are kept. \
+             This cannot be undone.</p>\
+             <form method=\"post\" action=\"/admin/graphs/bulk\">\
+             <input type=\"hidden\" name=\"action\" value=\"delete\">\
+             <input type=\"hidden\" name=\"confirmed\" value=\"1\">",
+        );
+        let _ = write!(
+            body_html,
+            "<input type=\"hidden\" name=\"q\" value=\"{}\">",
+            esc(&q)
+        );
+        for r in &rows {
+            let _ = write!(
+                body_html,
+                "<input type=\"hidden\" name=\"graph\" value=\"{}\">",
+                r.get::<i64, _>("id")
+            );
+        }
+        body_html.push_str(
+            "<input type=\"submit\" value=\"Delete graphs\"> \
+             <a href=\"/admin/graphs\">Cancel</a></form>",
+        );
+        return page("Graph Management (Delete)", "console", user_of(&user), &body_html)
+            .into_response();
+    }
+    match delete_graphs(db, &ids, &acl).await {
+        Ok((deleted, series_deleted, ds_deleted)) => {
+            let titles: Vec<String> = deleted
+                .iter()
+                .map(|(id, t)| format!("{id}:{t}"))
+                .collect();
+            auth::audit(
+                db,
+                user.as_ref(),
+                "",
+                "graph_bulk_delete",
+                &format!(
+                    "{} graphs deleted ({} orphan series, {} orphan data sources): {}",
+                    deleted.len(),
+                    series_deleted,
+                    ds_deleted,
+                    titles.join(", ")
+                ),
+                &client_ip(&headers),
+            )
+            .await;
+            graphs_redirect(
+                &q,
+                &format!(
+                    "{} graphs deleted ({} orphan series, {} orphan data sources cleaned)",
+                    deleted.len(),
+                    series_deleted,
+                    ds_deleted
+                ),
+            )
+        }
+        Err(e) => graphs_redirect(&q, &format!("Delete failed: {e}")),
+    }
 }
 
 async fn aggregate_page(
@@ -4371,6 +4712,7 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/api/poller/status", get(poller_status_api))
         .route("/api/menu", get(menu_api))
         .route("/admin/graphs", get(graph_management_page))
+        .route("/admin/graphs/bulk", axum::routing::post(graph_bulk_submit))
         .route(
             "/admin/trees",
             get(trees::trees_page).post(trees::tree_create),
@@ -4643,6 +4985,132 @@ mod tests {
             "x",
         );
         assert!(no_acl.contains("ILIKE $1"), "{no_acl}");
+    }
+
+    #[test]
+    fn graph_bulk_parse_ids_action_q() {
+        let (action, q, confirmed, ids) =
+            parse_graph_bulk("action=delete&q=SUGIANTO+10.90.1.3&graph=51&graph=199&graph=51&graph=x");
+        assert_eq!(action, "delete");
+        assert_eq!(q, "SUGIANTO 10.90.1.3");
+        assert!(!confirmed);
+        assert_eq!(ids, vec![51, 199]);
+        let (_, _, confirmed, _) = parse_graph_bulk("confirmed=1&graph=1");
+        assert!(confirmed);
+    }
+
+
+    /// Integration: bulk delete membersihkan orphan, mempertahankan shared.
+    /// Jalan manual: DATABASE_URL=... cargo test graph_bulk_delete_orphan -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn graph_bulk_delete_orphan_vs_shared() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let db = PgPool::connect(&url).await.unwrap();
+        let tag = format!("bulkdel-test-{}", std::process::id());
+        let ds: i64 = sqlx::query_scalar(
+            "INSERT INTO data_sources (name, name_cache) VALUES ($1,$1) RETURNING id",
+        )
+        .bind(&tag)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let mk_series = |name: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "INSERT INTO series (name, ds_type, data_source_id) \
+                     VALUES ($1,'gauge',$2) RETURNING id",
+                )
+                .bind(name)
+                .bind(ds)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+            }
+        };
+        let orphan = mk_series("orphan").await;
+        let shared = mk_series("shared").await;
+        sqlx::query(
+            "INSERT INTO poller_items (legacy_data_source_id, data_source_id, action, rrd_name) \
+             VALUES ($1,$2,0,'orphan')",
+        )
+        .bind(-ds)
+        .bind(ds)
+        .execute(&db)
+        .await
+        .unwrap();
+        let mk_graph = |title: String| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "INSERT INTO graphs (title) VALUES ($1) RETURNING id",
+                )
+                .bind(title)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+            }
+        };
+        let ga = mk_graph(format!("{tag}-A")).await;
+        let gb = mk_graph(format!("{tag}-B")).await;
+        for (g, ser) in [(ga, orphan), (ga, shared), (gb, shared)] {
+            sqlx::query(
+                "INSERT INTO graph_items (graph_id, series_id, item_type) VALUES ($1,$2,7)",
+            )
+            .bind(g)
+            .bind(ser)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO metric_samples (series_id, ts, raw_value) VALUES ($1, now(), 1)")
+            .bind(orphan)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let (deleted, series_deleted, ds_deleted) =
+            delete_graphs(&db, &[ga], &None).await.unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(series_deleted, 1, "only orphan series cleaned");
+        assert_eq!(ds_deleted, 0, "shared data source kept");
+        let count = |sql: &'static str, id: i64| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .bind(id)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(count("SELECT count(*) FROM graphs WHERE id=$1", ga).await, 0);
+        assert_eq!(count("SELECT count(*) FROM graphs WHERE id=$1", gb).await, 1);
+        assert_eq!(count("SELECT count(*) FROM series WHERE id=$1", orphan).await, 0);
+        assert_eq!(count("SELECT count(*) FROM series WHERE id=$1", shared).await, 1);
+        assert_eq!(
+            count("SELECT count(*) FROM metric_samples WHERE series_id=$1", orphan).await,
+            0
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM data_sources WHERE id=$1", ds).await,
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM poller_items WHERE data_source_id=$1", ds).await,
+            1
+        );
+        // Cleanup fixture B + shared.
+        let (deleted, series_deleted, ds_deleted) =
+            delete_graphs(&db, &[gb], &None).await.unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(series_deleted, 1);
+        assert_eq!(ds_deleted, 1, "now-orphan data source cleaned");
+        assert_eq!(
+            count("SELECT count(*) FROM poller_items WHERE data_source_id=$1", ds).await,
+            0
+        );
     }
 
     #[test]
