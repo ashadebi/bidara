@@ -644,6 +644,143 @@ pub async fn v1_device_graphs(
     graphs_list(&db, &token, &p).await
 }
 
+/// Semua graph satu device sudah ter-export sebagai satu PNG
+/// contact-sheet (grid). Scope graphs:read; ACL persis device graphs.
+pub async fn v1_device_graphs_export(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let (db, token) = match authenticate(&state, &headers, "graphs:read").await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !token.device_allowed(Some(device_id)) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "out_of_scope",
+            "device is outside this token's ACL",
+        );
+    }
+    let device = sqlx::query("SELECT description FROM devices WHERE id=$1")
+        .bind(device_id)
+        .fetch_optional(&db)
+        .await
+        .ok()
+        .flatten();
+    let Some(device) = device else {
+        return err(
+            StatusCode::NOT_FOUND,
+            "device_not_found",
+            "device does not exist",
+        );
+    };
+    let description: String = device.get("description");
+    let limit_param: Option<i64> = params.get("limit").and_then(|v| v.parse().ok());
+    let limit = limit_param.unwrap_or(100).clamp(1, 100);
+    // Graph device yang terlihat token (ACL graph dihormati).
+    let rows = sqlx::query(
+        "SELECT g.id, g.title FROM graphs g \
+         WHERE g.device_id=$1 AND ($2::bigint[] IS NULL OR g.id=ANY($2)) \
+         ORDER BY g.id",
+    )
+    .bind(device_id)
+    .bind(&token.graph_ids)
+    .fetch_all(&db)
+    .await
+    .unwrap_or_default();
+    if rows.is_empty() {
+        return err(
+            StatusCode::NOT_FOUND,
+            "no_graphs",
+            "device has no graphs visible to this token",
+        );
+    }
+    if rows.len() as i64 > limit && limit_param.is_none() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "too_many_graphs",
+            &format!(
+                "device has {} graphs visible to this token, max {limit} per export; \
+                 pass limit=N (1..100) to export the first N",
+                rows.len()
+            ),
+        );
+    }
+    let rows = &rows[..(limit as usize).min(rows.len())];
+    let (spec, end) = data_window(&params);
+    let exported_wib: String = sqlx::query_scalar(
+        "SELECT to_char(now() AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD HH24:MI:SS')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap_or_default();
+    let mut pngs: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let graph_id: i64 = row.get("id");
+        let resp =
+            match fetch_graph_response_at(&state, &token.synthetic_user(), graph_id, spec, end)
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => continue, // di luar ACL user sintetis; lewati
+            };
+        match export_png::render_graph_png(&resp, &resp.unit.clone(), spec.name, &exported_wib) {
+            Ok(png) => pngs.push(png),
+            Err(e) => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "render_failed",
+                    &format!("PNG export failed for graph {graph_id}: {e}"),
+                )
+            }
+        }
+    }
+    if pngs.is_empty() {
+        return err(
+            StatusCode::NOT_FOUND,
+            "no_graphs",
+            "device has no graphs visible to this token",
+        );
+    }
+    auth::audit(
+        &db,
+        None,
+        &format!("api:{}", token.name),
+        "api_device_graphs_export",
+        &format!(
+            "device {device_id} graphs={} range={}",
+            pngs.len(),
+            spec.name
+        ),
+        &client_ip(&headers),
+    )
+    .await;
+    let range_label = if spec.name == "custom" {
+        format!("custom window ending {end}")
+    } else {
+        spec.name.to_string()
+    };
+    let title = if description.trim().is_empty() {
+        format!("Device {device_id} — all graphs")
+    } else {
+        format!("{description} — all graphs")
+    };
+    let subtitle = format!(
+        "{range_label} · {} graphs · exported {exported_wib} WIB",
+        pngs.len()
+    );
+    match export_png::render_contact_sheet(&title, &subtitle, &pngs) {
+        Ok(png) => ([(header::CONTENT_TYPE, "image/png")], png).into_response(),
+        Err(e) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "render_failed",
+            &format!("PNG export failed: {e}"),
+        ),
+    }
+}
+
 async fn graphs_list(db: &PgPool, token: &ApiToken, params: &HashMap<String, String>) -> Response {
     let (page, per_page) = pagination(params);
     let q = params.get("q").cloned().unwrap_or_default();
@@ -785,6 +922,18 @@ pub async fn v1_openapi() -> Response {
             "/devices/{id}/graphs": {"get": {"summary": "Graphs of one device (scope graphs:read)",
                 "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}],
                 "responses": {"200": {"description": "Paginated graph list"}}}},
+            "/devices/{id}/graphs/export.png": {"get": {"summary": "All graphs of one device exported as one PNG contact sheet (scope graphs:read)",
+                "parameters": [
+                    {"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
+                    {"name": "range", "in": "query", "schema": {"type": "string", "enum": ["1h", "6h", "24h", "7d", "30d", "1y"], "default": "24h"}},
+                    {"name": "from", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds; overrides range with to/step"},
+                    {"name": "to", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds"},
+                    {"name": "step", "in": "query", "schema": {"type": "integer"}, "description": "Bucket seconds (60..86400)"},
+                    {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100}, "description": "Max graphs per export (default 100). A device with more visible graphs than the default returns 400 too_many_graphs unless limit is passed to export the first N."}],
+                "responses": {"200": {"description": "PNG contact sheet image"},
+                              "400": {"description": "too_many_graphs"},
+                              "403": {"description": "Device outside token ACL"},
+                              "404": {"description": "Device not found, or no graphs visible to the token"}}}},
             "/status": {"get": {"summary": "Monitor summary + down devices (scope monitor:read)",
                 "responses": {"200": {"description": "Status summary"}}}}
         }
@@ -1020,7 +1169,8 @@ async fn api_tokens_render(
          curl -H \"Authorization: Bearer bidara_live_...\" \"http://HOST:8383/api/v1/graphs/6114/data?from=1766000000&amp;to=1766086400&amp;step=300\"\n\
          curl -H \"Authorization: Bearer bidara_live_...\" http://HOST:8383/api/v1/devices\n\
          curl -H \"Authorization: Bearer bidara_live_...\" http://HOST:8383/api/v1/status\n\
-         curl -H \"Authorization: Bearer bidara_live_...\" -o graph.png \"http://HOST:8383/api/v1/graphs/6114/export.png?range=24h\"</pre>\
+         curl -H \"Authorization: Bearer bidara_live_...\" -o graph.png \"http://HOST:8383/api/v1/graphs/6114/export.png?range=24h\"\n\
+         curl -H \"Authorization: Bearer bidara_live_...\" -o device-graphs.png \"http://HOST:8383/api/v1/devices/45/graphs/export.png?range=24h\"</pre>\
          <p>Graph data returns <code>timestamps</code> (epoch seconds) plus one \
          <code>series</code> entry per legend line with <code>values</code> aligned \
          to the timestamps (<code>null</code> = gap), the graph <code>unit</code> \
@@ -1056,6 +1206,7 @@ and is masked in the curl example.</p>
 <option value="devices">GET /api/v1/devices — list devices</option>
 <option value="device_graphs">GET /api/v1/devices/{id}/graphs — graphs of a device</option>
 <option value="export_png">GET /api/v1/graphs/{id}/export.png — graph PNG</option>
+<option value="device_graphs_png">GET /api/v1/devices/{id}/graphs/export.png — all graphs of a device, one PNG</option>
 <option value="status">GET /api/v1/status — monitor status</option>
 </select></div>
 <div class="row" data-lq="graphs devices device_graphs"><label for="lq-q">q (search)</label>
@@ -1070,11 +1221,11 @@ and is masked in the curl example.</p>
 <input id="lq-graph-id" type="number" min="1" list="lq-graph-ids" placeholder="e.g. 6114" style="width:180px">
 <datalist id="lq-graph-ids"></datalist>
 <span class="lq-hint">Tip: run the graphs list first — returned graph IDs become suggestions here.</span></div>
-<div class="row" data-lq="device_graphs"><label for="lq-device-id">device_id</label>
+<div class="row" data-lq="device_graphs device_graphs_png"><label for="lq-device-id">device_id</label>
 <input id="lq-device-id" type="number" min="1" list="lq-device-ids" placeholder="e.g. 12" style="width:180px">
 <datalist id="lq-device-ids"></datalist>
 <span class="lq-hint">Tip: run the devices list first — returned device IDs become suggestions here.</span></div>
-<div class="row" data-lq="graph_data export_png"><label for="lq-range">range</label>
+<div class="row" data-lq="graph_data export_png device_graphs_png"><label for="lq-range">range</label>
 <select id="lq-range"><option>1h</option><option>6h</option>
 <option selected>24h</option><option>7d</option><option>30d</option><option>1y</option></select>
 <span class="lq-hint">or custom window:</span>
@@ -1133,6 +1284,12 @@ function buildUrl(){
     }else{p.set('range',$('lq-range').value);}}
   else if(ep.value==='devices'){path='/api/v1/devices';listParams();}
   else if(ep.value==='device_graphs'){path='/api/v1/devices/'+encodeURIComponent(val('lq-device-id')||'{id}')+'/graphs';listParams();}
+  else if(ep.value==='device_graphs_png'){path='/api/v1/devices/'+encodeURIComponent(val('lq-device-id')||'{id}')+'/graphs/export.png';
+    if(val('lq-from')||val('lq-to')){
+      if(val('lq-from'))p.set('from',val('lq-from'));
+      if(val('lq-to'))p.set('to',val('lq-to'));
+      if(val('lq-step'))p.set('step',val('lq-step'));
+    }else{p.set('range',$('lq-range').value);}}
   else{path='/api/v1/status';}
   var qs=p.toString();
   return path+(qs?'?'+qs:'');
@@ -1156,7 +1313,7 @@ $('lq-form').addEventListener('submit',function(ev){
   var out=$('lq-out'),meta=$('lq-meta'),btn=$('lq-run');
   out.hidden=false;
   $('lq-url').textContent='GET '+url;
-  $('lq-curl').textContent='curl -H "Authorization: Bearer bidara_live_..." '+(ep.value==='export_png'?'-o graph.png ':'')+'"'+location.origin+url+'"';
+  $('lq-curl').textContent='curl -H "Authorization: Bearer bidara_live_..." '+(ep.value==='export_png'?'-o graph.png ':ep.value==='device_graphs_png'?'-o device-graphs.png ':'')+'"'+location.origin+url+'"';
   $('lq-note').textContent='';
   if(!token){
     $('lq-status').textContent='';
@@ -1271,7 +1428,7 @@ sent as either header (both work the same):</p>
 <pre class="lq-pre">Authorization: Bearer bidara_live_...
 X-API-Key: bidara_live_...</pre>
 <p><b>Scopes</b> decide which endpoint groups a token may call:
-<code>graphs:read</code> (graphs, graph detail/data/PNG, device graphs),
+<code>graphs:read</code> (graphs, graph detail/data/PNG, device graphs, device graphs PNG),
 <code>devices:read</code> (device list), <code>monitor:read</code> (status).
 Calling an endpoint without its scope returns <code>403</code>.
 <b>ACL</b> further limits <i>which</i> devices/graphs are visible: list
@@ -1403,7 +1560,26 @@ list (without device/hostname fields).</p>
   "pagination": {"page": 1, "per_page": 5, "total": 1, "total_pages": 1}
 }</pre>
 
-<h3>7. Monitor status — <code>GET /api/v1/status</code> <button type="button" class="lq-try" data-ep="status">Try</button></h3>
+<h3>7. All graphs of a device as one PNG — <code>GET /api/v1/devices/{id}/graphs/export.png</code> <button type="button" class="lq-try" data-ep="device_graphs_png" data-device-id="45" data-range="24h">Try</button></h3>
+<p>Every graph of the device rendered into <b>one PNG contact sheet</b>
+(grid of graph cards under a device title header) — handy for reports or
+sending a whole host picture to chat. Scope: <code>graphs:read</code>.
+Only graphs inside the token ACL are included; a device outside the ACL
+returns <code>403</code>, an unknown device or a device with no visible
+graphs returns <code>404</code>. Accepts the same <code>range</code> /
+<code>from</code> / <code>to</code> / <code>step</code> parameters as
+graph data, plus <code>limit</code> (1..100, default 100): a device with
+more than 100 visible graphs returns <code>400 too_many_graphs</code>
+unless you pass <code>limit=N</code> to export the first N. The live form
+shows the returned image.</p>
+<pre class="lq-pre">curl -H "Authorization: Bearer bidara_live_..." \
+  -o device-graphs.png "http://HOST:8383/api/v1/devices/45/graphs/export.png?range=24h"
+curl -H "X-API-Key: bidara_live_..." \
+  -o device-graphs.png "http://HOST:8383/api/v1/devices/45/graphs/export.png?from=1766000000&amp;to=1766086400&amp;step=300"</pre>
+<p>Response: <code>200 image/png</code> (binary contact sheet). Errors are
+the usual JSON error body.</p>
+
+<h3>8. Monitor status — <code>GET /api/v1/status</code> <button type="button" class="lq-try" data-ep="status">Try</button></h3>
 <p>Up/down summary plus the down devices (max 100), including Advanced
 Ping current/average/loss where available. Scope:
 <code>monitor:read</code>. No parameters. ACL: a device-ACL token sees
@@ -1421,7 +1597,7 @@ graphs.</p>
   ]
 }</pre>
 
-<h3>8. OpenAPI spec — <code>GET /api/v1/openapi.json</code></h3>
+<h3>9. OpenAPI spec — <code>GET /api/v1/openapi.json</code></h3>
 <p>Machine-readable spec of all endpoints above (no token needed), for
 generating clients: <a href="/api/v1/openapi.json">/api/v1/openapi.json</a>.</p>
 <pre class="lq-pre">curl http://HOST:8383/api/v1/openapi.json</pre>

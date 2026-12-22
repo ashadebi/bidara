@@ -820,6 +820,110 @@ pub fn render_graph_png(
     Ok(out)
 }
 
+/// Decode a PNG produced by [`render_graph_png`] into (w, h, RGBA).
+fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("png decode: {e}"))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("png frame: {e}"))?;
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err("png decode: unsupported bit depth".to_string());
+    }
+    let channels = match info.color_type {
+        png::ColorType::Rgba => 4usize,
+        png::ColorType::Rgb => 3usize,
+        other => return Err(format!("png decode: unsupported color type {other:?}")),
+    };
+    let (w, h) = (info.width, info.height);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for i in 0..(w * h) as usize {
+        let src = i * channels;
+        let dst = i * 4;
+        rgba[dst..dst + 3].copy_from_slice(&buf[src..src + 3]);
+        rgba[dst + 3] = if channels == 4 { buf[src + 3] } else { 255 };
+    }
+    Ok((w, h, rgba))
+}
+
+/// One contact-sheet PNG holding every graph of a device: header with
+/// device title + subtitle, then the per-graph PNGs (rendered by
+/// [`render_graph_png`]) scaled into a grid. Sheet width stays bounded
+/// (~2400px); thumbnails shrink as the graph count grows.
+pub fn render_contact_sheet(
+    title: &str,
+    subtitle: &str,
+    graph_pngs: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    if graph_pngs.is_empty() {
+        return Err("no graphs to render".to_string());
+    }
+    let font =
+        FontRef::try_from_slice(FONT_REGULAR).map_err(|e| format!("load DejaVuSans: {e}"))?;
+    let font_bold =
+        FontRef::try_from_slice(FONT_BOLD).map_err(|e| format!("load DejaVuSans-Bold: {e}"))?;
+    let n = graph_pngs.len();
+    let cols: u32 = match n {
+        1 => 1,
+        2..=4 => 2,
+        5..=9 => 3,
+        _ => 4,
+    };
+    let rows = (n as u32).div_ceil(cols);
+    let gap: u32 = 16;
+    let header_h: u32 = 92;
+    // Thumbnail width: fill a ~2400px sheet, capped at 800px each.
+    let thumb_w = ((2400 - gap * (cols + 1)) / cols).min(800);
+    let thumb_h = thumb_w * HEIGHT / WIDTH;
+    let sheet_w = gap + cols * (thumb_w + gap);
+    let sheet_h = header_h + rows * (thumb_h + gap) + gap;
+
+    let mut cv = Canvas::new(sheet_w, sheet_h, PAGE_BG);
+    let title = truncate(&font_bold, 28.0, title, sheet_w as f32 - 96.0);
+    draw_text(&mut cv, &font_bold, 28.0, 32.0, 48.0, &title, NAVY);
+    let subtitle = truncate(&font, 15.0, subtitle, sheet_w as f32 - 96.0);
+    draw_text(&mut cv, &font, 15.0, 32.0, 74.0, &subtitle, GRAY);
+
+    for (i, png_bytes) in graph_pngs.iter().enumerate() {
+        let (sw, sh, rgba) = decode_png(png_bytes)?;
+        let col = (i as u32) % cols;
+        let row = (i as u32) / cols;
+        let x0 = (gap + col * (thumb_w + gap)) as i32;
+        let y0 = (header_h + row * (thumb_h + gap)) as i32;
+        for dy in 0..thumb_h {
+            let sy = (dy * sh / thumb_h.max(1)).min(sh - 1);
+            for dx in 0..thumb_w {
+                let sx = (dx * sw / thumb_w.max(1)).min(sw - 1);
+                let idx = ((sy * sw + sx) * 4) as usize;
+                cv.blend(
+                    x0 + dx as i32,
+                    y0 + dy as i32,
+                    Rgba(rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]),
+                );
+            }
+        }
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, sheet_w, sheet_h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Best);
+        encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("png header: {e}"))?;
+        writer
+            .write_image_data(&cv.px)
+            .map_err(|e| format!("png data: {e}"))?;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,6 +988,25 @@ mod tests {
             .expect("render");
         assert_png_1200x560(&bytes);
         assert!(bytes.len() > 5_000, "png too small: {} bytes", bytes.len());
+    }
+
+    #[test]
+    fn renders_contact_sheet_png() {
+        let one = render_graph_png(&sample(), " bps", "Last 24 hours", "2026-12-18 16:00")
+            .expect("render graph");
+        let sheet = render_contact_sheet(
+            "ROUTER-A — all graphs",
+            "24h · 3 graphs · exported 2026-12-18 16:00 WIB",
+            &[one.clone(), one.clone(), one],
+        )
+        .expect("render sheet");
+        assert_eq!(&sheet[0..4], &[0x89, 0x50, 0x4E, 0x47], "PNG magic");
+        let width = u32::from_be_bytes(sheet[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(sheet[20..24].try_into().unwrap());
+        // 3 graphs -> 2 cols x 2 rows of 800x373 thumbs + header.
+        assert_eq!(width, 16 + 2 * (800 + 16));
+        assert!(height > 92 + 2 * 373, "sheet height {height}");
+        assert!(render_contact_sheet("x", "y", &[]).is_err());
     }
 
     #[test]

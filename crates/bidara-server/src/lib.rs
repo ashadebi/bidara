@@ -4471,6 +4471,10 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/api/v1/graphs/{id}/export.png", get(api::v1_graph_png))
         .route("/api/v1/devices", get(api::v1_devices))
         .route("/api/v1/devices/{id}/graphs", get(api::v1_device_graphs))
+        .route(
+            "/api/v1/devices/{id}/graphs/export.png",
+            get(api::v1_device_graphs_export),
+        )
         .route("/api/v1/status", get(api::v1_status))
         .route("/health", get(health))
         .route("/api/auth/state", get(auth_state))
