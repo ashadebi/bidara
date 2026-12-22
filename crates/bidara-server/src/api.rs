@@ -912,7 +912,9 @@ async fn api_tokens_render(
         <input type=\"submit\" value=\"Create token\"></form></div>",
     );
     // Daftar token.
-    body.push_str("<h2>Tokens</h2>");
+    body.push_str(
+        "<h2>Tokens</h2><p class=\"lq-hint\">The Prefix column only identifies a token —          it is not the full token. The full token is shown once, when it is created or          rotated, and cannot be retrieved again (only its hash is stored).</p>",
+    );
     match &state.db {
         None => body.push_str("<p><b>Database not connected.</b></p>"),
         Some(db) => {
@@ -970,7 +972,9 @@ async fn api_tokens_render(
                     };
                     let _ = write!(
                         body,
-                        "<tr><td>{}</td><td><code>{}…</code></td><td>{}</td><td>{}</td>\
+                        "<tr><td>{}</td><td><code>{}…</code> \
+                         <button type=\"button\" class=\"lq-copy\" data-copy=\"{p}…\" \
+                         title=\"Copy prefix\">Copy</button></td><td>{}</td><td>{}</td>\
                          <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
                          <td>{status}</td><td>{actions}</td></tr>",
                         esc(&r.get::<String, _>("name")),
@@ -984,6 +988,7 @@ async fn api_tokens_render(
                         expires
                             .map(|e| fmt_ts(Some(e)))
                             .unwrap_or_else(|| "never".into()),
+                        p = esc(&r.get::<String, _>("token_prefix")),
                     );
                 }
                 body.push_str("</table>");
@@ -1012,6 +1017,379 @@ async fn api_tokens_render(
          To stop an application, <b>Revoke</b> its token above — it fails \
          immediately. <b>Rotate</b> issues a new secret for the same token \
          settings and invalidates the old one.</p></div>",
+    );
+    // Form contoh query LIVE: token hanya hidup di form ini, dikirim
+    // sebagai header Authorization pada fetch same-origin, tidak
+    // disimpan (localStorage/cookie) dan dimask pada contoh curl.
+    body.push_str(
+        r##"<div class="panel" id="live-query"><h2 style="margin-top:0">Live query example</h2>
+<p>Paste an API token, pick an endpoint and press <b>Run query</b> — the
+request runs live against <code>/api/v1</code> on this server and the JSON
+result appears below. The token stays in this form only: it is sent solely
+as the <code>Authorization</code> header of that request, is never stored,
+and is masked in the curl example.</p>
+<form id="lq-form" autocomplete="off">
+<div class="row"><label for="lq-token">API token</label>
+<input id="lq-token" type="password" autocomplete="off" spellcheck="false"
+ placeholder="bidara_live_..." style="min-width:340px;flex:1"></div>
+<div class="row"><label for="lq-endpoint">Endpoint</label>
+<select id="lq-endpoint">
+<option value="graphs">GET /api/v1/graphs — list graphs</option>
+<option value="graph">GET /api/v1/graphs/{id} — graph metadata</option>
+<option value="graph_data">GET /api/v1/graphs/{id}/data — graph data</option>
+<option value="devices">GET /api/v1/devices — list devices</option>
+<option value="device_graphs">GET /api/v1/devices/{id}/graphs — graphs of a device</option>
+<option value="export_png">GET /api/v1/graphs/{id}/export.png — graph PNG</option>
+<option value="status">GET /api/v1/status — monitor status</option>
+</select></div>
+<div class="row" data-lq="graphs devices device_graphs"><label for="lq-q">q (search)</label>
+<input id="lq-q" placeholder="e.g. traffic" style="min-width:220px">
+<label for="lq-per-page" style="width:auto">per_page</label>
+<input id="lq-per-page" type="number" value="5" min="1" max="100" style="width:90px">
+<label for="lq-page" style="width:auto">page</label>
+<input id="lq-page" type="number" value="1" min="1" style="width:90px"></div>
+<div class="row" data-lq="graphs"><label for="lq-device-id-filter">device_id (optional)</label>
+<input id="lq-device-id-filter" type="number" min="1" placeholder="any" style="width:140px"></div>
+<div class="row" data-lq="graph graph_data export_png"><label for="lq-graph-id">graph_id</label>
+<input id="lq-graph-id" type="number" min="1" list="lq-graph-ids" placeholder="e.g. 6114" style="width:180px">
+<datalist id="lq-graph-ids"></datalist>
+<span class="lq-hint">Tip: run the graphs list first — returned graph IDs become suggestions here.</span></div>
+<div class="row" data-lq="device_graphs"><label for="lq-device-id">device_id</label>
+<input id="lq-device-id" type="number" min="1" list="lq-device-ids" placeholder="e.g. 12" style="width:180px">
+<datalist id="lq-device-ids"></datalist>
+<span class="lq-hint">Tip: run the devices list first — returned device IDs become suggestions here.</span></div>
+<div class="row" data-lq="graph_data export_png"><label for="lq-range">range</label>
+<select id="lq-range"><option>1h</option><option>6h</option>
+<option selected>24h</option><option>7d</option><option>30d</option><option>1y</option></select>
+<span class="lq-hint">or custom window:</span>
+<label for="lq-from" style="width:auto">from</label>
+<input id="lq-from" type="number" placeholder="epoch s" style="width:150px">
+<label for="lq-to" style="width:auto">to</label>
+<input id="lq-to" type="number" placeholder="epoch s" style="width:150px">
+<label for="lq-step" style="width:auto">step</label>
+<input id="lq-step" type="number" min="60" max="86400" placeholder="auto" style="width:110px"></div>
+<div class="row"><label></label>
+<button type="submit" id="lq-run">Run query</button>
+<span id="lq-meta" class="lq-hint" aria-live="polite"></span></div>
+</form>
+<div id="lq-out" hidden>
+<p style="margin:12px 0 4px"><b>Request</b></p>
+<pre class="lq-pre" id="lq-url"></pre>
+<p style="margin:12px 0 4px"><b>Equivalent curl</b> (token masked)</p>
+<pre class="lq-pre" id="lq-curl"></pre>
+<p style="margin:12px 0 4px"><b>Response</b> <span id="lq-status"></span></p>
+<pre class="lq-pre lq-result" id="lq-result"></pre>
+<p class="lq-hint" id="lq-note"></p>
+</div>
+<script>
+(function(){
+var $=function(id){return document.getElementById(id)};
+var ep=$('lq-endpoint');
+function sync(){
+  document.querySelectorAll('[data-lq]').forEach(function(el){
+    el.style.display=el.getAttribute('data-lq').split(' ').indexOf(ep.value)>=0?'':'none';
+  });
+}
+ep.addEventListener('change',sync);sync();
+function val(id){var v=$(id).value.trim();return v}
+function buildUrl(){
+  var p=new URLSearchParams();
+  function listParams(){
+    if(val('lq-q'))p.set('q',val('lq-q'));
+    if(val('lq-per-page'))p.set('per_page',val('lq-per-page'));
+    if(val('lq-page')&&val('lq-page')!=='1')p.set('page',val('lq-page'));
+  }
+  var path;
+  if(ep.value==='graphs'){path='/api/v1/graphs';listParams();
+    if(val('lq-device-id-filter'))p.set('device_id',val('lq-device-id-filter'));}
+  else if(ep.value==='graph'){path='/api/v1/graphs/'+encodeURIComponent(val('lq-graph-id')||'{id}');}
+  else if(ep.value==='graph_data'){path='/api/v1/graphs/'+encodeURIComponent(val('lq-graph-id')||'{id}')+'/data';
+    if(val('lq-from')||val('lq-to')){
+      if(val('lq-from'))p.set('from',val('lq-from'));
+      if(val('lq-to'))p.set('to',val('lq-to'));
+      if(val('lq-step'))p.set('step',val('lq-step'));
+    }else{p.set('range',$('lq-range').value);}}
+  else if(ep.value==='export_png'){path='/api/v1/graphs/'+encodeURIComponent(val('lq-graph-id')||'{id}')+'/export.png';
+    if(val('lq-from')||val('lq-to')){
+      if(val('lq-from'))p.set('from',val('lq-from'));
+      if(val('lq-to'))p.set('to',val('lq-to'));
+      if(val('lq-step'))p.set('step',val('lq-step'));
+    }else{p.set('range',$('lq-range').value);}}
+  else if(ep.value==='devices'){path='/api/v1/devices';listParams();}
+  else if(ep.value==='device_graphs'){path='/api/v1/devices/'+encodeURIComponent(val('lq-device-id')||'{id}')+'/graphs';listParams();}
+  else{path='/api/v1/status';}
+  var qs=p.toString();
+  return path+(qs?'?'+qs:'');
+}
+function fillSuggestions(data){
+  if(!data||!Array.isArray(data.data))return;
+  var g=$('lq-graph-ids'),d=$('lq-device-ids');
+  data.data.forEach(function(item){
+    if(item&&item.id!=null&&item.title){
+      var o=document.createElement('option');o.value=item.id;o.label=item.title;g.appendChild(o);
+    }
+    if(item&&item.id!=null&&item.description){
+      var o2=document.createElement('option');o2.value=item.id;o2.label=item.description;d.appendChild(o2);
+    }
+  });
+}
+$('lq-form').addEventListener('submit',function(ev){
+  ev.preventDefault();
+  var token=$('lq-token').value.trim();
+  var url=buildUrl();
+  var out=$('lq-out'),meta=$('lq-meta'),btn=$('lq-run');
+  out.hidden=false;
+  $('lq-url').textContent='GET '+url;
+  $('lq-curl').textContent='curl -H "Authorization: Bearer bidara_live_..." '+(ep.value==='export_png'?'-o graph.png ':'')+'"'+location.origin+url+'"';
+  $('lq-note').textContent='';
+  if(!token){
+    $('lq-status').textContent='';
+    $('lq-result').textContent='Paste an API token first — create one above if you do not have one yet.';
+    meta.textContent='';
+    return;
+  }
+  btn.disabled=true;meta.textContent='Running...';
+  var t0=performance.now();
+  fetch(url,{headers:{'Authorization':'Bearer '+token,'Accept':'application/json'}})
+  .then(function(resp){
+    var ct=resp.headers.get('content-type')||'';
+    if(resp.ok&&ct.indexOf('image/png')>=0){
+      return resp.blob().then(function(blob){
+        var ms=Math.round(performance.now()-t0);
+        $('lq-status').textContent='— HTTP '+resp.status+' '+resp.statusText+' · '+ms+' ms · PNG '+blob.size+' bytes';
+        $('lq-result').textContent='';
+        var img=document.createElement('img');
+        img.src=URL.createObjectURL(blob);img.alt='Graph PNG';
+        img.style.maxWidth='100%';
+        $('lq-result').appendChild(img);
+        meta.textContent='';
+      });
+    }
+    return resp.text().then(function(text){
+      var ms=Math.round(performance.now()-t0);
+      $('lq-status').textContent='— HTTP '+resp.status+' '+resp.statusText+' · '+ms+' ms';
+      var pretty=text;
+      try{var data=JSON.parse(text);pretty=JSON.stringify(data,null,2);fillSuggestions(data);}catch(e){}
+      var MAX=200000;
+      if(pretty.length>MAX){
+        $('lq-result').textContent=pretty.slice(0,MAX);
+        $('lq-note').textContent='Response truncated for display ('+pretty.length+' characters total). Narrow the query (smaller per_page / shorter range) to see it all.';
+      }else{
+        $('lq-result').textContent=pretty;
+      }
+      meta.textContent='';
+    });
+  })
+  .catch(function(err){
+    $('lq-status').textContent='— request failed';
+    $('lq-result').textContent=String(err);
+    meta.textContent='';
+  })
+  .then(function(){btn.disabled=false;});
+});
+document.querySelectorAll('.lq-copy').forEach(function(b){
+  b.addEventListener('click',function(){
+    var text=b.getAttribute('data-copy');
+    function done(){var old=b.textContent;b.textContent='Copied';
+      setTimeout(function(){b.textContent=old;},1500);}
+    if(navigator.clipboard&&window.isSecureContext){
+      navigator.clipboard.writeText(text).then(done).catch(function(){fallback();});
+    }else{fallback();}
+    function fallback(){
+      var ta=document.createElement('textarea');
+      ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+      document.body.appendChild(ta);ta.select();
+      try{document.execCommand('copy');done();}catch(e){}
+      document.body.removeChild(ta);
+    }
+  });
+});
+document.querySelectorAll('.lq-try').forEach(function(b){
+  b.addEventListener('click',function(){
+    ep.value=b.getAttribute('data-ep');sync();
+    var map={'data-q':'lq-q','data-per-page':'lq-per-page','data-graph-id':'lq-graph-id',
+             'data-device-id':'lq-device-id','data-range':'lq-range'};
+    Object.keys(map).forEach(function(k){
+      var v=b.getAttribute(k);
+      if(v!=null)$(map[k]).value=v;
+    });
+    $('live-query').scrollIntoView({behavior:'smooth'});
+    ($('lq-token').value.trim()?$('lq-run'):$('lq-token')).focus();
+  });
+});
+})();
+</script></div>"##,
+    );
+    // Panduan query lengkap di bawah form live; tombol Try memuat
+    // contoh ke form di atas. Contoh data generik (repo publik).
+    body.push_str(
+        r##"<div class="panel" id="api-guide"><h2 style="margin-top:0">API query guide</h2>
+<p>Base URL is this server, e.g. <code>http://HOST:8383/api/v1</code>.
+Every endpoint is <b>read-only GET</b> and needs a token created above,
+sent as either header (both work the same):</p>
+<pre class="lq-pre">Authorization: Bearer bidara_live_...
+X-API-Key: bidara_live_...</pre>
+<p><b>Scopes</b> decide which endpoint groups a token may call:
+<code>graphs:read</code> (graphs, graph detail/data/PNG, device graphs),
+<code>devices:read</code> (device list), <code>monitor:read</code> (status).
+Calling an endpoint without its scope returns <code>403</code>.
+<b>ACL</b> further limits <i>which</i> devices/graphs are visible: list
+endpoints only return in-ACL rows, and asking for a graph/device outside
+the ACL returns <code>403 out_of_scope</code> (a graph that does not exist
+at all returns <code>404</code>). Expired/revoked tokens fail immediately
+with <code>401</code>. Each token also has a per-minute rate limit;
+exceeding it returns <code>429</code> with <code>Retry-After: 60</code>.</p>
+<table class="data"><tr><th>HTTP</th><th>error.code</th><th>Meaning</th></tr>
+<tr><td>401</td><td><code>missing_token</code></td><td>No Authorization / X-API-Key header sent.</td></tr>
+<tr><td>401</td><td><code>invalid_token</code></td><td>Token not recognized (typo, or rotated away).</td></tr>
+<tr><td>401</td><td><code>token_revoked</code> / <code>token_expired</code></td><td>Token was revoked above, or past its expiry.</td></tr>
+<tr><td>403</td><td><code>insufficient_scope</code></td><td>Token lacks the scope this endpoint needs.</td></tr>
+<tr><td>403</td><td><code>out_of_scope</code></td><td>Device/graph is outside the token ACL.</td></tr>
+<tr><td>404</td><td><code>graph_not_found</code> / <code>device_not_found</code></td><td>No such graph/device ID.</td></tr>
+<tr><td>429</td><td><code>rate_limited</code></td><td>Per-minute rate limit exceeded; wait and retry.</td></tr>
+<tr><td>503</td><td><code>db_unavailable</code></td><td>Server database not connected.</td></tr></table>
+<p>Error body shape:</p>
+<pre class="lq-pre">{"error": {"code": "invalid_token", "message": "token not recognized"}}</pre>
+
+<h3>1. List graphs — <code>GET /api/v1/graphs</code> <button type="button" class="lq-try" data-ep="graphs" data-q="traffic" data-per-page="5">Try</button></h3>
+<p>Find graph IDs to query. Scope: <code>graphs:read</code>.</p>
+<table class="data"><tr><th>Parameter</th><th>Type</th><th>Default</th><th>Example</th></tr>
+<tr><td><code>q</code></td><td>string, title search (case-insensitive)</td><td>empty = all</td><td><code>q=traffic</code></td></tr>
+<tr><td><code>device_id</code></td><td>integer, only graphs of this device</td><td>any</td><td><code>device_id=45</code></td></tr>
+<tr><td><code>page</code></td><td>integer &ge; 1</td><td>1</td><td><code>page=2</code></td></tr>
+<tr><td><code>per_page</code></td><td>integer 1..100</td><td>50</td><td><code>per_page=5</code></td></tr></table>
+<pre class="lq-pre">curl -H "Authorization: Bearer bidara_live_..." \
+  "http://HOST:8383/api/v1/graphs?q=traffic&amp;per_page=5"</pre>
+<pre class="lq-pre">{
+  "data": [
+    {"id": 123, "title": "ROUTER-A - Traffic - ether1",
+     "device_id": 45, "device": "ROUTER-A", "hostname": "192.0.2.10",
+     "data_url": "/api/v1/graphs/123/data"}
+  ],
+  "pagination": {"page": 1, "per_page": 5, "total": 1, "total_pages": 1}
+}</pre>
+
+<h3>2. Graph detail — <code>GET /api/v1/graphs/{id}</code> <button type="button" class="lq-try" data-ep="graph" data-graph-id="123">Try</button></h3>
+<p>Metadata + series legend with current/average/maximum. Scope:
+<code>graphs:read</code>. No query parameters.</p>
+<pre class="lq-pre">curl -H "Authorization: Bearer bidara_live_..." \
+  http://HOST:8383/api/v1/graphs/123</pre>
+<pre class="lq-pre">{
+  "id": 123, "title": "ROUTER-A - Traffic - ether1",
+  "device_id": 45, "device": "ROUTER-A", "unit": "bps",
+  "series": [
+    {"name": "Inbound", "color": "#00CF00",
+     "current": 12500000.0, "average": 9800000.0, "maximum": 21000000.0},
+    {"name": "Outbound", "color": "#0000FF",
+     "current": 3400000.0, "average": 2900000.0, "maximum": 6100000.0}
+  ],
+  "data_url": "/api/v1/graphs/123/data",
+  "png_url": "/api/v1/graphs/123/export.png"
+}</pre>
+
+<h3>3. Graph data — <code>GET /api/v1/graphs/{id}/data</code> <button type="button" class="lq-try" data-ep="graph_data" data-graph-id="123" data-range="24h">Try</button></h3>
+<p>Time series for drawing your own chart. Scope: <code>graphs:read</code>.
+Use either a preset <code>range</code>, or a custom
+<code>from</code>/<code>to</code>/<code>step</code> window (custom wins
+when <code>from</code> or <code>to</code> is present).</p>
+<table class="data"><tr><th>Parameter</th><th>Type</th><th>Default</th><th>Example</th></tr>
+<tr><td><code>range</code></td><td>one of <code>1h 6h 24h 7d 30d 1y</code></td><td><code>24h</code></td><td><code>range=7d</code></td></tr>
+<tr><td><code>from</code></td><td>epoch seconds, window start</td><td><code>to</code> - 86400</td><td><code>from=1766000000</code></td></tr>
+<tr><td><code>to</code></td><td>epoch seconds, window end (clamped to now)</td><td>now</td><td><code>to=1766086400</code></td></tr>
+<tr><td><code>step</code></td><td>bucket seconds 60..86400</td><td>auto by span</td><td><code>step=300</code></td></tr></table>
+<p>Responses are capped at 2000 points: a too-fine <code>step</code> is
+auto-downsampled (the effective bucket is returned as <code>step</code>,
+and <code>source</code> tells which aggregate served it:
+<code>raw</code>, <code>metric_5m</code>, <code>metric_1h</code> or
+<code>metric_1d</code>).</p>
+<pre class="lq-pre">curl -H "Authorization: Bearer bidara_live_..." \
+  "http://HOST:8383/api/v1/graphs/123/data?range=24h"
+curl -H "X-API-Key: bidara_live_..." \
+  "http://HOST:8383/api/v1/graphs/123/data?from=1766000000&amp;to=1766086400&amp;step=300"</pre>
+<pre class="lq-pre">{
+  "graph": {"id": 123, "title": "ROUTER-A - Traffic - ether1",
+            "device_id": 45, "device": "ROUTER-A", "unit": "bps"},
+  "range": "24h", "from": 1766000100, "to": 1766086400,
+  "step": 300, "source": "metric_5m",
+  "timestamps": [1766000100, 1766000400, 1766000700],
+  "series": [
+    {"name": "Inbound", "color": "#00CF00",
+     "values": [12500000.0, null, 13100000.0],
+     "current": 13100000.0, "average": 12800000.0, "maximum": 13100000.0}
+  ]
+}</pre>
+<p><code>values[i]</code> aligns with <code>timestamps[i]</code>;
+<code>null</code> means no sample in that bucket (gap). Values are in the
+graph <code>unit</code> (traffic = bits per second).</p>
+
+<h3>4. Graph PNG — <code>GET /api/v1/graphs/{id}/export.png</code> <button type="button" class="lq-try" data-ep="export_png" data-graph-id="123" data-range="24h">Try</button></h3>
+<p>Rendered graph image (1200x560 PNG) for reports/chat. Scope:
+<code>graphs:read</code>. Accepts the same <code>range</code> /
+<code>from</code> / <code>to</code> / <code>step</code> parameters as
+graph data. The live form shows the returned image.</p>
+<pre class="lq-pre">curl -H "Authorization: Bearer bidara_live_..." \
+  -o graph.png "http://HOST:8383/api/v1/graphs/123/export.png?range=24h"</pre>
+<p>Response: <code>200 image/png</code> (binary). Errors are the usual
+JSON error body.</p>
+
+<h3>5. List devices — <code>GET /api/v1/devices</code> <button type="button" class="lq-try" data-ep="devices" data-per-page="5">Try</button></h3>
+<p>Find device IDs. Scope: <code>devices:read</code>. Parameters:
+<code>q</code> (searches description and hostname), <code>page</code>,
+<code>per_page</code> — same pagination as graphs.</p>
+<pre class="lq-pre">curl -H "Authorization: Bearer bidara_live_..." \
+  "http://HOST:8383/api/v1/devices?q=router&amp;per_page=5"</pre>
+<pre class="lq-pre">{
+  "data": [
+    {"id": 45, "description": "ROUTER-A", "hostname": "192.0.2.10",
+     "status": "up", "disabled": false, "graphs": 3}
+  ],
+  "pagination": {"page": 1, "per_page": 5, "total": 1, "total_pages": 1}
+}</pre>
+
+<h3>6. Graphs of a device — <code>GET /api/v1/devices/{id}/graphs</code> <button type="button" class="lq-try" data-ep="device_graphs" data-device-id="45" data-per-page="5">Try</button></h3>
+<p>All graphs belonging to one device. Scope: <code>graphs:read</code>
+(not devices). Parameters: <code>q</code>, <code>page</code>,
+<code>per_page</code>. Unknown device = <code>404 device_not_found</code>;
+device outside ACL = <code>403</code>. Response shape matches the graphs
+list (without device/hostname fields).</p>
+<pre class="lq-pre">curl -H "Authorization: Bearer bidara_live_..." \
+  "http://HOST:8383/api/v1/devices/45/graphs?per_page=5"</pre>
+<pre class="lq-pre">{
+  "data": [
+    {"id": 123, "title": "ROUTER-A - Traffic - ether1", "device_id": 45,
+     "data_url": "/api/v1/graphs/123/data"}
+  ],
+  "pagination": {"page": 1, "per_page": 5, "total": 1, "total_pages": 1}
+}</pre>
+
+<h3>7. Monitor status — <code>GET /api/v1/status</code> <button type="button" class="lq-try" data-ep="status">Try</button></h3>
+<p>Up/down summary plus the down devices (max 100), including Advanced
+Ping current/average/loss where available. Scope:
+<code>monitor:read</code>. No parameters. ACL: a device-ACL token sees
+only its devices; a graph-ACL-only token sees the devices owning those
+graphs.</p>
+<pre class="lq-pre">curl -H "Authorization: Bearer bidara_live_..." \
+  http://HOST:8383/api/v1/status</pre>
+<pre class="lq-pre">{
+  "summary": {"total": 95, "up": 93, "down": 1, "recovering": 1, "unknown": 0},
+  "down_devices": [
+    {"id": 67, "description": "ROUTER-B", "hostname": "192.0.2.11",
+     "status": "down", "items_ok": 0, "items_total": 4,
+     "ping_cur_ms": null, "ping_avg_ms": 12.4, "ping_loss_pct": 100.0,
+     "ping_graph_id": 210}
+  ]
+}</pre>
+
+<h3>8. OpenAPI spec — <code>GET /api/v1/openapi.json</code></h3>
+<p>Machine-readable spec of all endpoints above (no token needed), for
+generating clients: <a href="/api/v1/openapi.json">/api/v1/openapi.json</a>.</p>
+<pre class="lq-pre">curl http://HOST:8383/api/v1/openapi.json</pre>
+<p>There is no single-device detail endpoint; use the devices list with
+<code>q</code>, then <code>/devices/{id}/graphs</code>. To stop an
+application, <b>Revoke</b> its token above — it fails immediately.
+<b>Rotate</b> issues a new secret for the same settings and invalidates
+the old one.</p>
+</div>"##,
     );
     page("API Access", "console", user_of(user), &body)
 }

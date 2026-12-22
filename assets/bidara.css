@@ -446,3 +446,12 @@ body.topo-editing #topo-svg{outline:2px dashed var(--sky);outline-offset:-2px}
 .topo-iface-chosen{margin:6px 0 0;font-size:13px}
 .hostcard{position:relative}
 .hostcard[data-ap]:hover::after{content:attr(data-ap);white-space:pre-line;position:absolute;left:8px;top:calc(100% + 6px);z-index:50;background:#16283c;color:#fff;padding:10px 12px;border-radius:8px;font-size:12px;line-height:1.5;box-shadow:var(--shadow);pointer-events:none;min-width:210px}
+
+/* Live query example (API Access) */
+.lq-hint{color:var(--ink-3);font-size:12.5px}
+.lq-pre{background:var(--card-2);border:1px solid var(--line-2);border-radius:var(--r-sm);
+  padding:10px;overflow:auto;font-size:12.5px;white-space:pre-wrap;word-break:break-all;margin:0}
+.lq-result{max-height:520px;white-space:pre;word-break:normal}
+.lq-try{padding:3px 12px;min-height:28px;font-size:12.5px;vertical-align:middle}
+#api-guide h3{margin:22px 0 6px}
+.lq-copy{padding:2px 10px;min-height:26px;font-size:12px;vertical-align:middle}
