@@ -287,7 +287,15 @@ fn format_compact(v: f64) -> String {
     format!("{s}{suffix}")
 }
 
-fn format_value(v: Option<f64>, unit: &str) -> String {
+/// Warna marker legend PNG untuk series ke-`idx` (hex "#rrggbb"),
+/// dipakai API stats supaya field `legend[].color` sama dengan PNG.
+pub(crate) fn legend_marker_hex(idx: usize) -> String {
+    let (_, _, m) = PALETTE[idx % PALETTE.len()];
+    format!("#{:02x}{:02x}{:02x}", m.0, m.1, m.2)
+}
+
+/// Format nilai legend persis seperti teks di PNG (mis. "181 Mbps").
+pub(crate) fn format_value(v: Option<f64>, unit: &str) -> String {
     let Some(v) = v.filter(|v| v.is_finite()) else {
         return "-".to_string();
     };

@@ -571,9 +571,9 @@ fn series_stats(timestamps: &[i64], values: &[Option<f64>]) -> SeriesStats {
     }
 }
 
-/// Format manusiawi hanya untuk unit traffic (bps): "2.30 Gbps".
+/// Format manusiawi hanya untuk unit traffic (bit/s): "2.30 Gbps".
 fn human_value(v: Option<f64>, unit: &str) -> Option<String> {
-    if unit.eq_ignore_ascii_case("bps") {
+    if unit.eq_ignore_ascii_case("bps") || unit.eq_ignore_ascii_case("bit/s") {
         v.map(|x| crate::reports::fmt_bps(Some(x)))
     } else {
         None
@@ -598,6 +598,37 @@ fn series_stats_json(resp: &graph::GraphResponse) -> Vec<serde_json::Value> {
                 "current_human": human_value(st.current, &resp.unit),
                 "current_at": st.current_at,
                 "current_at_wib": st.current_at.map(fmt_ts_iso),
+            })
+        })
+        .collect()
+}
+
+/// Legend persis seperti di bawah export PNG: label + current /
+/// average / peak per series. Nilainya diambil dari field
+/// `current`/`average`/`maximum` SeriesOut yang sama yang dirender
+/// `export_png::render_graph_png`, dari GraphResponse yang sama
+/// (data_window + fetch yang sama), jadi untuk range yang sama
+/// angkanya identik dengan PNG. `*_human` memakai formatter teks
+/// PNG yang sama. PNG hanya menampilkan 6 series pertama
+/// ("+N more"); di sini semua series dikembalikan.
+fn legend_json(resp: &graph::GraphResponse) -> Vec<serde_json::Value> {
+    resp.series
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let st = series_stats(&resp.timestamps, &s.values);
+            let human = |v: Option<f64>| {
+                v.filter(|x| x.is_finite())
+                    .map(|x| export_png::format_value(Some(x), &resp.unit))
+            };
+            serde_json::json!({
+                "label": s.name,
+                "color": export_png::legend_marker_hex(idx),
+                "current": s.current, "current_human": human(s.current),
+                "average": s.average, "average_human": human(s.average),
+                "peak": s.maximum, "peak_human": human(s.maximum),
+                "peak_at": st.max_at,
+                "peak_at_wib": st.max_at.map(fmt_ts_iso),
             })
         })
         .collect()
@@ -656,6 +687,7 @@ pub async fn v1_graph_stats(
         "to": resp.timestamps.last().copied(),
         "step": resp.bucket_secs,
         "source": resp.source,
+        "legend": legend_json(&resp),
         "series": series_stats_json(&resp),
     }))
     .into_response()
@@ -753,6 +785,7 @@ pub async fn v1_device_graphs_stats(
                 "id": graph_id, "title": title, "device_id": device_id,
                 "device": description, "unit": resp.unit,
                 "max": max, "max_human": human_value(max, &resp.unit),
+                "legend": legend_json(&resp),
                 "series": series_stats_json(&resp),
             }),
         ));
@@ -1187,14 +1220,14 @@ pub async fn v1_openapi() -> Response {
                     {"name": "step", "in": "query", "schema": {"type": "integer"}, "description": "Bucket seconds (60..86400), auto-downsampled to max 2000 points"}],
                 "responses": {"200": {"description": "timestamps + per-series values (null = gap)"}}}},
             "/graphs/{id}/stats": {"get": {"summary": "Graph statistics per series: max (with time), avg, min, p95, current (scope graphs:read)",
-                "description": "Computed from the same points as /graphs/{id}/data (same CDEF formula and bucket aggregation), so max matches the graph. Larger buckets smooth peaks: range=7d uses 1h buckets, range=24h 5m, range=1h/6h 60s raw. Use from/to with a smaller step for a sharper peak. Traffic series (unit bps) also get *_human fields like \"2.30 Gbps\".",
+                "description": "Computed from the same points as /graphs/{id}/data (same CDEF formula and bucket aggregation), so max matches the graph. Larger buckets smooth peaks: range=7d uses 1h buckets, range=24h 5m, range=1h/6h 60s raw. Use from/to with a smaller step for a sharper peak. Traffic series (unit bit/s) also get *_human fields like \"2.30 Gbps\". The legend array mirrors the export PNG legend for the same range: per series label, marker color, current, average and peak (= series max) with *_human text formatted exactly as in the PNG, plus peak_at/peak_at_wib. The PNG displays only the first 6 legend rows; legend returns every series.",
                 "parameters": [
                     {"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
                     {"name": "range", "in": "query", "schema": {"type": "string", "enum": ["1h", "6h", "24h", "7d", "30d", "1y"], "default": "24h"}},
                     {"name": "from", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds; overrides range with to/step"},
                     {"name": "to", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds"},
                     {"name": "step", "in": "query", "schema": {"type": "integer"}, "description": "Bucket seconds (60..86400), auto-downsampled to max 2000 points"}],
-                "responses": {"200": {"description": "Per-series max/max_at/max_at_wib/avg/min/p95/current/samples"},
+                "responses": {"200": {"description": "legend[] (label/color/current/average/peak + *_human + peak_at_wib, same values as the export PNG legend) and per-series max/max_at/max_at_wib/avg/min/p95/current/samples"},
                               "403": {"description": "Outside token ACL"}, "404": {"description": "Not found"}}}},
             "/graphs/{id}/export.png": {"get": {"summary": "Graph PNG export (scope graphs:read)",
                 "parameters": [
@@ -1223,7 +1256,7 @@ pub async fn v1_openapi() -> Response {
                               "403": {"description": "Device outside token ACL"},
                               "404": {"description": "Device not found, or no graphs visible to the token"}}}},
             "/devices/{id}/graphs/stats": {"get": {"summary": "Statistics of all graphs of one device, sorted by max descending (scope graphs:read)",
-                "description": "Same statistics as /graphs/{id}/stats for every graph of the device visible to the token, sorted by the largest series max first.",
+                "description": "Same statistics as /graphs/{id}/stats for every graph of the device visible to the token, sorted by the largest series max first. Each graph entry also carries the legend array mirroring its export PNG legend (current/average/peak per series).",
                 "parameters": [
                     {"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
                     {"name": "range", "in": "query", "schema": {"type": "string", "enum": ["1h", "6h", "24h", "7d", "30d", "1y"], "default": "24h"}},
@@ -1231,7 +1264,7 @@ pub async fn v1_openapi() -> Response {
                     {"name": "to", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds"},
                     {"name": "step", "in": "query", "schema": {"type": "integer"}, "description": "Bucket seconds (60..86400)"},
                     {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100}, "description": "Max graphs per request (default 100); more visible graphs than the default returns 400 too_many_graphs unless limit is passed"}],
-                "responses": {"200": {"description": "Graphs with per-series statistics, max first"},
+                "responses": {"200": {"description": "Graphs with legend[] and per-series statistics, max first"},
                               "400": {"description": "too_many_graphs"},
                               "403": {"description": "Device outside token ACL"},
                               "404": {"description": "Device not found, or no graphs visible to the token"}}}},
@@ -1799,7 +1832,7 @@ exceeding it returns <code>429</code> with <code>Retry-After: 60</code>.</p>
   http://HOST:8383/api/v1/graphs/123</pre>
 <pre class="lq-pre">{
   "id": 123, "title": "ROUTER-A - Traffic - ether1",
-  "device_id": 45, "device": "ROUTER-A", "unit": "bps",
+  "device_id": 45, "device": "ROUTER-A", "unit": "bit/s",
   "series": [
     {"name": "Inbound", "color": "#00CF00",
      "current": 12500000.0, "average": 9800000.0, "maximum": 21000000.0},
@@ -1831,7 +1864,7 @@ curl -H "X-API-Key: bidara_live_..." \
   "http://HOST:8383/api/v1/graphs/123/data?from=1766000000&amp;to=1766086400&amp;step=300"</pre>
 <pre class="lq-pre">{
   "graph": {"id": 123, "title": "ROUTER-A - Traffic - ether1",
-            "device_id": 45, "device": "ROUTER-A", "unit": "bps"},
+            "device_id": 45, "device": "ROUTER-A", "unit": "bit/s"},
   "range": "24h", "from": 1766000100, "to": 1766086400,
   "step": 300, "source": "metric_5m",
   "timestamps": [1766000100, 1766000400, 1766000700],
@@ -1915,19 +1948,41 @@ larger buckets smooth peaks: <code>range=7d</code> uses 1-hour buckets,
 <code>range=24h</code> 5-minute, <code>range=1h</code>/<code>6h</code>
 60-second raw samples. For a sharper peak over a custom window pass a
 smaller <code>step</code> with <code>from</code>/<code>to</code> (still
-capped at 2000 points). Traffic series (<code>unit</code> bps) also get
-<code>*_human</code> fields.</p>
+capped at 2000 points). Traffic series (<code>unit</code> bit/s) also get
+<code>*_human</code> fields. The response also carries a
+<code>legend</code> array that mirrors the legend printed under the
+export PNG for the same range — per series <code>label</code>, marker
+<code>color</code>, <code>current</code>, <code>average</code> and
+<code>peak</code> (peak = the series <code>max</code>, average = its
+<code>avg</code>), each with a <code>*_human</code> string formatted
+exactly as in the PNG (e.g. <code>"181 Mbps"</code>), plus
+<code>peak_at_wib</code> for when the peak happened. Same data window
+and formula as the PNG, so the numbers are identical; the PNG only
+prints the first 6 legend rows, <code>legend</code> returns every
+series.</p>
 <pre class="lq-pre">curl -H "Authorization: Bearer bidara_live_..." \
   "http://HOST:8383/api/v1/graphs/123/stats?range=7d"
 curl -H "X-API-Key: bidara_live_..." \
   "http://HOST:8383/api/v1/graphs/123/stats?from=1766000000&amp;to=1766604800&amp;step=300"</pre>
 <pre class="lq-pre">{
   "graph": {"id": 123, "title": "ROUTER-A - Traffic - ether1",
-            "device_id": 45, "device": "ROUTER-A", "unit": "bps"},
+            "device_id": 45, "device": "ROUTER-A", "unit": "bit/s"},
   "range": "7d", "from": 1766002800, "to": 1766606400,
   "step": 3600, "source": "metric_1h",
+  "legend": [
+    {"label": "Inbound", "color": "#16a34a",
+     "current": 1040000000.0, "current_human": "1.04 Gbps",
+     "average": 812000000.0, "average_human": "812 Mbps",
+     "peak": 2300000000.0, "peak_human": "2.3 Gbps",
+     "peak_at": 1766332800, "peak_at_wib": "2025-12-21T23:00:00+07:00"},
+    {"label": "Outbound", "color": "#2563eb",
+     "current": 260000000.0, "current_human": "260 Mbps",
+     "average": 210000000.0, "average_human": "210 Mbps",
+     "peak": 640000000.0, "peak_human": "640 Mbps",
+     "peak_at": 1766332800, "peak_at_wib": "2025-12-21T23:00:00+07:00"}
+  ],
   "series": [
-    {"name": "Inbound", "color": "#00CF00", "unit": "bps", "samples": 168,
+    {"name": "Inbound", "color": "#00CF00", "unit": "bit/s", "samples": 168,
      "max": 2300000000.0, "max_human": "2.30 Gbps",
      "max_at": 1766332800, "max_at_wib": "2025-12-21T23:00:00+07:00",
      "avg": 812000000.0, "avg_human": "812 Mbps",
@@ -1935,7 +1990,7 @@ curl -H "X-API-Key: bidara_live_..." \
      "p95": 1980000000.0, "p95_human": "1.98 Gbps",
      "current": 1040000000.0, "current_human": "1.04 Gbps",
      "current_at": 1766606400, "current_at_wib": "2025-12-25T03:00:00+07:00"},
-    {"name": "Outbound", "color": "#0000FF", "unit": "bps", "samples": 168,
+    {"name": "Outbound", "color": "#0000FF", "unit": "bit/s", "samples": 168,
      "max": 640000000.0, "max_human": "640 Mbps",
      "max_at": 1766332800, "max_at_wib": "2025-12-21T23:00:00+07:00",
      "avg": 210000000.0, "avg_human": "210 Mbps",
@@ -1967,7 +2022,7 @@ graphs = <code>404</code>.</p>
   "step": 3600, "source": "metric_1h",
   "graphs": [
     {"id": 123, "title": "ROUTER-A - Traffic - ether1", "device_id": 45,
-     "device": "ROUTER-A", "unit": "bps",
+     "device": "ROUTER-A", "unit": "bit/s",
      "max": 2300000000.0, "max_human": "2.30 Gbps",
      "series": [ {"name": "Inbound", "max": 2300000000.0,
                   "max_human": "2.30 Gbps", "samples": 168} ]},
@@ -1977,8 +2032,9 @@ graphs = <code>404</code>.</p>
      "series": [ {"name": "avg", "max": 48.2, "samples": 168} ]}
   ]
 }</pre>
-<p>Each graph entry carries the full per-series statistics exactly as in
-section 8 (abbreviated above).</p>
+<p>Each graph entry carries the <code>legend</code> array (the export PNG
+legend values: current/average/peak per series) and the full per-series
+statistics exactly as in section 8 (abbreviated above).</p>
 
 <h3>10. Monitor status — <code>GET /api/v1/status</code> <button type="button" class="lq-try" data-ep="status">Try</button></h3>
 <p>Up/down summary plus the down devices (max 100), including Advanced
@@ -2335,6 +2391,57 @@ mod tests {
         assert_eq!(empty.samples, 0);
         assert_eq!(empty.max, None);
         assert_eq!(empty.p95, None);
+    }
+
+
+    #[test]
+    fn legend_mirrors_png_values() {
+        // Nilai legend = current/average/maximum SeriesOut yang sama
+        // yang dirender export PNG; peak_at dari titik max.
+        let resp = graph::GraphResponse {
+            graph_id: 1,
+            title: "ROUTER-A - Traffic".into(),
+            unit: "bit/s".into(),
+            range: "7d".into(),
+            source: "metric_1h".into(),
+            bucket_secs: 3600,
+            timestamps: vec![1_766_000_000, 1_766_003_600, 1_766_007_200],
+            series: vec![
+                graph::SeriesOut {
+                    name: "Inbound".into(),
+                    color: "#00CF00".into(),
+                    item_type: 7,
+                    values: vec![Some(100e6), Some(233e6), Some(181e6)],
+                    current: Some(181e6),
+                    average: Some(137e6),
+                    maximum: Some(233e6),
+                },
+                graph::SeriesOut {
+                    name: "Outbound".into(),
+                    color: "#0000FF".into(),
+                    item_type: 7,
+                    values: vec![Some(10e6), Some(20.4e6), Some(13.9e6)],
+                    current: Some(13.9e6),
+                    average: Some(11.5e6),
+                    maximum: Some(20.4e6),
+                },
+            ],
+        };
+        let legend = legend_json(&resp);
+        assert_eq!(legend.len(), 2);
+        assert_eq!(legend[0]["label"], "Inbound");
+        assert_eq!(legend[0]["color"], "#16a34a");
+        assert_eq!(legend[0]["current"], 181e6);
+        assert_eq!(legend[0]["current_human"], "181 Mbps");
+        assert_eq!(legend[0]["average_human"], "137 Mbps");
+        assert_eq!(legend[0]["peak"], 233e6);
+        assert_eq!(legend[0]["peak_human"], "233 Mbps");
+        assert_eq!(legend[0]["peak_at"], 1_766_003_600);
+        assert_eq!(legend[1]["color"], "#2563eb");
+        assert_eq!(legend[1]["current_human"], "13.9 Mbps");
+        assert_eq!(legend[1]["peak_human"], "20.4 Mbps");
+        // human_value menerima unit bit/s yang sebenarnya dipakai graph.
+        assert_eq!(human_value(Some(2.3e9), "bit/s").as_deref(), Some("2.30 Gbps"));
     }
 
     #[test]
