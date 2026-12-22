@@ -5,30 +5,40 @@
 /// Terapkan migrasi yang belum jalan (idempoten via tabel
 /// `schema_migrations`). Dipakai server & importer saat start.
 pub async fn migrate(pool: &sqlx::postgres::PgPool) -> Result<Vec<&'static str>, sqlx::Error> {
+    // Satu koneksi untuk seluruh migrasi agar advisory lock konsisten.
+    let mut conn = pool.acquire().await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS schema_migrations (         name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
+    // Server + poller start bersamaan: kunci migrasi agar seed tidak
+    // jalan dua kali (race check-then-insert schema_migrations).
+    sqlx::query("SELECT pg_advisory_lock(727272)")
+        .execute(&mut *conn)
+        .await?;
     let mut applied = Vec::new();
     for (name, sql) in MIGRATIONS {
         let done: Option<String> =
             sqlx::query_scalar("SELECT name FROM schema_migrations WHERE name=$1")
                 .bind(name)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?;
         if done.is_none() {
             // raw_sql: file migrasi berisi banyak statement + BEGIN/COMMIT
             sqlx::raw_sql(sqlx::AssertSqlSafe((*sql).to_owned()))
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?;
-            sqlx::query("INSERT INTO schema_migrations(name) VALUES($1)")
+            sqlx::query("INSERT INTO schema_migrations(name) VALUES($1) ON CONFLICT DO NOTHING")
                 .bind(name)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?;
             applied.push(*name);
         }
     }
+    let _ = sqlx::query("SELECT pg_advisory_unlock(727272)")
+        .execute(&mut *conn)
+        .await;
     Ok(applied)
 }
 
@@ -113,6 +123,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0020_vendor_templates",
         include_str!("../migrations/0020_vendor_templates.sql"),
     ),
+    (
+        "0021_template_dedupe",
+        include_str!("../migrations/0021_template_dedupe.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -121,7 +135,7 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 20);
+        assert_eq!(MIGRATIONS.len(), 21);
         assert!(MIGRATIONS[0].1.contains("CREATE TABLE devices"));
         assert!(MIGRATIONS[1].1.contains("create_hypertable"));
         assert!(MIGRATIONS[2].1.contains("CREATE TABLE plugins"));
