@@ -341,8 +341,10 @@ async fn load_items(pool: &PgPool, cfg: &EngineConfig) -> Result<Vec<Item>, sqlx
                 s.min_value, s.max_value, s.heartbeat_secs \
          FROM poller_items p \
          LEFT JOIN devices d ON d.id = p.device_id \
-         LEFT JOIN series s ON s.legacy_data_source_id = p.legacy_data_source_id \
-              AND (p.rrd_name = '' OR s.name = p.rrd_name) \
+         LEFT JOIN series s ON (p.rrd_name = '' OR s.name = p.rrd_name) \
+              AND ((p.data_source_id IS NOT NULL AND s.data_source_id = p.data_source_id) \
+                   OR (p.data_source_id IS NULL \
+                       AND s.legacy_data_source_id = p.legacy_data_source_id)) \
          WHERE ($1 = 0 OR p.device_id IN (SELECT device_id FROM chosen)) \
            AND COALESCE(d.disabled, FALSE) = FALSE \
          ORDER BY p.device_id NULLS LAST, p.id, s.legacy_id",

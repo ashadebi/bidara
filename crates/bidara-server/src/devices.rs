@@ -3132,9 +3132,10 @@ async fn create_one_graph(
     .fetch_optional(db)
     .await
     .map_err(|e| e.to_string())?;
-    if let Some(gid) = existing {
-        return Ok((gid, false));
-    }
+    // Graph sudah ada: tetap lanjut memastikan data source/series/
+    // poller item-nya ada (repair graph lama tanpa poller item),
+    // graph_items tidak diduplikasi.
+    let existing_graph = existing;
     let graph_template_id: Option<i64> =
         sqlx::query_scalar("SELECT id FROM graph_templates WHERE name=$1 ORDER BY id LIMIT 1")
             .bind(&sp.graph_template)
@@ -3188,7 +3189,7 @@ async fn create_one_graph(
             None => sqlx::query_scalar(
                 "INSERT INTO series (device_id, data_input_method_id, name, ds_type, \
                  heartbeat_secs, active, data_source_id, legacy_data_source_id, poll_arg1) \
-                 VALUES ($1,$2,$3,$4,120,true,$5,$5,$6) RETURNING id",
+                 VALUES ($1,$2,$3,$4,120,true,$5,-$5,$6) RETURNING id",
             )
             .bind(dev.id)
             .bind(input_method_id)
@@ -3201,11 +3202,15 @@ async fn create_one_graph(
             .map_err(|e| e.to_string())?,
         };
         // Poller item SNMP action 0, idempoten per (ds, series name).
+        // legacy_data_source_id DS lokal = -ds_id: ruang legacy_id impor
+        // Cacti tumpang tindih dengan id DS lokal, memakai +ds_id membuat
+        // item ini menimpa poller item impor (bug graph tanpa data).
         sqlx::query(
             "INSERT INTO poller_items (legacy_data_source_id, data_source_id, device_id, \
-             action, hostname, rrd_name, rrd_step, arg1) VALUES ($1,$1,$2,0,$3,$4,60,$5) \
+             action, hostname, rrd_name, rrd_step, arg1) VALUES (-$1,$1,$2,0,$3,$4,60,$5) \
              ON CONFLICT (legacy_data_source_id, rrd_name, action) \
-             DO UPDATE SET arg1=EXCLUDED.arg1, hostname=EXCLUDED.hostname, device_id=EXCLUDED.device_id",
+             DO UPDATE SET arg1=EXCLUDED.arg1, hostname=EXCLUDED.hostname, \
+             device_id=EXCLUDED.device_id, data_source_id=EXCLUDED.data_source_id",
         )
         .bind(ds_id)
         .bind(dev.id)
@@ -3218,15 +3223,21 @@ async fn create_one_graph(
         series_ids.push((sid, s));
     }
 
-    let graph_id: i64 = sqlx::query_scalar(
-        "INSERT INTO graphs (device_id, graph_template_id, title) VALUES ($1,$2,$3) RETURNING id",
-    )
-    .bind(dev.id)
-    .bind(graph_template_id)
-    .bind(&sp.title)
-    .fetch_one(db)
-    .await
-    .map_err(|e| e.to_string())?;
+    let graph_id: i64 = match existing_graph {
+        Some(gid) => gid,
+        None => sqlx::query_scalar(
+            "INSERT INTO graphs (device_id, graph_template_id, title) VALUES ($1,$2,$3) RETURNING id",
+        )
+        .bind(dev.id)
+        .bind(graph_template_id)
+        .bind(&sp.title)
+        .fetch_one(db)
+        .await
+        .map_err(|e| e.to_string())?,
+    };
+    if existing_graph.is_some() {
+        return Ok((graph_id, false));
+    }
 
     let colors = ["00CF00", "002A97", "FF8000", "F51D30"];
     let mut seq = 1i32;
@@ -3421,7 +3432,7 @@ mod tests {
     use super::{
         create_graphs_bar, device_form_html, fingerprint_from_parts, fmt_wib, format_uptime,
         group_specs, probe_alert_html, snmp_value_display, spec, ss, validate_query_oid,
-        DiscoveryCache, GraphSpec,
+        create_one_graph, DiscoveryCache, DeviceRow, GraphSpec, SeriesSpec,
     };
     use bidara_poller::snmp::SnmpValue;
 
@@ -3637,5 +3648,77 @@ mod tests {
         assert!(html.contains("id=\"snmp-query-run\""));
         assert!(html.contains("/admin/devices/snmp-query"));
         assert!(html.contains("Open Create Graphs"));
+    }
+
+    /// Regresi: DS lokal yang id-nya sama dengan legacy_id DS impor
+    /// tidak boleh menimpa poller item impor; graph baru wajib punya
+    /// poller item sendiri (legacy negatif).
+    #[tokio::test]
+    #[ignore = "butuh DATABASE_URL"]
+    async fn create_graph_legacy_collision_keeps_both_poller_items() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let db = sqlx::PgPool::connect(&url).await.unwrap();
+        let tag = format!("legacy-collision-{}", std::process::id());
+        let dev_id: i64 = sqlx::query_scalar(
+            "INSERT INTO devices (description, hostname) VALUES ($1,'10.0.0.99') RETURNING id",
+        ).bind(&tag).fetch_one(&db).await.unwrap();
+        let title = format!("{tag} - Traffic - ether9");
+        // DS lokal yang akan dipakai ulang create_one_graph.
+        let local_ds: i64 = sqlx::query_scalar(
+            "INSERT INTO data_sources (device_id, name, name_cache) VALUES ($1,$2,$2) RETURNING id",
+        ).bind(dev_id).bind(&title).fetch_one(&db).await.unwrap();
+        // DS impor dengan legacy_id == id DS lokal + poller item-nya.
+        let imported_ds: i64 = sqlx::query_scalar(
+            "INSERT INTO data_sources (legacy_id, device_id, name, name_cache) \
+             VALUES ($1,$2,$3,$3) RETURNING id",
+        ).bind(local_ds).bind(dev_id).bind(&tag).fetch_one(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO poller_items (legacy_data_source_id, data_source_id, device_id, \
+             action, hostname, rrd_name, arg1) VALUES ($1,$2,$3,0,'10.0.0.1','traffic_in','.1.2.3.4')",
+        ).bind(local_ds).bind(imported_ds).bind(dev_id).execute(&db).await.unwrap();
+
+        let dev = DeviceRow {
+            id: dev_id, description: tag.clone(), hostname: "10.0.0.99".into(),
+            host_template_id: None, snmp_version: 2, snmp_port: 161,
+            snmp_timeout_ms: 1000, snmp_retries: 1, snmp_max_oid: 10,
+            availability_method: 0, ping_method: None, ping_port: None,
+            ping_timeout_ms: 1000, ping_retries: 1, notes: String::new(),
+            disabled: false, has_community: false, v3_username: String::new(),
+            v3_auth_protocol: String::new(), v3_priv_protocol: String::new(),
+            v3_context_name: String::new(), has_v3_auth: false, has_v3_priv: false,
+        };
+        let sp = GraphSpec {
+            key: tag.clone(), section: "Interfaces Traffic".into(), title: title.clone(),
+            detail: String::new(), graph_template: "Interface - Traffic (bits/sec)".into(),
+            series: vec![SeriesSpec {
+                name: "traffic_in".into(), ds_type: "counter".into(),
+                oid: ".1.3.6.1.2.1.31.1.1.1.6.9".into(), multiplier: Some(8.0),
+                label: "Inbound".into(),
+            }],
+        };
+        let (gid, created) = create_one_graph(&db, &dev, &sp, None).await.unwrap();
+        assert!(created);
+        let new_item: (i64, String) = sqlx::query_as(
+            "SELECT legacy_data_source_id, hostname FROM poller_items \
+             WHERE data_source_id=$1 AND rrd_name='traffic_in'",
+        ).bind(local_ds).fetch_one(&db).await.unwrap();
+        assert_eq!(new_item, (-local_ds, "10.0.0.99".to_string()));
+        let imported_item: (i64, String, String) = sqlx::query_as(
+            "SELECT legacy_data_source_id, hostname, arg1 FROM poller_items \
+             WHERE data_source_id=$1 AND rrd_name='traffic_in'",
+        ).bind(imported_ds).fetch_one(&db).await.unwrap();
+        assert_eq!(imported_item, (local_ds, "10.0.0.1".to_string(), ".1.2.3.4".to_string()));
+
+        for q in [
+            "DELETE FROM graph_items WHERE graph_id=$1",
+            "DELETE FROM graphs WHERE id=$1",
+        ] { sqlx::query(q).bind(gid).execute(&db).await.unwrap(); }
+        sqlx::query("DELETE FROM poller_items WHERE data_source_id IN ($1,$2)")
+            .bind(local_ds).bind(imported_ds).execute(&db).await.unwrap();
+        sqlx::query("DELETE FROM series WHERE data_source_id IN ($1,$2)")
+            .bind(local_ds).bind(imported_ds).execute(&db).await.unwrap();
+        sqlx::query("DELETE FROM data_sources WHERE id IN ($1,$2)")
+            .bind(local_ds).bind(imported_ds).execute(&db).await.unwrap();
+        sqlx::query("DELETE FROM devices WHERE id=$1").bind(dev_id).execute(&db).await.unwrap();
     }
 }

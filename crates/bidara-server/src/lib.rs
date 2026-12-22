@@ -1026,7 +1026,7 @@ pub(crate) async fn enable_advanced_ping(db: &PgPool, device_id: i64) -> Result<
             "INSERT INTO series (device_id, data_template_id, data_input_method_id, \
              name, ds_type, heartbeat_secs, min_value, max_value, active, data_source_id, \
              legacy_data_source_id) \
-             VALUES ($1,$2,$3,$4,'gauge',$5,0,$6,true,$7,$7) RETURNING id",
+             VALUES ($1,$2,$3,$4,'gauge',$5,0,$6,true,$7,-$7) RETURNING id",
         )
         .bind(device_id)
         .bind(data_template_id)
@@ -1042,7 +1042,7 @@ pub(crate) async fn enable_advanced_ping(db: &PgPool, device_id: i64) -> Result<
     }
     sqlx::query(
         "INSERT INTO poller_items (legacy_data_source_id, data_source_id, device_id, \
-         action, hostname, rrd_step, arg1) VALUES ($1,$1,$2,2,$3,60,$4)",
+         action, hostname, rrd_step, arg1) VALUES (-$1,$1,$2,2,$3,60,$4)",
     )
     .bind(ds_id)
     .bind(device_id)
@@ -1462,7 +1462,8 @@ fn graph_chart_html(
     <div class="bg-tooltip"></div>
   </div>
   <div class="bg-empty"><b>No data in this range yet</b><br>
-    Native errorimage placeholder: shown automatically when data is empty/error.</div>
+    New graphs appear after the next poller cycle (within a minute);
+    traffic counters need two samples for the first rate.</div>
   <div class="bg-legend"></div>
 </div>
 <script src="/assets/uPlot.iife.min.js"></script>
@@ -5174,7 +5175,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 22);
+        assert_eq!(h.migrations, 23);
     }
 
     #[test]

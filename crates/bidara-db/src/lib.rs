@@ -131,6 +131,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0022_discovery_cache",
         include_str!("../migrations/0022_discovery_cache.sql"),
     ),
+    (
+        "0023_local_ds_legacy_namespace",
+        include_str!("../migrations/0023_local_ds_legacy_namespace.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -139,7 +143,7 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 22);
+        assert_eq!(MIGRATIONS.len(), 23);
         assert!(MIGRATIONS[0].1.contains("CREATE TABLE devices"));
         assert!(MIGRATIONS[1].1.contains("create_hypertable"));
         assert!(MIGRATIONS[2].1.contains("CREATE TABLE plugins"));
