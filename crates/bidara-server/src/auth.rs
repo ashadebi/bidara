@@ -44,7 +44,9 @@ pub const PERMISSIONS: &[&str] = &[
     "mikrotik_users.view",
     "superlinks.view",
     "data_queries.view",
+    "data_queries.edit",
     "data_input_methods.view",
+    "data_input_methods.edit",
     "templates.view",
     "templates.edit",
     "import_export.view",
@@ -253,7 +255,12 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         "/admin/mikrotik-users" => "mikrotik_users.view",
         "/admin/superlinks" | "/topology" => "topology.view",
         "/admin/data-queries" => "data_queries.view",
+        "/admin/data-queries/bulk" => "data_queries.edit",
         "/admin/data-inputs" => "data_input_methods.view",
+        "/admin/data-inputs/bulk" => "data_input_methods.edit",
+        "/admin/data-sources/bulk" => "data_sources.edit",
+        "/admin/graph-templates/bulk" | "/admin/host-templates/bulk"
+        | "/admin/data-templates/bulk" => "templates.edit",
         "/admin/graph-templates"
         | "/admin/host-templates"
         | "/admin/data-templates"

@@ -23,6 +23,7 @@ pub mod alarm;
 pub mod api;
 pub mod auth;
 pub mod backup;
+pub mod bulk;
 pub mod devices;
 pub mod export_png;
 pub mod graph;
@@ -2118,6 +2119,8 @@ async fn table_page(
     acl_bind: bool,
     path: &str,
     q: &str,
+    bulk_entity: Option<&str>,
+    msg: Option<&str>,
 ) -> Html<String> {
     let q = q.trim();
     let mut body = format!(
@@ -2126,6 +2129,9 @@ async fn table_page(
          <a class=\"btn-clear\" href=\"{path}\">Clear</a></form><p>{intro}</p>",
         esc(q)
     );
+    if let Some(msg) = msg {
+        let _ = write!(body, "<div class=\"notice\">{}</div>", esc(msg));
+    }
     match &state.db {
         None => body.push_str("<p><b>Database not connected.</b></p>"),
         Some(db) => {
@@ -2137,11 +2143,27 @@ async fn table_page(
             query = query.bind(search_pattern(q));
             match query.fetch_all(db).await {
                 Ok(recs) => {
+                    let spec = bulk_entity.and_then(bulk::spec);
+                    let can_delete = spec.as_ref().is_some_and(|sp| {
+                        user.as_ref().is_some_and(|u| u.can(sp.permission))
+                    });
+                    if let Some(sp) = &spec {
+                        let _ = write!(
+                            body,
+                            "<form method=\"post\" action=\"/admin/{}/bulk\">\
+                             <input type=\"hidden\" name=\"q\" value=\"{}\">",
+                            sp.entity,
+                            esc(q)
+                        );
+                    }
                     body.push_str("<table class=\"data\"><tr>");
                     for h in headers {
                         let _ = write!(body, "<th>{} **</th>", esc(h));
                     }
-                    body.push_str("<th></th></tr>");
+                    if spec.is_some() {
+                        body.push_str("<th></th>");
+                    }
+                    body.push_str("</tr>");
                     for r in &recs {
                         body.push_str("<tr>");
                         for idx in 0..headers.len() {
@@ -2158,17 +2180,21 @@ async fn table_page(
                                 .unwrap_or_default();
                             let _ = write!(body, "<td>{}</td>", esc(&v));
                         }
-                        body.push_str("<td><input type=\"checkbox\"></td></tr>");
+                        if spec.is_some() {
+                            // Kolom ID selalu indeks 1 pada halaman entitas.
+                            let id: i64 = r.try_get(1).unwrap_or_default();
+                            let _ = write!(
+                                body,
+                                "<td><input type=\"checkbox\" name=\"item\" value=\"{id}\"{}></td>",
+                                if can_delete { "" } else { " disabled" }
+                            );
+                        }
+                        body.push_str("</tr>");
                     }
                     body.push_str("</table>");
                     let _ = write!(
                         body,
-                        "<div class=\"pagination\">{} rows{}</div>\
-                         <div class=\"bulkbar\">Choose an action: \
-                         <select><option>Delete</option><option>Duplicate</option></select> \
-                         <input type=\"submit\" value=\"Go\" disabled> \
-                         (bulk actions not active yet) &nbsp; Select All \
-                         <input type=\"checkbox\" disabled></div>",
+                        "<div class=\"pagination\">{} rows{}</div>",
                         recs.len(),
                         if q.is_empty() {
                             String::new()
@@ -2176,6 +2202,25 @@ async fn table_page(
                             format!(" matching search \"{}\"", esc(q))
                         }
                     );
+                    if let Some(sp) = &spec {
+                        let _ = write!(
+                            body,
+                            "<div class=\"bulkbar\">Choose an action: \
+                             <select name=\"action\"><option value=\"delete\">Delete</option></select> \
+                             <input type=\"submit\" value=\"Go\"{}> {} &nbsp; Select All \
+                             <input type=\"checkbox\"{} onclick=\"var c=this.checked;\
+                             this.form.querySelectorAll('input[name=item]').forEach(function(b){{b.checked=c}})\">\
+                             </div></form>",
+                            if can_delete { "" } else { " disabled" },
+                            if can_delete {
+                                "(bulk action for checked items; in-use items are skipped)"
+                            } else {
+                                "(delete requires permission)"
+                            },
+                            if can_delete { "" } else { " disabled" }
+                        );
+                        let _ = sp;
+                    }
                 }
                 Err(e) => {
                     let _ = write!(body, "<p>Query failed: {}</p>", esc(&e.to_string()));
@@ -2574,6 +2619,8 @@ async fn aggregate_page(
         false,
         "/admin/aggregate",
         params.get("q").map_or("", String::as_str),
+        None,
+        params.get("msg").map(String::as_str),
     )
     .await
 }
@@ -2601,6 +2648,8 @@ async fn cleanup_page(
         false,
         "/admin/data-cleanup",
         params.get("q").map_or("", String::as_str),
+        None,
+        params.get("msg").map(String::as_str),
     )
     .await
 }
@@ -2637,6 +2686,8 @@ async fn settings_page(
         false,
         "/admin/settings",
         params.get("q").map_or("", String::as_str),
+        None,
+        params.get("msg").map(String::as_str),
     )
     .await;
     html.0 = html.0.replace(
@@ -2918,6 +2969,8 @@ async fn audit_page(
         false,
         "/admin/audit",
         params.get("q").map_or("", String::as_str),
+        None,
+        params.get("msg").map(String::as_str),
     )
     .await
 }
@@ -4379,7 +4432,7 @@ async fn roles_submit(
 // ---------- Halaman menu lain (data nyata / antrean jujur) ----------
 
 macro_rules! list_page {
-    ($name:ident, $path:expr, $title:expr, $intro:expr, $headers:expr, $sql:expr, $acl:expr) => {
+    ($name:ident, $path:expr, $title:expr, $intro:expr, $headers:expr, $sql:expr, $acl:expr, $bulk:expr) => {
         async fn $name(
             State(state): State<AppState>,
             Extension(user): Extension<Option<CurrentUser>>,
@@ -4396,6 +4449,8 @@ macro_rules! list_page {
                 $acl,
                 $path,
                 params.get("q").map_or("", String::as_str),
+                $bulk,
+                params.get("msg").map(String::as_str),
             )
             .await
         }
@@ -4412,7 +4467,9 @@ list_page!(
             CASE WHEN active THEN 'yes' ELSE 'no' END \
      FROM data_sources WHERE ($1::bigint[] IS NULL OR device_id=ANY($1)) \
      ORDER BY id LIMIT 300",
-    true
+    true,
+    Some("data-sources")
+
 );
 list_page!(
     retention_page,
@@ -4425,7 +4482,9 @@ list_page!(
     &["Continuous Aggregate", "Materialized Only", "Compression"],
     "SELECT view_name, materialized_only::text, compression_enabled::text \
      FROM timescaledb_information.continuous_aggregates ORDER BY view_name",
-    false
+    false,
+    None
+
 );
 list_page!(
     data_queries_page,
@@ -4434,7 +4493,9 @@ list_page!(
     "Imported data queries (SNMP queries); XML definitions preserved.",
     &["Name", "ID", "XML Path"],
     "SELECT name, id, xml_path FROM data_queries ORDER BY name LIMIT 300",
-    false
+    false,
+    Some("data-queries")
+
 );
 list_page!(
     data_inputs_page,
@@ -4444,7 +4505,9 @@ list_page!(
      in the poller (see the Poller page).",
     &["Name", "ID", "Type"],
     "SELECT name, id, type_id::bigint FROM data_input_methods ORDER BY name LIMIT 300",
-    false
+    false,
+    Some("data-inputs")
+
 );
 list_page!(
     graph_templates_page,
@@ -4453,7 +4516,9 @@ list_page!(
     "Imported graph templates.",
     &["Title", "ID"],
     "SELECT name, id FROM graph_templates ORDER BY name LIMIT 300",
-    false
+    false,
+    Some("graph-templates")
+
 );
 list_page!(
     host_templates_page,
@@ -4462,7 +4527,9 @@ list_page!(
     "Imported host templates.",
     &["Title", "ID"],
     "SELECT name, id FROM host_templates ORDER BY name LIMIT 300",
-    false
+    false,
+    Some("host-templates")
+
 );
 list_page!(
     data_templates_page,
@@ -4471,7 +4538,9 @@ list_page!(
     "Imported data templates.",
     &["Title", "ID"],
     "SELECT name, id FROM data_templates ORDER BY name LIMIT 300",
-    false
+    false,
+    Some("data-templates")
+
 );
 
 async fn placeholder_page(
@@ -4747,6 +4816,7 @@ pub fn router_with_state(state: AppState) -> Router {
             axum::routing::post(trees::tree_item_move),
         )
         .route("/admin/data-sources", get(data_sources_page))
+        .route("/admin/{entity}/bulk", axum::routing::post(bulk::bulk_submit))
         .route("/admin/retention", get(retention_page))
         .route("/admin/devices", get(devices_page))
         .route(
