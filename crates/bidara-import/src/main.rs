@@ -56,6 +56,17 @@ fn gf(r: &MySqlRow, col: &str) -> Option<f64> {
 fn s(r: &MySqlRow, col: &str) -> String {
     gs(r, col).unwrap_or_default()
 }
+/// Default Bidara SNMPv2 sejak awal: Cacti lama menyimpan 1 sebagai
+/// default yang tidak jelas, jadi 1/kosong/invalid dipetakan ke 2.
+/// 0 (SNMP not in use) dan 3 dipertahankan apa adanya.
+fn map_snmp_version(v: i64) -> i16 {
+    match v {
+        0 => 0,
+        3 => 3,
+        _ => 2,
+    }
+}
+
 fn i(r: &MySqlRow, col: &str) -> i64 {
     gi(r, col).unwrap_or(0)
 }
@@ -345,7 +356,7 @@ async fn main() -> Result<(), BoxErr> {
         .bind(s(r, "description"))
         .bind(s(r, "hostname"))
         .bind(gs(r, "snmp_community"))
-        .bind(i(r, "snmp_version") as i16)
+        .bind(map_snmp_version(i(r, "snmp_version")))
         .bind(i(r, "snmp_port") as i32)
         .bind(i(r, "snmp_timeout") as i32)
         .bind(i(r, "availability_method") as i16)
@@ -738,6 +749,15 @@ mod tests {
         assert!(is_sensitive_setting("mail_smtp_password"));
         assert!(!is_sensitive_setting("poller_interval"));
         assert!(!is_sensitive_setting("path_rrdtool"));
+    }
+
+    #[test]
+    fn snmp_version_defaults_to_v2() {
+        assert_eq!(map_snmp_version(0), 0);
+        assert_eq!(map_snmp_version(1), 2);
+        assert_eq!(map_snmp_version(2), 2);
+        assert_eq!(map_snmp_version(3), 3);
+        assert_eq!(map_snmp_version(99), 2);
     }
 
     #[test]
