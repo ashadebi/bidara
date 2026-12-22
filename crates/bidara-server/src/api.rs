@@ -514,6 +514,284 @@ pub async fn v1_graph_data(
     }
 }
 
+/// Statistik satu series dari titik-titik respons graph yang sama
+/// dengan /data (formula CDEF + bucket agregasi yang sama), jadi
+/// max di sini konsisten dengan yang terlihat di graph.
+#[derive(Debug, Clone, PartialEq)]
+struct SeriesStats {
+    samples: usize,
+    max: Option<f64>,
+    max_at: Option<i64>,
+    avg: Option<f64>,
+    min: Option<f64>,
+    p95: Option<f64>,
+    current: Option<f64>,
+    current_at: Option<i64>,
+}
+
+fn series_stats(timestamps: &[i64], values: &[Option<f64>]) -> SeriesStats {
+    let pts: Vec<(i64, f64)> = timestamps
+        .iter()
+        .copied()
+        .zip(values.iter().copied())
+        .filter_map(|(ts, v)| v.filter(|x| x.is_finite()).map(|x| (ts, x)))
+        .collect();
+    if pts.is_empty() {
+        return SeriesStats {
+            samples: 0,
+            max: None,
+            max_at: None,
+            avg: None,
+            min: None,
+            p95: None,
+            current: None,
+            current_at: None,
+        };
+    }
+    let (max_at, max) = pts
+        .iter()
+        .copied()
+        .fold(pts[0], |a, b| if b.1 > a.1 { b } else { a });
+    let min = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let avg = pts.iter().map(|p| p.1).sum::<f64>() / pts.len() as f64;
+    let mut sorted: Vec<f64> = pts.iter().map(|p| p.1).collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // p95 nearest-rank: nilai terkecil yang >= 95% sampel.
+    let rank = ((0.95 * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
+    let (current_at, current) = pts[pts.len() - 1];
+    SeriesStats {
+        samples: pts.len(),
+        max: Some(max),
+        max_at: Some(max_at),
+        avg: Some(avg),
+        min: Some(min),
+        p95: Some(sorted[rank - 1]),
+        current: Some(current),
+        current_at: Some(current_at),
+    }
+}
+
+/// Format manusiawi hanya untuk unit traffic (bps): "2.30 Gbps".
+fn human_value(v: Option<f64>, unit: &str) -> Option<String> {
+    if unit.eq_ignore_ascii_case("bps") {
+        v.map(|x| crate::reports::fmt_bps(Some(x)))
+    } else {
+        None
+    }
+}
+
+fn series_stats_json(resp: &graph::GraphResponse) -> Vec<serde_json::Value> {
+    resp.series
+        .iter()
+        .map(|s| {
+            let st = series_stats(&resp.timestamps, &s.values);
+            serde_json::json!({
+                "name": s.name, "color": s.color, "unit": resp.unit,
+                "samples": st.samples,
+                "max": st.max, "max_human": human_value(st.max, &resp.unit),
+                "max_at": st.max_at,
+                "max_at_wib": st.max_at.map(fmt_ts_iso),
+                "avg": st.avg, "avg_human": human_value(st.avg, &resp.unit),
+                "min": st.min, "min_human": human_value(st.min, &resp.unit),
+                "p95": st.p95, "p95_human": human_value(st.p95, &resp.unit),
+                "current": st.current,
+                "current_human": human_value(st.current, &resp.unit),
+                "current_at": st.current_at,
+                "current_at_wib": st.current_at.map(fmt_ts_iso),
+            })
+        })
+        .collect()
+}
+
+/// Max terbesar di antara semua series satu graph (untuk urutan).
+fn graph_max(resp: &graph::GraphResponse) -> Option<f64> {
+    resp.series
+        .iter()
+        .filter_map(|s| series_stats(&resp.timestamps, &s.values).max)
+        .fold(None, |a: Option<f64>, b| {
+            Some(a.map_or(b, |x| x.max(b)))
+        })
+}
+
+pub async fn v1_graph_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let (db, token) = match authenticate(&state, &headers, "graphs:read").await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (title, device_id, device) = match graph_meta(&db, &token, id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (spec, end) = data_window(&params);
+    let resp = match fetch_graph_response_at(&state, &token.synthetic_user(), id, spec, end).await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return err(
+                StatusCode::FORBIDDEN,
+                "out_of_scope",
+                "graph is outside this token's ACL",
+            )
+        }
+    };
+    auth::audit(
+        &db,
+        None,
+        &format!("api:{}", token.name),
+        "api_graph_stats",
+        &format!("graph {id} range={}", spec.name),
+        &client_ip(&headers),
+    )
+    .await;
+    Json(serde_json::json!({
+        "graph": {"id": id, "title": title, "device_id": device_id,
+                  "device": device, "unit": resp.unit},
+        "range": resp.range,
+        "from": resp.timestamps.first().copied(),
+        "to": resp.timestamps.last().copied(),
+        "step": resp.bucket_secs,
+        "source": resp.source,
+        "series": series_stats_json(&resp),
+    }))
+    .into_response()
+}
+
+/// Statistik (max/avg/min/p95/current per series) semua graph satu
+/// device, urut max terbesar dulu. Scope/ACL persis device graphs.
+pub async fn v1_device_graphs_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let (db, token) = match authenticate(&state, &headers, "graphs:read").await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !token.device_allowed(Some(device_id)) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "out_of_scope",
+            "device is outside this token's ACL",
+        );
+    }
+    let device = sqlx::query("SELECT description FROM devices WHERE id=$1")
+        .bind(device_id)
+        .fetch_optional(&db)
+        .await
+        .ok()
+        .flatten();
+    let Some(device) = device else {
+        return err(
+            StatusCode::NOT_FOUND,
+            "device_not_found",
+            "device does not exist",
+        );
+    };
+    let description: String = device.get("description");
+    let limit_param: Option<i64> = params.get("limit").and_then(|v| v.parse().ok());
+    let limit = limit_param.unwrap_or(100).clamp(1, 100);
+    let rows = sqlx::query(
+        "SELECT g.id, g.title FROM graphs g \
+         WHERE g.device_id=$1 AND ($2::bigint[] IS NULL OR g.id=ANY($2)) \
+         ORDER BY g.id",
+    )
+    .bind(device_id)
+    .bind(&token.graph_ids)
+    .fetch_all(&db)
+    .await
+    .unwrap_or_default();
+    if rows.is_empty() {
+        return err(
+            StatusCode::NOT_FOUND,
+            "no_graphs",
+            "device has no graphs visible to this token",
+        );
+    }
+    if rows.len() as i64 > limit && limit_param.is_none() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "too_many_graphs",
+            &format!(
+                "device has {} graphs visible to this token, max {limit} per request; \
+                 pass limit=N (1..100) for the first N",
+                rows.len()
+            ),
+        );
+    }
+    let rows = &rows[..(limit as usize).min(rows.len())];
+    let (spec, end) = data_window(&params);
+    let mut graphs: Vec<(Option<f64>, serde_json::Value)> = Vec::with_capacity(rows.len());
+    let mut window: Option<(Option<i64>, Option<i64>, i64, String)> = None;
+    for row in rows {
+        let graph_id: i64 = row.get("id");
+        let title: String = row.get("title");
+        let resp =
+            match fetch_graph_response_at(&state, &token.synthetic_user(), graph_id, spec, end)
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+        if window.is_none() {
+            window = Some((
+                resp.timestamps.first().copied(),
+                resp.timestamps.last().copied(),
+                resp.bucket_secs,
+                resp.source.clone(),
+            ));
+        }
+        let max = graph_max(&resp);
+        graphs.push((
+            max,
+            serde_json::json!({
+                "id": graph_id, "title": title, "device_id": device_id,
+                "device": description, "unit": resp.unit,
+                "max": max, "max_human": human_value(max, &resp.unit),
+                "series": series_stats_json(&resp),
+            }),
+        ));
+    }
+    if graphs.is_empty() {
+        return err(
+            StatusCode::NOT_FOUND,
+            "no_graphs",
+            "device has no graphs visible to this token",
+        );
+    }
+    graphs.sort_by(|a, b| {
+        b.0.unwrap_or(f64::NEG_INFINITY)
+            .partial_cmp(&a.0.unwrap_or(f64::NEG_INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    auth::audit(
+        &db,
+        None,
+        &format!("api:{}", token.name),
+        "api_device_graphs_stats",
+        &format!(
+            "device {device_id} graphs={} range={}",
+            graphs.len(),
+            spec.name
+        ),
+        &client_ip(&headers),
+    )
+    .await;
+    let (from, to, step, source) = window.unwrap_or((None, None, spec.bucket_secs, String::new()));
+    Json(serde_json::json!({
+        "device": {"id": device_id, "description": description},
+        "range": spec.name,
+        "from": from, "to": to, "step": step, "source": source,
+        "graphs": graphs.into_iter().map(|(_, g)| g).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
 pub async fn v1_graph_png(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -908,6 +1186,16 @@ pub async fn v1_openapi() -> Response {
                     {"name": "to", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds"},
                     {"name": "step", "in": "query", "schema": {"type": "integer"}, "description": "Bucket seconds (60..86400), auto-downsampled to max 2000 points"}],
                 "responses": {"200": {"description": "timestamps + per-series values (null = gap)"}}}},
+            "/graphs/{id}/stats": {"get": {"summary": "Graph statistics per series: max (with time), avg, min, p95, current (scope graphs:read)",
+                "description": "Computed from the same points as /graphs/{id}/data (same CDEF formula and bucket aggregation), so max matches the graph. Larger buckets smooth peaks: range=7d uses 1h buckets, range=24h 5m, range=1h/6h 60s raw. Use from/to with a smaller step for a sharper peak. Traffic series (unit bps) also get *_human fields like \"2.30 Gbps\".",
+                "parameters": [
+                    {"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
+                    {"name": "range", "in": "query", "schema": {"type": "string", "enum": ["1h", "6h", "24h", "7d", "30d", "1y"], "default": "24h"}},
+                    {"name": "from", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds; overrides range with to/step"},
+                    {"name": "to", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds"},
+                    {"name": "step", "in": "query", "schema": {"type": "integer"}, "description": "Bucket seconds (60..86400), auto-downsampled to max 2000 points"}],
+                "responses": {"200": {"description": "Per-series max/max_at/max_at_wib/avg/min/p95/current/samples"},
+                              "403": {"description": "Outside token ACL"}, "404": {"description": "Not found"}}}},
             "/graphs/{id}/export.png": {"get": {"summary": "Graph PNG export (scope graphs:read)",
                 "parameters": [
                     {"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
@@ -934,6 +1222,19 @@ pub async fn v1_openapi() -> Response {
                               "400": {"description": "too_many_graphs"},
                               "403": {"description": "Device outside token ACL"},
                               "404": {"description": "Device not found, or no graphs visible to the token"}}}},
+            "/devices/{id}/graphs/stats": {"get": {"summary": "Statistics of all graphs of one device, sorted by max descending (scope graphs:read)",
+                "description": "Same statistics as /graphs/{id}/stats for every graph of the device visible to the token, sorted by the largest series max first.",
+                "parameters": [
+                    {"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
+                    {"name": "range", "in": "query", "schema": {"type": "string", "enum": ["1h", "6h", "24h", "7d", "30d", "1y"], "default": "24h"}},
+                    {"name": "from", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds; overrides range with to/step"},
+                    {"name": "to", "in": "query", "schema": {"type": "integer"}, "description": "Epoch seconds"},
+                    {"name": "step", "in": "query", "schema": {"type": "integer"}, "description": "Bucket seconds (60..86400)"},
+                    {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100}, "description": "Max graphs per request (default 100); more visible graphs than the default returns 400 too_many_graphs unless limit is passed"}],
+                "responses": {"200": {"description": "Graphs with per-series statistics, max first"},
+                              "400": {"description": "too_many_graphs"},
+                              "403": {"description": "Device outside token ACL"},
+                              "404": {"description": "Device not found, or no graphs visible to the token"}}}},
             "/status": {"get": {"summary": "Monitor summary + down devices (scope monitor:read)",
                 "responses": {"200": {"description": "Status summary"}}}}
         }
@@ -956,11 +1257,8 @@ fn form_get<'a>(form: &'a [(String, String)], key: &str) -> &'a str {
         .unwrap_or("")
 }
 
-/// Epoch detik -> "YYYY-MM-DD HH:MM WIB" tanpa dependensi chrono.
-fn fmt_ts(v: Option<i64>) -> String {
-    let Some(epoch) = v else {
-        return "-".to_string();
-    };
+/// Epoch detik -> komponen kalender WIB (y, m, d, hh, mm, ss).
+fn civil_wib(epoch: i64) -> (i64, i64, i64, i64, i64, i64) {
     let t = epoch + 7 * 3600;
     let days = t.div_euclid(86_400);
     let secs = t.rem_euclid(86_400);
@@ -975,11 +1273,22 @@ fn fmt_ts(v: Option<i64>) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02} WIB",
-        secs / 3600,
-        (secs % 3600) / 60
-    )
+    (y, m, d, secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+/// Epoch detik -> "YYYY-MM-DD HH:MM WIB" tanpa dependensi chrono.
+fn fmt_ts(v: Option<i64>) -> String {
+    let Some(epoch) = v else {
+        return "-".to_string();
+    };
+    let (y, m, d, hh, mm, _) = civil_wib(epoch);
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02} WIB")
+}
+
+/// Epoch detik -> ISO 8601 WIB, mis. "2026-12-20T14:00:00+07:00".
+fn fmt_ts_iso(epoch: i64) -> String {
+    let (y, m, d, hh, mm, ss) = civil_wib(epoch);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}+07:00")
 }
 
 pub async fn api_tokens_page(
@@ -1170,7 +1479,9 @@ async fn api_tokens_render(
          curl -H \"Authorization: Bearer bidara_live_...\" http://HOST:8383/api/v1/devices\n\
          curl -H \"Authorization: Bearer bidara_live_...\" http://HOST:8383/api/v1/status\n\
          curl -H \"Authorization: Bearer bidara_live_...\" -o graph.png \"http://HOST:8383/api/v1/graphs/6114/export.png?range=24h\"\n\
-         curl -H \"Authorization: Bearer bidara_live_...\" -o device-graphs.png \"http://HOST:8383/api/v1/devices/45/graphs/export.png?range=24h\"</pre>\
+         curl -H \"Authorization: Bearer bidara_live_...\" -o device-graphs.png \"http://HOST:8383/api/v1/devices/45/graphs/export.png?range=24h\"\n\
+         curl -H \"Authorization: Bearer bidara_live_...\" \"http://HOST:8383/api/v1/graphs/6114/stats?range=7d\"\n\
+         curl -H \"Authorization: Bearer bidara_live_...\" \"http://HOST:8383/api/v1/devices/45/graphs/stats?range=7d\"</pre>\
          <p>Graph data returns <code>timestamps</code> (epoch seconds) plus one \
          <code>series</code> entry per legend line with <code>values</code> aligned \
          to the timestamps (<code>null</code> = gap), the graph <code>unit</code> \
@@ -1207,6 +1518,8 @@ and is masked in the curl example.</p>
 <option value="device_graphs">GET /api/v1/devices/{id}/graphs — graphs of a device</option>
 <option value="export_png">GET /api/v1/graphs/{id}/export.png — graph PNG</option>
 <option value="device_graphs_png">GET /api/v1/devices/{id}/graphs/export.png — all graphs of a device, one PNG</option>
+<option value="graph_stats">GET /api/v1/graphs/{id}/stats — graph max/avg/p95</option>
+<option value="device_graphs_stats">GET /api/v1/devices/{id}/graphs/stats — all graphs of a device, stats</option>
 <option value="status">GET /api/v1/status — monitor status</option>
 </select></div>
 <div class="row" data-lq="graphs devices device_graphs"><label for="lq-q">q (search)</label>
@@ -1217,15 +1530,15 @@ and is masked in the curl example.</p>
 <input id="lq-page" type="number" value="1" min="1" style="width:90px"></div>
 <div class="row" data-lq="graphs"><label for="lq-device-id-filter">device_id (optional)</label>
 <input id="lq-device-id-filter" type="number" min="1" placeholder="any" style="width:140px"></div>
-<div class="row" data-lq="graph graph_data export_png"><label for="lq-graph-id">graph_id</label>
+<div class="row" data-lq="graph graph_data export_png graph_stats"><label for="lq-graph-id">graph_id</label>
 <input id="lq-graph-id" type="number" min="1" list="lq-graph-ids" placeholder="e.g. 6114" style="width:180px">
 <datalist id="lq-graph-ids"></datalist>
 <span class="lq-hint">Tip: run the graphs list first — returned graph IDs become suggestions here.</span></div>
-<div class="row" data-lq="device_graphs device_graphs_png"><label for="lq-device-id">device_id</label>
+<div class="row" data-lq="device_graphs device_graphs_png device_graphs_stats"><label for="lq-device-id">device_id</label>
 <input id="lq-device-id" type="number" min="1" list="lq-device-ids" placeholder="e.g. 12" style="width:180px">
 <datalist id="lq-device-ids"></datalist>
 <span class="lq-hint">Tip: run the devices list first — returned device IDs become suggestions here.</span></div>
-<div class="row" data-lq="graph_data export_png device_graphs_png"><label for="lq-range">range</label>
+<div class="row" data-lq="graph_data export_png device_graphs_png graph_stats device_graphs_stats"><label for="lq-range">range</label>
 <select id="lq-range"><option>1h</option><option>6h</option>
 <option selected>24h</option><option>7d</option><option>30d</option><option>1y</option></select>
 <span class="lq-hint">or custom window:</span>
@@ -1285,6 +1598,18 @@ function buildUrl(){
   else if(ep.value==='devices'){path='/api/v1/devices';listParams();}
   else if(ep.value==='device_graphs'){path='/api/v1/devices/'+encodeURIComponent(val('lq-device-id')||'{id}')+'/graphs';listParams();}
   else if(ep.value==='device_graphs_png'){path='/api/v1/devices/'+encodeURIComponent(val('lq-device-id')||'{id}')+'/graphs/export.png';
+    if(val('lq-from')||val('lq-to')){
+      if(val('lq-from'))p.set('from',val('lq-from'));
+      if(val('lq-to'))p.set('to',val('lq-to'));
+      if(val('lq-step'))p.set('step',val('lq-step'));
+    }else{p.set('range',$('lq-range').value);}}
+  else if(ep.value==='graph_stats'){path='/api/v1/graphs/'+encodeURIComponent(val('lq-graph-id')||'{id}')+'/stats';
+    if(val('lq-from')||val('lq-to')){
+      if(val('lq-from'))p.set('from',val('lq-from'));
+      if(val('lq-to'))p.set('to',val('lq-to'));
+      if(val('lq-step'))p.set('step',val('lq-step'));
+    }else{p.set('range',$('lq-range').value);}}
+  else if(ep.value==='device_graphs_stats'){path='/api/v1/devices/'+encodeURIComponent(val('lq-device-id')||'{id}')+'/graphs/stats';
     if(val('lq-from')||val('lq-to')){
       if(val('lq-from'))p.set('from',val('lq-from'));
       if(val('lq-to'))p.set('to',val('lq-to'));
@@ -1428,7 +1753,7 @@ sent as either header (both work the same):</p>
 <pre class="lq-pre">Authorization: Bearer bidara_live_...
 X-API-Key: bidara_live_...</pre>
 <p><b>Scopes</b> decide which endpoint groups a token may call:
-<code>graphs:read</code> (graphs, graph detail/data/PNG, device graphs, device graphs PNG),
+<code>graphs:read</code> (graphs, graph detail/data/stats/PNG, device graphs, device graphs PNG/stats),
 <code>devices:read</code> (device list), <code>monitor:read</code> (status).
 Calling an endpoint without its scope returns <code>403</code>.
 <b>ACL</b> further limits <i>which</i> devices/graphs are visible: list
@@ -1579,7 +1904,83 @@ curl -H "X-API-Key: bidara_live_..." \
 <p>Response: <code>200 image/png</code> (binary contact sheet). Errors are
 the usual JSON error body.</p>
 
-<h3>8. Monitor status — <code>GET /api/v1/status</code> <button type="button" class="lq-try" data-ep="status">Try</button></h3>
+<h3>8. Graph statistics (max traffic) — <code>GET /api/v1/graphs/{id}/stats</code> <button type="button" class="lq-try" data-ep="graph_stats" data-graph-id="123" data-range="7d">Try</button></h3>
+<p>Just the summary numbers per series — <b>max</b> (and when it happened),
+average, min, p95 and current — without downloading every point. Scope:
+<code>graphs:read</code>. Same <code>range</code> / <code>from</code> /
+<code>to</code> / <code>step</code> parameters as graph data. Statistics
+are computed from the exact same points as <code>/data</code> (same
+formula and bucket aggregation), so the max matches the graph. Note that
+larger buckets smooth peaks: <code>range=7d</code> uses 1-hour buckets,
+<code>range=24h</code> 5-minute, <code>range=1h</code>/<code>6h</code>
+60-second raw samples. For a sharper peak over a custom window pass a
+smaller <code>step</code> with <code>from</code>/<code>to</code> (still
+capped at 2000 points). Traffic series (<code>unit</code> bps) also get
+<code>*_human</code> fields.</p>
+<pre class="lq-pre">curl -H "Authorization: Bearer bidara_live_..." \
+  "http://HOST:8383/api/v1/graphs/123/stats?range=7d"
+curl -H "X-API-Key: bidara_live_..." \
+  "http://HOST:8383/api/v1/graphs/123/stats?from=1766000000&amp;to=1766604800&amp;step=300"</pre>
+<pre class="lq-pre">{
+  "graph": {"id": 123, "title": "ROUTER-A - Traffic - ether1",
+            "device_id": 45, "device": "ROUTER-A", "unit": "bps"},
+  "range": "7d", "from": 1766002800, "to": 1766606400,
+  "step": 3600, "source": "metric_1h",
+  "series": [
+    {"name": "Inbound", "color": "#00CF00", "unit": "bps", "samples": 168,
+     "max": 2300000000.0, "max_human": "2.30 Gbps",
+     "max_at": 1766332800, "max_at_wib": "2025-12-21T23:00:00+07:00",
+     "avg": 812000000.0, "avg_human": "812 Mbps",
+     "min": 95000000.0, "min_human": "95.0 Mbps",
+     "p95": 1980000000.0, "p95_human": "1.98 Gbps",
+     "current": 1040000000.0, "current_human": "1.04 Gbps",
+     "current_at": 1766606400, "current_at_wib": "2025-12-25T03:00:00+07:00"},
+    {"name": "Outbound", "color": "#0000FF", "unit": "bps", "samples": 168,
+     "max": 640000000.0, "max_human": "640 Mbps",
+     "max_at": 1766332800, "max_at_wib": "2025-12-21T23:00:00+07:00",
+     "avg": 210000000.0, "avg_human": "210 Mbps",
+     "min": 30000000.0, "min_human": "30.0 Mbps",
+     "p95": 520000000.0, "p95_human": "520 Mbps",
+     "current": 260000000.0, "current_human": "260 Mbps",
+     "current_at": 1766606400, "current_at_wib": "2025-12-25T03:00:00+07:00"}
+  ]
+}</pre>
+<p><code>samples</code> counts non-gap buckets in the window;
+<code>max_at</code> is epoch seconds and <code>max_at_wib</code> the same
+moment in Asia/Jakarta time. A series with no data returns
+<code>samples: 0</code> and null statistics.</p>
+
+<h3>9. Statistics of all graphs of a device — <code>GET /api/v1/devices/{id}/graphs/stats</code> <button type="button" class="lq-try" data-ep="device_graphs_stats" data-device-id="45" data-range="7d">Try</button></h3>
+<p>The same statistics for <b>every graph of the device</b> visible to the
+token, sorted by the largest series <code>max</code> first — e.g. "which
+interface of this host peaked highest this week". Scope:
+<code>graphs:read</code>. Same window parameters as graph stats, plus
+<code>limit</code> (1..100, default 100) with the same
+<code>400 too_many_graphs</code> behaviour as the device PNG export.
+Device outside ACL = <code>403</code>; unknown device or no visible
+graphs = <code>404</code>.</p>
+<pre class="lq-pre">curl -H "Authorization: Bearer bidara_live_..." \
+  "http://HOST:8383/api/v1/devices/45/graphs/stats?range=7d"</pre>
+<pre class="lq-pre">{
+  "device": {"id": 45, "description": "ROUTER-A"},
+  "range": "7d", "from": 1766002800, "to": 1766606400,
+  "step": 3600, "source": "metric_1h",
+  "graphs": [
+    {"id": 123, "title": "ROUTER-A - Traffic - ether1", "device_id": 45,
+     "device": "ROUTER-A", "unit": "bps",
+     "max": 2300000000.0, "max_human": "2.30 Gbps",
+     "series": [ {"name": "Inbound", "max": 2300000000.0,
+                  "max_human": "2.30 Gbps", "samples": 168} ]},
+    {"id": 124, "title": "ROUTER-A - Advanced Ping", "device_id": 45,
+     "device": "ROUTER-A", "unit": "ms",
+     "max": 48.2, "max_human": null,
+     "series": [ {"name": "avg", "max": 48.2, "samples": 168} ]}
+  ]
+}</pre>
+<p>Each graph entry carries the full per-series statistics exactly as in
+section 8 (abbreviated above).</p>
+
+<h3>10. Monitor status — <code>GET /api/v1/status</code> <button type="button" class="lq-try" data-ep="status">Try</button></h3>
 <p>Up/down summary plus the down devices (max 100), including Advanced
 Ping current/average/loss where available. Scope:
 <code>monitor:read</code>. No parameters. ACL: a device-ACL token sees
@@ -1597,7 +1998,7 @@ graphs.</p>
   ]
 }</pre>
 
-<h3>9. OpenAPI spec — <code>GET /api/v1/openapi.json</code></h3>
+<h3>11. OpenAPI spec — <code>GET /api/v1/openapi.json</code></h3>
 <p>Machine-readable spec of all endpoints above (no token needed), for
 generating clients: <a href="/api/v1/openapi.json">/api/v1/openapi.json</a>.</p>
 <pre class="lq-pre">curl http://HOST:8383/api/v1/openapi.json</pre>
@@ -1905,6 +2306,42 @@ mod tests {
         assert!(spec.span_secs / spec.bucket_secs <= 2000);
         let (spec, _) = data_window(&HashMap::new());
         assert_eq!(spec.name, "24h");
+    }
+
+    #[test]
+    fn series_stats_max_p95_human() {
+        // 20 titik: nilai 1..=20 (x1e8), satu gap; max 2.0e9 di ts terakhir-1.
+        let ts: Vec<i64> = (0..21).map(|i| 1_766_000_000 + i * 3600).collect();
+        let mut vals: Vec<Option<f64>> = (1..=20).map(|i| Some(i as f64 * 1e8)).collect();
+        vals.push(None);
+        let st = series_stats(&ts, &vals);
+        assert_eq!(st.samples, 20);
+        assert_eq!(st.max, Some(2.0e9));
+        assert_eq!(st.max_at, Some(ts[19]));
+        assert_eq!(st.min, Some(1e8));
+        assert_eq!(st.avg, Some(10.5e8));
+        // p95 nearest-rank dari 20 sampel = nilai ke-19 = 1.9e9.
+        assert_eq!(st.p95, Some(1.9e9));
+        assert_eq!(st.current, Some(2.0e9));
+        assert_eq!(st.current_at, Some(ts[19]));
+        assert_eq!(
+            human_value(Some(2.3e9), "bps").as_deref(),
+            Some("2.30 Gbps")
+        );
+        assert_eq!(human_value(Some(48.2), "ms"), None);
+        assert_eq!(human_value(None, "bps"), None);
+        // Series kosong/gap semua -> nol sampel, statistik null.
+        let empty = series_stats(&[1, 2], &[None, None]);
+        assert_eq!(empty.samples, 0);
+        assert_eq!(empty.max, None);
+        assert_eq!(empty.p95, None);
+    }
+
+    #[test]
+    fn fmt_ts_iso_wib() {
+        // 2026-12-22 17:53:40 WIB = epoch 1766400820.
+        assert_eq!(fmt_ts_iso(1_797_936_820), "2026-12-22T17:53:40+07:00");
+        assert_eq!(fmt_ts(Some(1_797_936_820)), "2026-12-22 17:53 WIB");
     }
 
     #[test]
