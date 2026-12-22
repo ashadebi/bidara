@@ -396,7 +396,45 @@
       ro.observe(plotEl);
     }
     load();
-    if (realtime) setInterval(load, 10000);
+    if (realtime) {
+      // Countdown refresh: interval picker (5/10/15/30/60s, default 10),
+      // visible counter ticking down each second; at zero the graph data
+      // is re-fetched and re-rendered in place, then the counter repeats.
+      var intervalSel = card.querySelector(".bg-rt-interval");
+      var countdownEl = card.querySelector(".bg-countdown");
+      var intervalSecs = 10;
+      try {
+        var saved = parseInt(localStorage.getItem("bidara-rt-interval") || "", 10);
+        if ([5, 10, 15, 30, 60].indexOf(saved) >= 0) intervalSecs = saved;
+      } catch (e) { /* storage unavailable: keep default */ }
+      if (intervalSel) intervalSel.value = String(intervalSecs);
+      var remaining = intervalSecs;
+      function showCountdown() {
+        if (countdownEl) countdownEl.textContent = "Next update in " + remaining + "s";
+      }
+      showCountdown();
+      if (intervalSel) {
+        intervalSel.addEventListener("change", function () {
+          var v = parseInt(intervalSel.value, 10);
+          if (!isFinite(v) || v <= 0) return;
+          intervalSecs = v;
+          remaining = intervalSecs;
+          try { localStorage.setItem("bidara-rt-interval", String(v)); } catch (e) {}
+          showCountdown();
+        });
+      }
+      setInterval(function () {
+        if (document.hidden) return; // pause while tab hidden, stay consistent
+        remaining -= 1;
+        if (remaining <= 0) {
+          remaining = intervalSecs;
+          showCountdown();
+          load();
+        } else {
+          showCountdown();
+        }
+      }, 1000);
+    }
   }
 
   function scan() {

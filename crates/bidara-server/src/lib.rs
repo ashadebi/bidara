@@ -1427,7 +1427,18 @@ fn graph_chart_html(
         .map(|r| format!(r#"<button type="button" data-range="{r}">{r}</button>"#))
         .collect();
     let realtime_link = if realtime {
-        String::new()
+        // Refresh interval picker + visible countdown; the countdown
+        // logic lives in bidara-graph.js (realtime cards only).
+        let options: String = [5_u32, 10, 15, 30, 60]
+            .iter()
+            .map(|s| {
+                let selected = if *s == 10 { " selected" } else { "" };
+                format!(r#"<option value="{s}"{selected}>{s}s</option>"#)
+            })
+            .collect();
+        format!(
+            r#"<label class="bg-rt">Refresh <select class="bg-rt-interval" aria-label="Refresh interval">{options}</select></label><span class="bg-countdown" role="timer">Next update in 10s</span>"#
+        )
     } else {
         format!(r#"<a class="bg-btn" href="/admin/realtime?graph_id={graph_id}">Realtime</a>"#)
     };
@@ -2023,7 +2034,9 @@ async fn realtime_page(
         default_graph_id(&state, &user).await
     };
     let body = format!(
-        "<p>Native Realtime feature (formerly the realtime plugin) — live, refreshes every 10 seconds.</p>\
+        "<p>Native Realtime feature (formerly the realtime plugin) — live. \
+         Pick a refresh interval; the counter counts down and the graph \
+         updates at zero, then repeats.</p>\
          <form method=\"get\" class=\"filterbar\"><label>Graph ID \
          <input name=\"graph_id\" value=\"{graph_id}\" size=\"8\"></label> \
          <input type=\"submit\" value=\"Go\"></form>{}",
