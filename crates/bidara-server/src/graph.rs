@@ -76,6 +76,8 @@ pub struct GraphResponse {
     pub bucket_secs: i64,
     pub timestamps: Vec<i64>,
     pub series: Vec<SeriesOut>,
+    /// True bila Download/Upload ditukar (perspektif switch -> user).
+    pub swap_in_out: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -190,7 +192,64 @@ pub fn build_response_at(
         bucket_secs: spec.bucket_secs,
         timestamps,
         series: series_out,
+        swap_in_out: false,
     }
+}
+
+/// Tukar nilai pasangan Inbound/Download <-> Outbound/Upload di layer
+/// baca: nama & warna tetap (Inbound hijau menerima data outbound),
+/// values/current/average/maximum bertukar. Tanda negatif mirror
+/// dipertahankan mengikuti series tujuan. Data mentah tidak diubah.
+pub fn apply_swap_in_out(resp: &mut GraphResponse) {
+    resp.swap_in_out = true;
+    let is_in = |n: &str| {
+        let n = n.to_ascii_lowercase();
+        n.contains("inbound") || n.contains("download") || n == "traffic_in"
+    };
+    let is_out = |n: &str| {
+        let n = n.to_ascii_lowercase();
+        n.contains("outbound") || n.contains("upload") || n == "traffic_out"
+    };
+    let (Some(i), Some(o)) = (
+        resp.series.iter().position(|s| is_in(&s.name)),
+        resp.series.iter().position(|s| is_out(&s.name)),
+    ) else {
+        return;
+    };
+    if i == o {
+        return;
+    }
+    let neg = |s: &SeriesOut| {
+        s.values.iter().flatten().any(|v| *v < 0.0)
+            && !s.values.iter().flatten().any(|v| *v > 0.0)
+    };
+    let (neg_i, neg_o) = (neg(&resp.series[i]), neg(&resp.series[o]));
+    let sign = |v: Option<f64>, want_neg: bool| {
+        v.map(|x| if want_neg { -x.abs() } else { x.abs() })
+    };
+    let (a, b) = if i < o {
+        let (l, r) = resp.series.split_at_mut(o);
+        (&mut l[i], &mut r[0])
+    } else {
+        let (l, r) = resp.series.split_at_mut(i);
+        (&mut r[0], &mut l[o])
+    };
+    std::mem::swap(&mut a.values, &mut b.values);
+    std::mem::swap(&mut a.current, &mut b.current);
+    std::mem::swap(&mut a.average, &mut b.average);
+    std::mem::swap(&mut a.maximum, &mut b.maximum);
+    for v in &mut a.values {
+        *v = sign(*v, neg_i);
+    }
+    for v in &mut b.values {
+        *v = sign(*v, neg_o);
+    }
+    a.current = sign(a.current, neg_i);
+    a.average = sign(a.average, neg_i);
+    a.maximum = a.maximum.map(|x| x.abs());
+    b.current = sign(b.current, neg_o);
+    b.average = sign(b.average, neg_o);
+    b.maximum = b.maximum.map(|x| x.abs());
 }
 
 /// Dedup tampilan series warisan graph items Cacti: item yang sama digambar
@@ -517,6 +576,40 @@ mod tests {
             ["Inbound", "Outbound", "stacked", "ZeroIn", "ZeroOut"]
         );
         assert_eq!(out[0].values, vec![Some(10.0), Some(20.0)]);
+    }
+
+    #[test]
+    fn swap_in_out_exchanges_values_keeps_labels() {
+        let mk = |name: &str, color: &str, v: f64| SeriesOut {
+            name: name.into(),
+            color: color.into(),
+            item_type: 4,
+            values: vec![Some(v)],
+            current: Some(v),
+            average: Some(v),
+            maximum: Some(v),
+        };
+        let mut resp = GraphResponse {
+            graph_id: 1,
+            title: "t".into(),
+            unit: "bit/s".into(),
+            range: "1h".into(),
+            source: "raw".into(),
+            bucket_secs: 60,
+            timestamps: vec![0],
+            // switch view: upload (outbound) 1G, download (inbound) 350M
+            series: vec![mk("Inbound", "#16a34a", 350e6), mk("Outbound", "#2563eb", 1e9)],
+            swap_in_out: false,
+        };
+        apply_swap_in_out(&mut resp);
+        assert!(resp.swap_in_out);
+        assert_eq!(resp.series[0].name, "Inbound");
+        assert_eq!(resp.series[0].color, "#16a34a");
+        assert_eq!(resp.series[0].current, Some(1e9));
+        assert_eq!(resp.series[1].current, Some(350e6));
+        // swap lagi = kembali semula
+        apply_swap_in_out(&mut resp);
+        assert_eq!(resp.series[0].current, Some(350e6));
     }
 
     #[test]

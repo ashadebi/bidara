@@ -205,6 +205,9 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         "/api/menu" => "console.view",
         "/admin/graphs" => "graph_management.view",
         "/admin/graphs/bulk" => "graph_management.delete",
+        p if p.starts_with("/admin/graphs/") && p.ends_with("/swap") && post => {
+            "graph_management.edit"
+        }
         "/admin/trees" => {
             if post {
                 "graph_trees.edit"

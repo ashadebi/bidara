@@ -1821,13 +1821,14 @@ pub(crate) async fn fetch_graph_response_at(
     if !graph_visible(db, user, id).await {
         return Err((StatusCode::FORBIDDEN, "graph out of scope").into_response());
     }
-    let title: String = sqlx::query_scalar("SELECT title FROM graphs WHERE id=$1")
-        .bind(id)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| format!("Graph #{id}"));
+    let (title, swap_in_out): (String, bool) =
+        sqlx::query_as("SELECT title, swap_in_out FROM graphs WHERE id=$1")
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| (format!("Graph #{id}"), false));
     let item_rows = sqlx::query(
         "SELECT gi.series_id, gi.item_type, gi.color_hex, gi.text_format, \
                 s.name AS series_name, c.items AS cdef_items \
@@ -1925,7 +1926,81 @@ pub(crate) async fn fetch_graph_response_at(
                 .insert(r.get("bucket"), v);
         }
     }
-    Ok(graph::build_response(id, title, spec, now, &items, &values))
+    let mut resp = graph::build_response(id, title, spec, now, &items, &values);
+    if swap_in_out {
+        graph::apply_swap_in_out(&mut resp);
+    }
+    Ok(resp)
+}
+
+/// Toggle Swap Download/Upload per graph (Graph Management).
+/// Permission graph_management.edit + ACL + audit; data mentah utuh.
+async fn graph_swap_submit(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response {
+    if !user
+        .as_ref()
+        .is_some_and(|u| u.can("graph_management.edit"))
+    {
+        return (StatusCode::FORBIDDEN, "graph_management.edit required").into_response();
+    }
+    let Some(db) = &state.db else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "database not connected").into_response();
+    };
+    if !graph_visible(db, &user, id).await {
+        return (StatusCode::FORBIDDEN, "graph out of scope").into_response();
+    }
+    let q = body
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("q="))
+        .map(|v| v.replace('+', " "))
+        .unwrap_or_default();
+    let new_val: Option<bool> = sqlx::query_scalar(
+        "UPDATE graphs SET swap_in_out = NOT swap_in_out WHERE id=$1 RETURNING swap_in_out",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    let Some(new_val) = new_val else {
+        return (StatusCode::NOT_FOUND, "graph not found").into_response();
+    };
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "graph_swap_in_out",
+        &format!("graph {id} swap_in_out={new_val}"),
+        &client_ip(&headers),
+    )
+    .await;
+    let msg = if new_val {
+        format!("Graph {id}: Download/Upload swapped")
+    } else {
+        format!("Graph {id}: Download/Upload back to normal")
+    };
+    axum::response::Redirect::to(&format!(
+        "/admin/graphs?q={}&msg={}",
+        urlencoding(&q),
+        urlencoding(&msg)
+    ))
+    .into_response()
+}
+
+fn urlencoding(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// Export PNG report server-side. Wajib login + graphs.view (middleware)
@@ -2242,6 +2317,9 @@ async fn graph_management_page(
     let can_delete = user
         .as_ref()
         .is_some_and(|u| u.can("graph_management.delete"));
+    let can_edit = user
+        .as_ref()
+        .is_some_and(|u| u.can("graph_management.edit"));
     let mut body = format!(
         "<form method=\"get\" action=\"/admin/graphs\" class=\"filterbar\"><label>Search \
          <input name=\"q\" value=\"{}\"></label><input type=\"submit\" value=\"Go\"> \
@@ -2257,7 +2335,7 @@ async fn graph_management_page(
     match &state.db {
         None => body.push_str("<p><b>Database not connected.</b></p>"),
         Some(db) => {
-            let sql = "SELECT g.title, g.id, COALESCE(gt.name,'') AS tpl, \
+            let sql = "SELECT g.title, g.id, g.swap_in_out, COALESCE(gt.name,'') AS tpl, \
                        COALESCE(d.description,'') AS dev \
                        FROM graphs g LEFT JOIN graph_templates gt ON gt.id=g.graph_template_id \
                        LEFT JOIN devices d ON d.id=g.device_id \
@@ -2274,21 +2352,38 @@ async fn graph_management_page(
             let _ = write!(body, "<input type=\"hidden\" name=\"q\" value=\"{}\">", esc(&q));
             body.push_str(
                 "<table class=\"data\"><tr><th>Graph Title **</th><th>ID **</th>\
-                 <th>Template Name **</th><th>Host Description **</th><th></th></tr>",
+                 <th>Template Name **</th><th>Host Description **</th>\
+                 <th>Swap DL/UL</th><th></th></tr>",
             );
             for r in &recs {
                 let id: i64 = r.try_get("id").unwrap_or_default();
+                let swapped: bool = r.try_get("swap_in_out").unwrap_or(false);
                 let _ = write!(
                     body,
                     "<tr><td>{}</td><td>{id}</td><td>{}</td><td>{}</td>\
+                     <td><button type=\"submit\" form=\"swap-{id}\"{}>{}</button></td>\
                      <td><input type=\"checkbox\" name=\"graph\" value=\"{id}\"{}></td></tr>",
                     esc(&r.try_get::<String, _>("title").unwrap_or_default()),
                     esc(&r.try_get::<String, _>("tpl").unwrap_or_default()),
                     esc(&r.try_get::<String, _>("dev").unwrap_or_default()),
+                    if can_edit { "" } else { " disabled" },
+                    if swapped { "Swapped \u{21c4}" } else { "Swap" },
                     if can_delete { "" } else { " disabled" }
                 );
             }
             body.push_str("</table>");
+            let swap_forms: String = recs
+                .iter()
+                .map(|r| {
+                    let gid: i64 = r.try_get("id").unwrap_or_default();
+                    format!(
+                        "<form id=\"swap-{gid}\" method=\"post\" \
+                         action=\"/admin/graphs/{gid}/swap\">\
+                         <input type=\"hidden\" name=\"q\" value=\"{}\"></form>",
+                        esc(&q)
+                    )
+                })
+                .collect();
             let _ = write!(
                 body,
                 "<div class=\"pagination\">{} rows{}</div>\
@@ -2296,7 +2391,7 @@ async fn graph_management_page(
                  <select name=\"action\"><option value=\"delete\">Delete</option></select> \
                  <input type=\"submit\" value=\"Go\"{}> \
                  {} &nbsp; Select All \
-                 <input type=\"checkbox\" id=\"graph-select-all\"{}></div></form>\
+                 <input type=\"checkbox\" id=\"graph-select-all\"{}></div></form>{swap_forms}\
                  <script>(function(){{var a=document.getElementById('graph-select-all');\
                  if(a){{a.addEventListener('change',function(){{\
                  document.querySelectorAll('input[name=\"graph\"]').forEach(function(c){{c.checked=a.checked;}});\
@@ -4831,6 +4926,10 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/admin/graphs", get(graph_management_page))
         .route("/admin/graphs/bulk", axum::routing::post(graph_bulk_submit))
         .route(
+            "/admin/graphs/{id}/swap",
+            axum::routing::post(graph_swap_submit),
+        )
+        .route(
             "/admin/trees",
             get(trees::trees_page).post(trees::tree_create),
         )
@@ -5293,7 +5392,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 23);
+        assert_eq!(h.migrations, 24);
     }
 
     #[test]

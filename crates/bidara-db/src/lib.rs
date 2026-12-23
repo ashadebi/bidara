@@ -135,6 +135,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0023_local_ds_legacy_namespace",
         include_str!("../migrations/0023_local_ds_legacy_namespace.sql"),
     ),
+    (
+        "0024_graph_swap_in_out",
+        include_str!("../migrations/0024_graph_swap_in_out.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -143,7 +147,7 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 23);
+        assert_eq!(MIGRATIONS.len(), 24);
         assert!(MIGRATIONS[0].1.contains("CREATE TABLE devices"));
         assert!(MIGRATIONS[1].1.contains("create_hypertable"));
         assert!(MIGRATIONS[2].1.contains("CREATE TABLE plugins"));

@@ -2406,6 +2406,7 @@ mod tests {
             source: "metric_1h".into(),
             bucket_secs: 3600,
             timestamps: vec![1_766_000_000, 1_766_003_600, 1_766_007_200],
+            swap_in_out: false,
             series: vec![
                 graph::SeriesOut {
                     name: "Inbound".into(),

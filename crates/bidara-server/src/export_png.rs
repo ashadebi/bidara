@@ -960,6 +960,7 @@ mod tests {
             source: "timescale".to_string(),
             bucket_secs: 900,
             timestamps,
+            swap_in_out: false,
             series: vec![
                 SeriesOut {
                     name: "Inbound".to_string(),
@@ -1027,6 +1028,7 @@ mod tests {
             source: "timescale".to_string(),
             bucket_secs: 900,
             timestamps: Vec::new(),
+            swap_in_out: false,
             series: Vec::new(),
         };
         let bytes = render_graph_png(&resp, " bps", "Last 24 hours", "2026-12-18 16:00")
