@@ -863,7 +863,7 @@ async fn devices_page(
                  ), ds AS ( \
                    SELECT device_id, count(*) AS c FROM data_sources \
                    WHERE device_id IS NOT NULL GROUP BY device_id \
-                 ), pi AS ( \
+                 ), pi AS MATERIALIZED ( \
                    SELECT device_id, \
                      count(*) FILTER (WHERE last_status='ok') AS items_ok, \
                      count(*) AS items_total \
@@ -1181,24 +1181,26 @@ pub(crate) async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<ser
     // Latest per series via LATERAL memakai PK (series_id, ts), dibatasi
     // 7 hari: tanpa batas, hypertable history panjang (768 chunk di host
     // migrasi) memaksa probe index semua chunk per series -> 40+ detik.
+    // CTE MATERIALIZED: planner mengestimasi ping_ds 1 baris sehingga
+    // latest dieksekusi ulang 530x530 (2 detik); materialized = 43 ms.
     let rows = sqlx::query(
-        "WITH ping_ds AS ( \
+        "WITH ping_ds AS MATERIALIZED ( \
            SELECT ds.device_id, s.id AS series_id, s.name AS sname \
            FROM data_sources ds JOIN series s ON s.data_source_id=ds.id \
            WHERE ds.name ILIKE '%advanced ping%' AND s.name IN ('avg','loss','min','max','dev') \
              AND ds.device_id IS NOT NULL \
-         ), latest AS ( \
+         ), latest AS MATERIALIZED ( \
            SELECT p.series_id, l.rate, l.ts FROM ping_ds p \
            CROSS JOIN LATERAL (SELECT m.rate, m.ts FROM metric_samples m \
              WHERE m.series_id=p.series_id AND m.rate IS NOT NULL \
              AND m.ts > now() - interval '7 days' \
              ORDER BY m.ts DESC LIMIT 1) l \
-         ), avg60 AS ( \
+         ), avg60 AS MATERIALIZED ( \
            SELECT m.series_id, avg(m.rate) AS a FROM metric_samples m \
            WHERE m.series_id IN (SELECT series_id FROM ping_ds WHERE sname='avg') \
              AND m.rate IS NOT NULL AND m.ts > now() - interval '60 minutes' \
            GROUP BY m.series_id \
-         ), ping AS ( \
+         ), ping AS MATERIALIZED ( \
            SELECT p.device_id, \
              max(l.rate) FILTER (WHERE p.sname='avg') AS ping_cur, \
              max(a.a) AS ping_avg, \
@@ -1211,7 +1213,7 @@ pub(crate) async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<ser
            LEFT JOIN latest l ON l.series_id=p.series_id \
            LEFT JOIN avg60 a ON a.series_id=p.series_id \
            GROUP BY p.device_id \
-         ), pg AS ( \
+         ), pg AS MATERIALIZED ( \
            SELECT DISTINCT ON (device_id) device_id, id AS ping_graph \
            FROM graphs WHERE title ILIKE '%advanced ping%' \
              AND device_id IS NOT NULL ORDER BY device_id, id \
