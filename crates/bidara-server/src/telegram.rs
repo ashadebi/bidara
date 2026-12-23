@@ -415,7 +415,7 @@ async fn text_graph_detail(db: &PgPool, user: &Option<CurrentUser>, graph_id: i6
     let rows = sqlx::query(
         "SELECT s.name, \
                 (SELECT ms.rate FROM metric_samples ms WHERE ms.series_id=s.id \
-                  AND ms.rate IS NOT NULL ORDER BY ms.ts DESC LIMIT 1) AS current, \
+                  AND ms.rate IS NOT NULL AND ms.ts > now() - interval '7 days' ORDER BY ms.ts DESC LIMIT 1) AS current, \
                 (SELECT avg(ms.rate) FROM metric_samples ms WHERE ms.series_id=s.id \
                   AND ms.ts > now() - interval '1 hour' AND ms.rate IS NOT NULL) AS average, \
                 (SELECT max(ms.rate) FROM metric_samples ms WHERE ms.series_id=s.id \

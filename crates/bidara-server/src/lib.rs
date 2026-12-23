@@ -1178,7 +1178,9 @@ pub(crate) async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<ser
     // Batch CTE, bukan 4 subquery berkorelasi per device: versi lama
     // 5,5 dtk pada 368 device (seq scan series tanpa index
     // data_source_id di tiap subquery), versi ini ~55 ms terukur.
-    // Latest per series via LATERAL memakai PK (series_id, ts).
+    // Latest per series via LATERAL memakai PK (series_id, ts), dibatasi
+    // 7 hari: tanpa batas, hypertable history panjang (768 chunk di host
+    // migrasi) memaksa probe index semua chunk per series -> 40+ detik.
     let rows = sqlx::query(
         "WITH ping_ds AS ( \
            SELECT ds.device_id, s.id AS series_id, s.name AS sname \
@@ -1189,6 +1191,7 @@ pub(crate) async fn monitor_rows(db: &PgPool, acl: &Option<Vec<i64>>) -> Vec<ser
            SELECT p.series_id, l.rate, l.ts FROM ping_ds p \
            CROSS JOIN LATERAL (SELECT m.rate, m.ts FROM metric_samples m \
              WHERE m.series_id=p.series_id AND m.rate IS NOT NULL \
+             AND m.ts > now() - interval '7 days' \
              ORDER BY m.ts DESC LIMIT 1) l \
          ), avg60 AS ( \
            SELECT m.series_id, avg(m.rate) AS a FROM metric_samples m \
@@ -1372,7 +1375,9 @@ async fn monitor_page(
             }
             body.push_str(
                 r##"<script>
+let monBusy = false;
 async function refreshMonitor() {
+  if (monBusy) return; monBusy = true;
   try {
     const resp = await fetch("/api/monitor/status");
     if (!resp.ok) return;
@@ -1398,7 +1403,7 @@ async function refreshMonitor() {
       card.dataset.ap = tip; card.title = tip;
     });
     window.BidaraAlert.setDown(down, "devices");
-  } catch (e) { /* keep last state */ }
+  } catch (e) { /* keep last state */ } finally { monBusy = false; }
 }
 refreshMonitor();
 setInterval(refreshMonitor, 20000);

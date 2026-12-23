@@ -473,7 +473,9 @@
     if (window.BidaraAlert) window.BidaraAlert.setDown(down, "nodes");
     return down;
   }
+  var statusBusy = false;
   async function refreshStatus() {
+    if (statusBusy) return; statusBusy = true;
     try {
       var resp = await fetch("/api/topology/status");
       if (!resp.ok) return;
@@ -494,7 +496,7 @@
       });
       reportDown();
       drawMinimap();
-    } catch (e) { /* keep last state */ }
+    } catch (e) { /* keep last state */ } finally { statusBusy = false; }
   }
 
   /* Pop-up graph link */

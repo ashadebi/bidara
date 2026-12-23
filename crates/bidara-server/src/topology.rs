@@ -299,8 +299,8 @@ async fn candidates_for_side(
     let rows = sqlx::query(
         "SELECT g.id, g.title, EXISTS (SELECT 1 FROM graph_items gi \
             CROSS JOIN LATERAL (SELECT m.ts FROM metric_samples m \
-              WHERE m.series_id=gi.series_id ORDER BY m.ts DESC LIMIT 1) l \
-            WHERE gi.graph_id=g.id AND l.ts > now() - interval '2 days') AS has_data \
+              WHERE m.series_id=gi.series_id AND m.ts > now() - interval '2 days' ORDER BY m.ts DESC LIMIT 1) l \
+            WHERE gi.graph_id=g.id) AS has_data \
          FROM graphs g WHERE g.device_id=$1 \
          AND g.title ILIKE '%traffic%' ORDER BY g.title, g.id LIMIT 400",
     )
@@ -1740,6 +1740,7 @@ async fn poller_interfaces(db: &PgPool, device_id: i64) -> Vec<PollerIface> {
             "SELECT gi.graph_id, l.rate FROM graph_items gi \
              CROSS JOIN LATERAL (SELECT m.rate FROM metric_samples m \
                WHERE m.series_id=gi.series_id AND m.rate IS NOT NULL \
+               AND m.ts > now() - interval '7 days' \
                ORDER BY m.ts DESC LIMIT 1) l \
              WHERE gi.graph_id=ANY($1) AND gi.item_type IN (4,5,6,7,8) \
              ORDER BY gi.graph_id, gi.sequence, gi.id",
