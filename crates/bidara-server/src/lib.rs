@@ -277,8 +277,6 @@ fn shell(title: &str, tab: &str, user: Option<&CurrentUser>, body: &str) -> Stri
     let _ = write!(
         html,
         "</nav></div></aside><main>{body}</main></div>\
-         <footer class=\"footer\"><span>Bidara — inspired by Cacti 0.8.8h \
-         (open-source, GPL). Rust + PostgreSQL/TimescaleDB, no RRD.</span></footer>\
          {THEME_JS}</body></html>"
     );
     html
@@ -404,7 +402,7 @@ async fn login_page(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
-    let mut card = String::from("<h2>Sign in</h2><p class=\"sub\">Welcome back to Bidara.</p>");
+    let mut card = String::from("<img class=\"logo-badge\" src=\"/assets/logo.png\" alt=\"Bidara\"><h2>Sign in</h2><p class=\"sub\">Welcome back to Bidara.</p>");
     if let Some(err) = params.get("error") {
         let _ = write!(card, "<div class=\"error\">{}</div>", esc(err));
     }
@@ -449,12 +447,8 @@ async fn login_page(
          <div class=\"landing\">\
          <button class=\"pill-btn\" onclick=\"bidaraTheme()\" title=\"Toggle light/dark\">&#9790; Theme</button>\
          <div class=\"landing-main\"><div class=\"login-wrap\">\
-         <img class=\"logo-badge\" src=\"/assets/logo.png\" alt=\"Bidara\">\
-         <h1>Bidara</h1>\
          <section class=\"login-card\">{card}</section>\
          </div></div>\
-         <footer class=\"landing-foot\">Bidara — inspired by Cacti 0.8.8h \
-         (open-source, GPL). Rust + PostgreSQL/TimescaleDB, no RRD.</footer>\
          </div>{THEME_JS}</body></html>"
     ))
 }
