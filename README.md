@@ -447,6 +447,7 @@ OpenAPI spec: `GET /api/v1/openapi.json`.
 ## Documentation
 
 - `docs/INSTALL.md` — container vs native install details
+- `docs/TUNING.md` — PostgreSQL/Timescale, Monitor query, and poller tuning by host size
 - `docs/ARCHITECTURE.md` — architecture and migration plan
 - `docs/MENU-PARITY.md` — Cacti menu parity checklist
 
