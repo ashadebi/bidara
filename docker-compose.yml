@@ -16,7 +16,53 @@ services:
       POSTGRES_PASSWORD: ${BIDARA_DB_PASSWORD:?isi BIDARA_DB_PASSWORD di .env}
       TZ: Asia/Jakarta
       PGTZ: Asia/Jakarta
-    command: ["postgres", "-c", "timezone=Asia/Jakarta", "-c", "shared_preload_libraries=timescaledb"]
+    # Tuning PostgreSQL untuk VM 4 GiB (balloon min 2 GiB) + banyak host:
+    # shared_buffers 768MB, cache plan 2GB, work_mem per sort/hash 16MB
+    # (pool server+poller kecil, max_connections 50), checkpoint jarang,
+    # autovacuum agresif untuk chunk hypertable metric_samples.
+    # Override per host via BIDARA_PG_* di .env.
+    command:
+      - postgres
+      - -c
+      - timezone=Asia/Jakarta
+      - -c
+      - shared_preload_libraries=timescaledb
+      - -c
+      - shared_buffers=${BIDARA_PG_SHARED_BUFFERS:-768MB}
+      - -c
+      - effective_cache_size=${BIDARA_PG_EFFECTIVE_CACHE:-2GB}
+      - -c
+      - work_mem=${BIDARA_PG_WORK_MEM:-16MB}
+      - -c
+      - maintenance_work_mem=${BIDARA_PG_MAINTENANCE_WORK_MEM:-256MB}
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - max_connections=50
+      - -c
+      - max_parallel_workers=4
+      - -c
+      - max_parallel_workers_per_gather=2
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - min_wal_size=512MB
+      - -c
+      - wal_compression=on
+      - -c
+      - autovacuum_naptime=30s
+      - -c
+      - autovacuum_vacuum_scale_factor=0.05
+      - -c
+      - autovacuum_analyze_scale_factor=0.02
+      - -c
+      - autovacuum_vacuum_cost_limit=1000
     ports:
       - "127.0.0.1:${BIDARA_DB_PORT:-5432}:5432"
     volumes:
