@@ -158,12 +158,6 @@ pub struct MenuItem {
 /// Poller, Data Cleanup) di seksi yang sesuai.
 pub const MENU: &[MenuItem] = &[
     MenuItem {
-        section: "Create",
-        title: "New Graphs",
-        legacy_file: "graphs_new.php",
-        route: "/graphs/new",
-    },
-    MenuItem {
         section: "Management",
         title: "Graph Management",
         legacy_file: "graphs.php",
@@ -192,18 +186,6 @@ pub const MENU: &[MenuItem] = &[
         title: "Devices",
         legacy_file: "host.php",
         route: "/admin/devices",
-    },
-    MenuItem {
-        section: "Management",
-        title: "Mikrotik Users",
-        legacy_file: "plugins/mikrotik/mikrotik.php",
-        route: "/admin/mikrotik-users",
-    },
-    MenuItem {
-        section: "Management",
-        title: "SuperLinks Pages",
-        legacy_file: "plugins/superlinks/superlinks.php",
-        route: "/admin/superlinks",
     },
     MenuItem {
         section: "Collection Methods",
@@ -236,24 +218,6 @@ pub const MENU: &[MenuItem] = &[
         route: "/admin/data-templates",
     },
     MenuItem {
-        section: "Templates",
-        title: "Map Templates",
-        legacy_file: "plugins/gpsmap/gpsmap.php",
-        route: "/admin/map-templates",
-    },
-    MenuItem {
-        section: "Import/Export",
-        title: "Import Templates",
-        legacy_file: "templates_import.php",
-        route: "/admin/import",
-    },
-    MenuItem {
-        section: "Import/Export",
-        title: "Export Templates",
-        legacy_file: "templates_export.php",
-        route: "/admin/export",
-    },
-    MenuItem {
         section: "Configuration",
         title: "Settings",
         legacy_file: "settings.php",
@@ -264,12 +228,6 @@ pub const MENU: &[MenuItem] = &[
         title: "Telegram",
         legacy_file: "bidara:telegram",
         route: "/admin/telegram",
-    },
-    MenuItem {
-        section: "Configuration",
-        title: "Plugin Management",
-        legacy_file: "plugins.php",
-        route: "/admin/plugins",
     },
     MenuItem {
         section: "Utilities",
@@ -407,9 +365,9 @@ mod tests {
     #[test]
     fn menu_covers_legacy_files() {
         assert!(MENU.iter().any(|m| m.legacy_file == "host.php"));
-        assert!(MENU.iter().any(|m| m.title == "Mikrotik Users"));
+        assert!(!MENU.iter().any(|m| m.title == "Mikrotik Users" || m.title == "SuperLinks Pages"));
         assert!(MENU.iter().any(|m| m.title == "Router Backups"));
         assert!(MENU.iter().any(|m| m.title == "Reports"));
-        assert_eq!(MENU.len(), 28);
+        assert_eq!(MENU.len(), 21);
     }
 }

@@ -20,23 +20,19 @@ di-enforce server-side (default deny).
 
 ## Sidebar Console
 
+Menu legacy placeholder dihapus 2026-12-29: New Graphs (Create Graphs native per-device), Mikrotik Users, SuperLinks Pages (tab Topologi), Map Templates, Import/Export Templates, Plugin Management.
+
 | Section | Menu | Route | Status |
 |---|---|---|---|
-| Create | New Graphs | `/graphs/new` | placeholder jujur, builder tahap 4 |
 | Management | Graph Management | `/admin/graphs` | list nyata + link Aggregate |
 | Management | Graph Trees | `/admin/trees` | full customize: add/rename/duplicate/delete tree, item header/host/graph bersarang, reorder, pindah parent, sort manual/alphabetic/natural |
 | Management | Data Sources | `/admin/data-sources` | list nyata, terfilter ACL client |
 | Management | Retention & Aggregates | `/admin/retention` | continuous aggregate Timescale 5m/1h/1d (pengganti RRA) |
 | Management | Devices | `/admin/devices` | CRUD penuh ala form host Cacti (SNMP/ping/availability/notes, Test SNMP/Ping, duplicate/disable/delete/bulk) + Create Graphs discovery OID |
-| Management | Mikrotik Users | `/admin/mikrotik-users` | antrean native tahap 4 |
-| Management | SuperLinks Pages | `/admin/superlinks` | Topologi native; lain tahap 4 |
 | Collection Methods | Data Queries / Data Input Methods | `/admin/data-queries`, `/admin/data-inputs` | list nyata |
 | Templates | Graph/Host/Data Templates | `/admin/*-templates` | list nyata |
-| Templates | Map Templates | `/admin/map-templates` | antrean native tahap 4 |
-| Import/Export | Import/Export Templates | `/admin/import`, `/admin/export` | tahap 4 |
 | Configuration | Settings | `/admin/settings` | tab-tab Cacti + nilai impor |
 | Configuration | Telegram | `/admin/telegram` | selesai: token masked terenkripsi, tujuan group/pribadi/keduanya, allowlist, test per tujuan |
-| Configuration | Plugin Management | `/admin/plugins` | daftar UI vs DB + status native |
 | Utilities | System Utilities | `/admin/utilities` | import terakhir + link |
 | Utilities | Reports | `/admin/reports` | selesai: capacity watchlist upstream, threshold 80%, report otomatis/manual, riwayat, kirim Telegram |
 | Utilities | Router Backups | `/admin/backups` | selesai: list, run-now, lihat/download, diff |

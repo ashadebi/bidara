@@ -27,7 +27,6 @@ pub const PERMISSIONS: &[&str] = &[
     "monitor.view",
     "topology.view",
     "topology.edit",
-    "new_graphs.view",
     "new_graphs.create",
     "graph_management.view",
     "graph_management.create",
@@ -41,20 +40,14 @@ pub const PERMISSIONS: &[&str] = &[
     "devices.create",
     "devices.edit",
     "devices.delete",
-    "mikrotik_users.view",
-    "superlinks.view",
     "data_queries.view",
     "data_queries.edit",
     "data_input_methods.view",
     "data_input_methods.edit",
     "templates.view",
     "templates.edit",
-    "import_export.view",
-    "import_export.edit",
     "settings.view",
     "settings.edit",
-    "plugin_management.view",
-    "plugin_management.edit",
     "system_utilities.view",
     "user_management.view",
     "user_management.edit",
@@ -95,8 +88,6 @@ pub fn role_default(role: &str, permission: &str) -> bool {
                 | "graph_trees.edit"
                 | "data_sources.view"
                 | "devices.view"
-                | "mikrotik_users.view"
-                | "superlinks.view"
                 | "data_queries.view"
                 | "data_input_methods.view"
                 | "templates.view"
@@ -172,14 +163,7 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
     Some(match path {
         "/" => "console.view",
         "/graphs" => "graphs.view",
-        p if p.starts_with("/graphs/") && p != "/graphs/new" => "graphs.view",
-        "/graphs/new" => {
-            if post {
-                "new_graphs.create"
-            } else {
-                "new_graphs.view"
-            }
-        }
+        p if p.starts_with("/graphs/") => "graphs.view",
         p if p.starts_with("/api/graphs/") => "graphs.view",
         "/api/topology/status"
         | "/api/topology/data"
@@ -255,8 +239,7 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
             }
         }
         p if p.starts_with("/admin/devices/") => "devices.view",
-        "/admin/mikrotik-users" => "mikrotik_users.view",
-        "/admin/superlinks" | "/topology" => "topology.view",
+        "/topology" => "topology.view",
         "/admin/data-queries" => "data_queries.view",
         "/admin/data-queries/bulk" => "data_queries.edit",
         "/admin/data-inputs" => "data_input_methods.view",
@@ -266,9 +249,7 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         | "/admin/data-templates/bulk" => "templates.edit",
         "/admin/graph-templates"
         | "/admin/host-templates"
-        | "/admin/data-templates"
-        | "/admin/map-templates" => "templates.view",
-        "/admin/import" | "/admin/export" => "import_export.view",
+        | "/admin/data-templates" => "templates.view",
         "/admin/settings" | "/admin/settings/alarm" => {
             if post {
                 "settings.edit"
@@ -291,7 +272,6 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
             }
         }
         p if p.starts_with("/admin/telegram/") => "telegram_settings.edit",
-        "/admin/plugins" => "plugin_management.view",
         "/admin/api-tokens" => "api_tokens.manage",
         p if p.starts_with("/admin/api-tokens/") => "api_tokens.manage",
         "/admin/utilities" | "/admin/audit" => "system_utilities.view",

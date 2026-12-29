@@ -323,7 +323,7 @@ pub fn dashboard_html_counts(counts: Option<Counts>, user: Option<&CurrentUser>)
                  <div class=\"k-value\">{}</div><div class=\"k-sub\">{} series</div></div>\
                  </div>\
                  <div class=\"panel\"><h2 style=\"margin-top:0\">Getting started</h2><ul>\
-                 <li>Create graphs for your devices (<a href=\"/graphs/new\">New Graphs</a>)</li>\
+                 <li>Create graphs for your devices (<a href=\"/admin/devices\">Devices → Create Graphs</a>)</li>\
                  <li>View existing graphs (<a href=\"/graphs\">graphs tab</a>)</li>\
                  <li>Manage devices &amp; router backups (<a href=\"/admin/devices\">Devices</a>)</li>\
                  <li>Capacity reports for upstream links (<a href=\"/admin/reports\">Reports</a>)</li></ul>\
@@ -2805,8 +2805,7 @@ async fn settings_page(
         <a href=\"/admin/settings\">Paths</a><a href=\"/admin/poller\">Poller</a>\
         <a href=\"/admin/settings\">Graph Export</a><a href=\"/admin/settings\">Visual</a>\
         <a href=\"/admin/settings\">Authentication</a><a href=\"/admin/settings\">Mail/DNS</a>\
-        <a href=\"/admin/settings\">Misc</a><a href=\"/admin/settings\">MikroTik</a>\
-        <a href=\"/admin/settings\">GPS Map</a>\
+        <a href=\"/admin/settings\">Misc</a>\
         <a href=\"/admin/settings#spike\">Spike Killer</a><a href=\"/admin/settings#alarm\">Alarm Sound</a>\
         <a href=\"/admin/telegram\">Telegram</a></div>";
     let alarm_prefs = alarm::load_prefs(state.db.as_ref(), user.as_ref()).await;
@@ -2837,101 +2836,6 @@ async fn settings_page(
         &format!("<h1>Settings</h1>{tabs}{spike_section}{alarm_section}<h2>Imported Cacti Settings</h2>"),
     );
     html
-}
-
-async fn plugins_page(
-    State(state): State<AppState>,
-    Extension(user): Extension<Option<CurrentUser>>,
-) -> Html<String> {
-    // Diskrepansi jujur: UI Cacti user menunjukkan ~25 plugin Active,
-    // DB/filesystem /var/www/new hanya 8 plugin_config. Keduanya
-    // ditampilkan; keputusan user: plugin aktif -> fitur native.
-    let ui_active = [
-        "aggregate",
-        "autom8",
-        "clog",
-        "docs",
-        "dsstats",
-        "errorimage",
-        "fix64bit",
-        "gpsmap",
-        "hmib",
-        "hostinfo",
-        "mikrotik",
-        "monitor",
-        "nectar",
-        "realtime",
-        "routerconfigs",
-        "settings",
-        "spikekill",
-        "superlinks",
-        "syslog",
-        "tools",
-        "usertrack",
-        "weathermap 0.98",
-    ];
-    let native_done = [
-        ("aggregate", "native: Aggregate Graphs (builder later)"),
-        ("errorimage", "native: empty-graph placeholder"),
-        ("monitor", "native: Monitor tab"),
-        ("realtime", "native: Realtime live"),
-        ("routerconfigs", "native: Router Backups"),
-        ("settings", "native: Settings + Telegram"),
-        ("superlinks", "native: Topologi tab"),
-        ("usertrack", "native: audit log"),
-        ("rrdclean", "native: Data Cleanup dry-run"),
-        ("spikekill", "native: Spike Killer in Settings"),
-    ];
-    let mut body = String::from(
-        "<div class=\"notice\"><b>Plugin source discrepancy (unresolved):</b> \
-         The Cacti Plugin Management UI shows ~25 Active plugins, but \
-         the <code>plugin_config</code> table + <code>plugins/</code> folder in \
-         <code>/var/www/new</code> (verified port 82 docroot) contains only 8 plugins. \
-         The UI list is used as the stage-4 native-plugin scope; the DB list is shown \
-         as-is below. UI vs DB count difference: 358 devices/7,298 graphs (UI) \
-         vs 368/6,961 (DB) — 11 disabled devices explain part of the device difference.</div>",
-    );
-    body.push_str(
-        "<h2>Active plugins per the Cacti UI</h2><table class=\"data\">\
-                   <tr><th>Plugin</th><th>Bidara status</th></tr>",
-    );
-    for name in ui_active {
-        let status = native_done
-            .iter()
-            .find(|(n, _)| name.starts_with(n))
-            .map(|(_, s)| *s)
-            .unwrap_or("queued for native stage 4");
-        let _ = write!(body, "<tr><td>{name}</td><td>{status}</td></tr>");
-    }
-    body.push_str(
-        "</table><p>Not Installed (UI): boost, cycle, flowview, npc, webseer. \
-                   reportit: Awaiting Configuration. thold: Disabled.</p>",
-    );
-    if let Some(db) = &state.db {
-        if let Ok(recs) =
-            sqlx::query("SELECT name, display_name, version, state FROM plugins ORDER BY name")
-                .fetch_all(db)
-                .await
-        {
-            body.push_str(
-                "<h2>plugin_config imported from DB /var/www/new</h2>\
-                           <table class=\"data\"><tr><th>Name</th><th>Display</th>\
-                           <th>Version</th><th>State</th></tr>",
-            );
-            for r in &recs {
-                let _ = write!(
-                    body,
-                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    esc(&r.get::<String, _>("name")),
-                    esc(&r.get::<String, _>("display_name")),
-                    esc(&r.get::<String, _>("version")),
-                    esc(&r.get::<String, _>("state"))
-                );
-            }
-            body.push_str("</table>");
-        }
-    }
-    page("Plugin Management", "console", user_of(&user), &body)
 }
 
 async fn topology_status_api(
@@ -4686,78 +4590,6 @@ list_page!(
 
 );
 
-async fn placeholder_page(
-    Extension(user): Extension<Option<CurrentUser>>,
-    title: &str,
-    note: &str,
-) -> Html<String> {
-    page(
-        title,
-        "console",
-        user_of(&user),
-        &format!("<div class=\"notice\">{note}</div>"),
-    )
-}
-
-async fn new_graphs_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
-    placeholder_page(
-        Extension(user),
-        "New Graphs",
-        "Creating new graphs from data queries/templates comes in stage 4 (CRUD). \
-         Imported graphs can already be viewed in the graphs tab. \
-         <b>Advanced Ping</b> can be enabled now per device or in bulk from \
-         <a href=\"/admin/devices\">Devices</a> (Advanced Ping column / bulk action).",
-    )
-    .await
-}
-
-async fn mikrotik_users_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
-    placeholder_page(
-        Extension(user),
-        "Mikrotik Users",
-        "Native mikrotik plugin feature (MikroTik hotspot/PPP users) queued for stage 4. \
-         Menu kept exactly as in the user's Cacti tab.",
-    )
-    .await
-}
-
-async fn superlinks_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
-    placeholder_page(
-        Extension(user),
-        "SuperLinks Pages",
-        "Native SuperLinks: the Topologi page is now the Topologi tab \
-         (<a href=\"/topology\">open</a>). Other SuperLinks pages come in stage 4.",
-    )
-    .await
-}
-
-async fn map_templates_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
-    placeholder_page(
-        Extension(user),
-        "Map Templates",
-        "Map Templates (GPS Map plugin) queued for native stage 4.",
-    )
-    .await
-}
-
-async fn import_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
-    placeholder_page(
-        Extension(user),
-        "Import Templates",
-        "Cacti XML template import comes in stage 4. The initial metadata import already \
-         ran via bidara-import (see System Utilities).",
-    )
-    .await
-}
-
-async fn export_page(Extension(user): Extension<Option<CurrentUser>>) -> Html<String> {
-    placeholder_page(
-        Extension(user),
-        "Export Templates",
-        "Template export comes in stage 4.",
-    )
-    .await
-}
 
 // ---------- Aset & router ----------
 
@@ -4809,7 +4641,6 @@ pub fn router_with_state(state: AppState) -> Router {
             get(password_page).post(password_submit),
         )
         .route("/graphs", get(graphs_page))
-        .route("/graphs/new", get(new_graphs_page))
         .route("/graphs/{id}", get(graph_page))
         .route("/topology", get(topology::topology_page))
         .route("/api/graphs/{id}/series", get(graph_series_api))
@@ -5022,16 +4853,11 @@ pub fn router_with_state(state: AppState) -> Router {
             "/admin/devices/advanced-ping-bulk",
             axum::routing::post(advanced_ping_bulk_submit),
         )
-        .route("/admin/mikrotik-users", get(mikrotik_users_page))
-        .route("/admin/superlinks", get(superlinks_page))
         .route("/admin/data-queries", get(data_queries_page))
         .route("/admin/data-inputs", get(data_inputs_page))
         .route("/admin/graph-templates", get(graph_templates_page))
         .route("/admin/host-templates", get(host_templates_page))
         .route("/admin/data-templates", get(data_templates_page))
-        .route("/admin/map-templates", get(map_templates_page))
-        .route("/admin/import", get(import_page))
-        .route("/admin/export", get(export_page))
         .route("/admin/settings", get(settings_page))
         .route("/admin/settings/spike", axum::routing::post(spike_settings_save))
         .route(
@@ -5052,7 +4878,6 @@ pub fn router_with_state(state: AppState) -> Router {
             "/admin/telegram/destinations/{id}/{action}",
             axum::routing::post(telegram_destination_action),
         )
-        .route("/admin/plugins", get(plugins_page))
         .route("/admin/utilities", get(utilities_page))
         .route("/admin/audit", get(audit_page))
         .route("/admin/reports", get(reports::reports_page))
@@ -5335,20 +5160,15 @@ mod tests {
     fn dashboard_lists_exact_sidebar() {
         let html = dashboard_html();
         for section in [
-            "Create",
             "Management",
             "Collection Methods",
             "Templates",
-            "Import/Export",
             "Configuration",
             "Utilities",
         ] {
             assert!(html.contains(section), "missing section {section}");
         }
         for item in [
-            "Mikrotik Users",
-            "SuperLinks Pages",
-            "Map Templates",
             "Retention & Aggregates",
             "Router Backups",
             "Reports",
@@ -5359,6 +5179,9 @@ mod tests {
             "monitor",
         ] {
             assert!(html.contains(item), "missing {item}");
+        }
+        for gone in ["Mikrotik Users", "SuperLinks Pages", "Map Templates", "Plugin Management", "Import Templates", "Export Templates", "New Graphs"] {
+            assert!(!html.contains(gone), "legacy menu still present: {gone}");
         }
     }
 
