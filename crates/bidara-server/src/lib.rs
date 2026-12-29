@@ -5407,6 +5407,25 @@ mod tests {
     }
 
     #[test]
+    fn backend_down_error_page_is_never_cached() {
+        // Regresi 2026-12-29: /ipam tampil "Backend unavailable" terus
+        // sesudah update karena halaman error statis ter-cache browser
+        // (heuristic caching Last-Modified, tanpa Cache-Control).
+        let nginx = include_str!("../../../frontend/nginx.conf");
+        for loc in ["location @backend_down", "location @api_down"] {
+            let start = nginx.find(loc).expect(loc);
+            let block = &nginx[start..nginx[start..].find("\n    }").unwrap() + start];
+            assert!(
+                block.contains("Cache-Control \"no-store\""),
+                "{loc} wajib no-store"
+            );
+        }
+        // Retry harus memuat ulang URL saat ini, bukan pulang ke "/".
+        let down = include_str!("../../../frontend/backend-down.html");
+        assert!(down.contains("location.reload()"));
+    }
+
+    #[test]
     fn topology_example_counts() {
         let topo: serde_json::Value = serde_json::from_str(TOPOLOGY_EXAMPLE_JSON).unwrap();
         assert_eq!(topo["nodes"].as_array().unwrap().len(), 6);
