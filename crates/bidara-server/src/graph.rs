@@ -311,6 +311,20 @@ pub fn infer_unit(title: &str, items: &[GraphItemDef]) -> String {
     if t.contains("advanced ping") || t.contains("ping latency") {
         return "ms".to_string();
     }
+    // SFP DOM: judul builder "{desc} - SFP DOM - {port}"; graph
+    // campuran signal/CCQ wireless tidak ikut (tanpa penanda DOM).
+    if t.contains("sfp dom")
+        || t.contains("optical dom")
+        || names.iter().any(|n| n.contains("dbm"))
+    {
+        return "dBm".to_string();
+    }
+    if t.contains("bgp prefixes") {
+        return "prefixes".to_string();
+    }
+    if t.contains("total routes") || t.contains("route count") {
+        return "routes".to_string();
+    }
     if t.contains("traffic")
         || names
             .iter()
@@ -610,6 +624,40 @@ mod tests {
         // swap lagi = kembali semula
         apply_swap_in_out(&mut resp);
         assert_eq!(resp.series[0].current, Some(350e6));
+    }
+
+    #[test]
+    fn infer_unit_dbm_prefixes_routes() {
+        let item = |name: &str| GraphItemDef {
+            series_id: 1,
+            series_name: name.into(),
+            item_type: 7,
+            color_hex: None,
+            text_format: None,
+            cdef_items: None,
+        };
+        assert_eq!(
+            infer_unit("MX - SFP DOM - et-0/0/2 Rx", &[item("rx_lane1")]),
+            "dBm"
+        );
+        assert_eq!(
+            infer_unit("SW - SFP DOM - sfp1", &[item("rx_power"), item("tx_power")]),
+            "dBm"
+        );
+        assert_eq!(
+            infer_unit("MX - BGP Prefixes - 192.0.2.1", &[item("prefixes_received")]),
+            "prefixes"
+        );
+        assert_eq!(
+            infer_unit("MX - Routing - Total Routes", &[item("routes_total")]),
+            "routes"
+        );
+        // Graph campuran wireless signal/CCQ bukan graph DOM murni.
+        assert_eq!(
+            infer_unit("AP - Wireless Link 1 - Signal/CCQ", &[item("signal")]),
+            ""
+        );
+        assert_eq!(infer_unit("MX - Traffic - et-0/0/2", &[item("traffic_in")]), "bit/s");
     }
 
     #[test]

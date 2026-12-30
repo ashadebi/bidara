@@ -23,6 +23,9 @@ pub enum SnmpValue {
     Gauge32(u64),
     TimeTicks(u64),
     OctetString(String),
+    /// OID value (tag 0x06), e.g. sysObjectID.0 — dipakai discovery
+    /// untuk gate vendor (Juniper/ZTE/MikroTik).
+    Oid(Vec<u32>),
     Opaque(f64),
     Null,
     NoSuchObject,
@@ -256,6 +259,10 @@ fn decode_value(tag: u8, content: &[u8]) -> SnmpValue {
     match tag {
         0x02 => SnmpValue::Integer(decode_integer(content)),
         0x04 => SnmpValue::OctetString(String::from_utf8_lossy(content).into_owned()),
+        0x06 => match decode_oid(content) {
+            Some(oid) => SnmpValue::Oid(oid),
+            None => SnmpValue::Other,
+        },
         0x05 => SnmpValue::Null,
         0x41 => SnmpValue::Counter32(decode_unsigned(content)),
         0x42 => SnmpValue::Gauge32(decode_unsigned(content)),
@@ -1331,6 +1338,10 @@ mod tests {
         assert_eq!(decode_value(0x41, &[0xff]).wrap_bits(), 32);
         assert_eq!(decode_value(0x04, b"42.5").as_f64(), Some(42.5));
         assert_eq!(decode_value(0x81, &[]).as_f64(), None);
+        // OID value (sysObjectID): 1.3.6.1.4.1.2636, bukan numerik.
+        let oid = decode_value(0x06, &[43, 6, 1, 4, 1, 0x94, 0x4c]);
+        assert_eq!(oid, SnmpValue::Oid(vec![1, 3, 6, 1, 4, 1, 2636]));
+        assert_eq!(oid.as_f64(), None);
     }
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()

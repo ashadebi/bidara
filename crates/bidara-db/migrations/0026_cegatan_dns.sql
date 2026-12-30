@@ -1,4 +1,4 @@
--- Bidara 0025: Cegatan DNS host template.
+-- Bidara 0026: Cegatan DNS host template.
 -- Metric source: Cegatan dashboard Prometheus /metrics (allowlist +
 -- optional Bearer token). Per-device metrics URL + encrypted token
 -- live on the device row; poller action 3 = native HTTP scrape.

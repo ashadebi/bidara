@@ -1321,6 +1321,7 @@ fn snmp_value_display(v: &SnmpValue) -> (&'static str, String) {
         SnmpValue::Gauge32(n) => ("Gauge32", n.to_string()),
         SnmpValue::TimeTicks(n) => ("TimeTicks", format!("{n} ({})", format_uptime(*n as f64))),
         SnmpValue::OctetString(s) => ("OCTET STRING", s.trim().to_owned()),
+        SnmpValue::Oid(oid) => ("OID", oid_to_string(oid)),
         SnmpValue::Opaque(n) => ("Opaque", n.to_string()),
         SnmpValue::Null => ("NULL", String::new()),
         SnmpValue::NoSuchObject => ("NoSuchObject", String::new()),
@@ -1521,6 +1522,15 @@ struct SeriesSpec {
     label: String,
     #[serde(default)]
     color: Option<String>,
+    /// Batas bawah/atas dalam satuan RAW series (poller menyimpan raw,
+    /// skala tampil via CDEF multiplier): SFP DOM tampil -60..15 dBm
+    /// disimpan -6000..1500 untuk centi-dBm Juniper, -60000..15000
+    /// milli-dBm MikroTik, -60..15 string dBm ZTE. Cache discovery
+    /// lama tanpa field ini tetap terbaca (serde default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max: Option<f64>,
 }
 
 fn default_true() -> bool {
@@ -1566,7 +1576,916 @@ fn ss(name: &str, ds_type: &str, oid: String, multiplier: Option<f64>, label: &s
         multiplier,
         label: label.to_string(),
         color: None,
+        min: None,
+        max: None,
     }
+}
+
+/// ss + batas raw min/max (lihat SeriesSpec.min).
+fn ssr(
+    name: &str,
+    ds_type: &str,
+    oid: String,
+    multiplier: Option<f64>,
+    label: &str,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> SeriesSpec {
+    SeriesSpec {
+        min,
+        max,
+        ..ss(name, ds_type, oid, multiplier, label)
+    }
+}
+
+/// Series Rx/Tx optical DOM: batas tampil -60..15 dBm dikonversi ke
+/// satuan raw lewat multiplier (raw = tampil / multiplier).
+fn dom_series(name: &str, oid: String, multiplier: Option<f64>, label: &str) -> SeriesSpec {
+    let scale = multiplier.filter(|m| *m != 0.0).unwrap_or(1.0);
+    ssr(
+        name,
+        "gauge",
+        oid,
+        multiplier,
+        label,
+        Some(-60.0 / scale),
+        Some(15.0 / scale),
+    )
+}
+
+// ---------- Discovery vendor: Juniper / ZTE / MikroTik SFP DOM ----------
+// Builder murni dari baris walk (tanpa SNMP/DB) supaya ter-test
+// fixture generik. Gate vendor = sysObjectID.0 (satu GET di awal
+// discover), bukan nama template: device Generic SNMP yang ternyata
+// Juniper/ZTE/MikroTik tetap dapat item vendornya. OID terverifikasi
+// walk nyata 2026-12-30 (MX204 Junos 23.4, ZXCTN 6120H-S V5.10,
+// CRS328 RouterOS 6.47.10); tabel besar tidak di-walk (inetCidrRoute
+// Table, BGP path-attr, MikroTik .14).
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Vendor {
+    Juniper,
+    Zte,
+    Mikrotik,
+    Other,
+}
+
+fn vendor_from_sys_oid(oid: &[u32]) -> Vendor {
+    const ENTERPRISES: [u32; 6] = [1, 3, 6, 1, 4, 1];
+    if oid.len() > 6 && oid[..6] == ENTERPRISES {
+        return match oid[6] {
+            2636 => Vendor::Juniper,
+            3902 => Vendor::Zte,
+            14988 => Vendor::Mikrotik,
+            _ => Vendor::Other,
+        };
+    }
+    Vendor::Other
+}
+
+type WalkRows = [(Vec<u32>, SnmpValue)];
+
+/// Sel tabel terindeks: kunci (kolom, suffix index) dari walk satu
+/// entry tabel. OID baris = base + kolom + suffix.
+fn table_cells(rows: &WalkRows, base: &[u32]) -> HashMap<(u32, Vec<u32>), SnmpValue> {
+    let mut cells = HashMap::new();
+    for (oid, v) in rows {
+        if oid.len() > base.len() && oid[..base.len()] == *base {
+            cells.insert((oid[base.len()], oid[base.len() + 1..].to_vec()), v.clone());
+        }
+    }
+    cells
+}
+
+fn cell_num(cells: &HashMap<(u32, Vec<u32>), SnmpValue>, col: u32, suffix: &[u32]) -> Option<f64> {
+    cells
+        .get(&(col, suffix.to_vec()))
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite())
+}
+
+fn cell_text(
+    cells: &HashMap<(u32, Vec<u32>), SnmpValue>,
+    col: u32,
+    suffix: &[u32],
+) -> Option<String> {
+    match cells.get(&(col, suffix.to_vec())) {
+        Some(SnmpValue::OctetString(s)) => {
+            let s = s.trim().to_owned();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn oid_join(base: &str, col: u32, suffix: &[u32]) -> String {
+    let mut out = format!("{base}.{col}");
+    for part in suffix {
+        out.push_str(&format!(".{part}"));
+    }
+    out
+}
+
+fn suffix_join(suffix: &[u32]) -> String {
+    suffix
+        .iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Suffix index unik terurut dari sel tabel (semua kolom).
+fn table_suffixes(cells: &HashMap<(u32, Vec<u32>), SnmpValue>) -> Vec<Vec<u32>> {
+    let mut suffixes: Vec<Vec<u32>> = cells.keys().map(|(_, s)| s.clone()).collect();
+    suffixes.sort();
+    suffixes.dedup();
+    suffixes
+}
+
+const JNX_DOM_MODULE_BASE: [u32; 13] = [1, 3, 6, 1, 4, 1, 2636, 3, 60, 1, 1, 1, 1];
+const JNX_DOM_MODULE_OID: &str = ".1.3.6.1.4.1.2636.3.60.1.1.1.1";
+const JNX_DOM_LANE_BASE: [u32; 13] = [1, 3, 6, 1, 4, 1, 2636, 3, 60, 1, 2, 1, 1];
+const JNX_DOM_LANE_OID: &str = ".1.3.6.1.4.1.2636.3.60.1.2.1.1";
+const JNX_OPERATING_BASE: [u32; 11] = [1, 3, 6, 1, 4, 1, 2636, 3, 1, 13, 1];
+const JNX_OPERATING_OID: &str = ".1.3.6.1.4.1.2636.3.1.13.1";
+const MT_OPTICAL_BASE: [u32; 12] = [1, 3, 6, 1, 4, 1, 14988, 1, 1, 19, 1, 1];
+const MT_OPTICAL_OID: &str = ".1.3.6.1.4.1.14988.1.1.19.1.1";
+const ZTE_OPTICAL_BASE: [u32; 12] = [1, 3, 6, 1, 4, 1, 3902, 3, 103, 11, 1, 1];
+const ZTE_OPTICAL_OID: &str = ".1.3.6.1.4.1.3902.3.103.11.1.1";
+const JNX_BGP_PEER_BASE: [u32; 14] = [1, 3, 6, 1, 4, 1, 2636, 5, 1, 1, 2, 1, 1, 1];
+const JNX_BGP_PREFIX_BASE: [u32; 14] = [1, 3, 6, 1, 4, 1, 2636, 5, 1, 1, 2, 6, 2, 1];
+const JNX_BGP_PREFIX_OID: &str = ".1.3.6.1.4.1.2636.5.1.1.2.6.2.1";
+
+/// Juniper SFP DOM (jnxDomCurrentTable + lane table). Rx/Tx
+/// centi-dBm (x0.01), bias 0.001 mA, voltage mV (x0.001), temp °C.
+/// Port multilane (QSFP): graph Rx per lane dan Tx per lane terpisah
+/// — 8 series satu graph tidak terbaca dan legend-nya panjang;
+/// single-lane: satu graph Rx+Tx. Nilai 0 = no-data (DAC, port
+/// down tanpa modul): arah itu di-skip, port tanpa Rx+Tx valid tidak
+/// ditawarkan. Health modul (temp/bias/voltage) graph terpisah.
+fn juniper_dom_specs(
+    desc: &str,
+    if_names: &HashMap<i64, String>,
+    module_rows: &WalkRows,
+    lane_rows: &WalkRows,
+) -> Vec<GraphSpec> {
+    let module = table_cells(module_rows, &JNX_DOM_MODULE_BASE);
+    let lane = table_cells(lane_rows, &JNX_DOM_LANE_BASE);
+    // Port = suffix modul [ifIndex] + ifIndex dari suffix lane.
+    let mut ports: Vec<i64> = table_suffixes(&module)
+        .iter()
+        .filter(|s| s.len() == 1)
+        .map(|s| i64::from(s[0]))
+        .collect();
+    for suffix in table_suffixes(&lane) {
+        if suffix.len() == 2 {
+            ports.push(i64::from(suffix[0]));
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+
+    let mut specs = Vec::new();
+    for idx in ports {
+        let suffix = [idx as u32];
+        let port = if_names
+            .get(&idx)
+            .cloned()
+            .unwrap_or_else(|| format!("ifIndex {idx}"));
+        // Lane valid per arah: (lane, centi-dBm) dengan nilai != 0.
+        let lanes_of = |col: u32| -> Vec<(u32, f64)> {
+            let mut lanes: Vec<(u32, f64)> = table_suffixes(&lane)
+                .into_iter()
+                .filter(|s| s.len() == 2 && i64::from(s[0]) == idx)
+                .filter_map(|s| {
+                    cell_num(&lane, col, &s)
+                        .filter(|v| *v != 0.0)
+                        .map(|v| (s[1], v))
+                })
+                .collect();
+            lanes.sort_by_key(|(lane_no, _)| *lane_no);
+            lanes
+        };
+        let rx_lanes = lanes_of(6);
+        let tx_lanes = lanes_of(8);
+        let lane_count = cell_num(&module, 30, &suffix).unwrap_or(0.0);
+        let multilane = lane_count > 1.0 || rx_lanes.len() > 1 || tx_lanes.len() > 1;
+        let module_rx = cell_num(&module, 5, &suffix).filter(|v| *v != 0.0);
+        let module_tx = cell_num(&module, 7, &suffix).filter(|v| *v != 0.0);
+
+        if multilane {
+            for (dir, lanes, col) in [("Rx", &rx_lanes, 6u32), ("Tx", &tx_lanes, 8u32)] {
+                if lanes.is_empty() {
+                    continue;
+                }
+                let series: Vec<SeriesSpec> = lanes
+                    .iter()
+                    .map(|(lane_no, _)| {
+                        dom_series(
+                            &format!("{}_lane{lane_no}", dir.to_lowercase()),
+                            oid_join(JNX_DOM_LANE_OID, col, &[idx as u32, *lane_no]),
+                            Some(0.01),
+                            &format!("{dir} Power Lane {lane_no} dBm"),
+                        )
+                    })
+                    .collect();
+                let now: Vec<String> = lanes
+                    .iter()
+                    .map(|(lane_no, v)| format!("L{lane_no} {:.2}", v * 0.01))
+                    .collect();
+                specs.push(spec(
+                    format!("jnx_dom_{}:{}", dir.to_lowercase(), idx),
+                    "Juniper — SFP DOM (Rx/Tx dBm)",
+                    format!("{desc} - SFP DOM - {port} {dir}"),
+                    format!(
+                        "{port} (ifIndex {idx}), {} lanes, {dir} now {} dBm",
+                        lanes.len(),
+                        now.join(", ")
+                    ),
+                    "Interface - Optical DOM (dBm)",
+                    series,
+                ));
+            }
+        } else {
+            // Single-lane: modul dulu, lane pertama sebagai fallback
+            // (OID series mengikuti sumber nilainya).
+            let rx_src = module_rx
+                .map(|v| (v, oid_join(JNX_DOM_MODULE_OID, 5, &suffix)))
+                .or_else(|| {
+                    rx_lanes.first().map(|(lane_no, v)| {
+                        (
+                            *v,
+                            oid_join(JNX_DOM_LANE_OID, 6, &[idx as u32, *lane_no]),
+                        )
+                    })
+                });
+            let tx_src = module_tx
+                .map(|v| (v, oid_join(JNX_DOM_MODULE_OID, 7, &suffix)))
+                .or_else(|| {
+                    tx_lanes.first().map(|(lane_no, v)| {
+                        (
+                            *v,
+                            oid_join(JNX_DOM_LANE_OID, 8, &[idx as u32, *lane_no]),
+                        )
+                    })
+                });
+            let rx = rx_src.as_ref().map(|(v, _)| *v);
+            let tx = tx_src.as_ref().map(|(v, _)| *v);
+            if rx.is_none() && tx.is_none() {
+                // No-data (DAC/down): health di bawah juga kosong
+                // karena temp/bias/voltage ikut 0.
+            } else {
+                let mut series = Vec::new();
+                if let Some((_, oid)) = &rx_src {
+                    series.push(dom_series(
+                        "rx_power",
+                        oid.clone(),
+                        Some(0.01),
+                        "Rx Power dBm",
+                    ));
+                }
+                if let Some((_, oid)) = &tx_src {
+                    series.push(dom_series(
+                        "tx_power",
+                        oid.clone(),
+                        Some(0.01),
+                        "Tx Power dBm",
+                    ));
+                }
+                let now = |v: Option<f64>| {
+                    v.map(|n| format!("{:.2} dBm", n * 0.01))
+                        .unwrap_or_else(|| "no data".into())
+                };
+                specs.push(spec(
+                    format!("jnx_dom:{idx}"),
+                    "Juniper — SFP DOM (Rx/Tx dBm)",
+                    format!("{desc} - SFP DOM - {port}"),
+                    format!(
+                        "{port} (ifIndex {idx}), Rx now {}, Tx now {}",
+                        now(rx),
+                        now(tx)
+                    ),
+                    "Interface - Optical DOM (dBm)",
+                    series,
+                ));
+            }
+        }
+
+        // Health modul: temp °C, bias mA (per lane bila multilane),
+        // voltage V. Series 0/tidak menjawab di-skip.
+        let mut health: Vec<SeriesSpec> = Vec::new();
+        if cell_num(&module, 8, &suffix).is_some_and(|v| v != 0.0) {
+            health.push(ssr(
+                "module_temperature",
+                "gauge",
+                oid_join(JNX_DOM_MODULE_OID, 8, &suffix),
+                None,
+                "Module Temperature °C",
+                Some(-40.0),
+                Some(125.0),
+            ));
+        }
+        if multilane {
+            for (lane_no, _) in lanes_of(7) {
+                health.push(ssr(
+                    &format!("bias_lane{lane_no}"),
+                    "gauge",
+                    oid_join(JNX_DOM_LANE_OID, 7, &[idx as u32, lane_no]),
+                    Some(0.001),
+                    &format!("Bias Lane {lane_no} mA"),
+                    None,
+                    Some(200_000.0),
+                ));
+            }
+        } else if cell_num(&module, 6, &suffix).is_some_and(|v| v != 0.0) {
+            health.push(ssr(
+                "bias_current",
+                "gauge",
+                oid_join(JNX_DOM_MODULE_OID, 6, &suffix),
+                Some(0.001),
+                "Bias Current mA",
+                None,
+                Some(200_000.0),
+            ));
+        }
+        if cell_num(&module, 25, &suffix).is_some_and(|v| v != 0.0) {
+            health.push(ssr(
+                "module_voltage",
+                "gauge",
+                oid_join(JNX_DOM_MODULE_OID, 25, &suffix),
+                Some(0.001),
+                "Module Voltage V",
+                None,
+                Some(10_000.0),
+            ));
+        }
+        if !health.is_empty() {
+            specs.push(spec(
+                format!("jnx_sfp_health:{idx}"),
+                "SFP Module Health",
+                format!("{desc} - SFP Module Health - {port}"),
+                format!("{port} (ifIndex {idx}), module temperature/bias/voltage"),
+                "Juniper - Health",
+                health,
+            ));
+        }
+    }
+    specs
+}
+
+/// Juniper component health (jnxOperatingTable): temp + CPU per
+/// komponen (RE/FPC/PEM/CB/fan/PIC), buffer/heap % untuk Routing
+/// Engine. DRAM (col10) dan load (col20-22) skala belum terverifikasi
+/// — tidak ditawarkan.
+fn juniper_health_specs(desc: &str, rows: &WalkRows) -> Vec<GraphSpec> {
+    let cells = table_cells(rows, &JNX_OPERATING_BASE);
+    let mut specs = Vec::new();
+    let mut seen_titles: Vec<String> = Vec::new();
+    for suffix in table_suffixes(&cells) {
+        let Some(name) = cell_text(&cells, 5, &suffix) else {
+            continue;
+        };
+        let temp = cell_num(&cells, 7, &suffix).filter(|v| *v != 0.0);
+        let cpu = cell_num(&cells, 8, &suffix);
+        let is_re = name.contains("Routing Engine");
+        let buffer = if is_re {
+            cell_num(&cells, 11, &suffix)
+        } else {
+            None
+        };
+        let heap = if is_re {
+            cell_num(&cells, 12, &suffix)
+        } else {
+            None
+        };
+        if temp.is_none() && cpu.is_none() && buffer.is_none() && heap.is_none() {
+            continue;
+        }
+        let mut series = Vec::new();
+        if temp.is_some() {
+            series.push(ssr(
+                "temperature",
+                "gauge",
+                oid_join(JNX_OPERATING_OID, 7, &suffix),
+                None,
+                "Temperature °C",
+                Some(-40.0),
+                Some(125.0),
+            ));
+        }
+        if cpu.is_some() {
+            series.push(ssr(
+                "cpu",
+                "gauge",
+                oid_join(JNX_OPERATING_OID, 8, &suffix),
+                None,
+                "CPU %",
+                None,
+                Some(100.0),
+            ));
+        }
+        if buffer.is_some() {
+            series.push(ssr(
+                "buffer",
+                "gauge",
+                oid_join(JNX_OPERATING_OID, 11, &suffix),
+                None,
+                "Buffer %",
+                None,
+                Some(100.0),
+            ));
+        }
+        if heap.is_some() {
+            series.push(ssr(
+                "heap",
+                "gauge",
+                oid_join(JNX_OPERATING_OID, 12, &suffix),
+                None,
+                "Heap %",
+                None,
+                Some(100.0),
+            ));
+        }
+        let mut title = format!("{desc} - Juniper Health - {name}");
+        if seen_titles.contains(&title) {
+            title = format!("{title} ({})", suffix_join(&suffix));
+        }
+        seen_titles.push(title.clone());
+        let mut detail = format!("jnxOperating {name}");
+        if let Some(t) = temp {
+            detail.push_str(&format!(", temp now {t:.0} °C"));
+        }
+        if let Some(c) = cpu {
+            detail.push_str(&format!(", CPU now {c:.0}%"));
+        }
+        specs.push(spec(
+            format!("jnx_health:{}", suffix_join(&suffix)),
+            "Juniper — Health",
+            title,
+            detail,
+            "Juniper - Health",
+            series,
+        ));
+    }
+    specs
+}
+
+/// MikroTik SFP DOM (mtxrOpticalTable): Rx/Tx milli-dBm (x0.001),
+/// wavelength /100 nm, voltage /1000 V, temp °C, bias mA. Baris
+/// non-DDM semua 0 di-skip; Rx 0 = no-data (arah di-skip) sedangkan
+/// lantai -40.000 dBm dengan RxLoss=1 adalah data sah (link putus).
+fn mikrotik_dom_specs(
+    desc: &str,
+    if_names: &HashMap<i64, String>,
+    rows: &WalkRows,
+) -> Vec<GraphSpec> {
+    let cells = table_cells(rows, &MT_OPTICAL_BASE);
+    let mut specs = Vec::new();
+    for suffix in table_suffixes(&cells) {
+        if suffix.len() != 1 {
+            continue;
+        }
+        let idx = i64::from(suffix[0]);
+        let port = cell_text(&cells, 2, &suffix)
+            .or_else(|| if_names.get(&idx).cloned())
+            .unwrap_or_else(|| format!("ifIndex {idx}"));
+        let rx = cell_num(&cells, 10, &suffix).filter(|v| *v != 0.0);
+        let tx = cell_num(&cells, 9, &suffix).filter(|v| *v != 0.0);
+        if rx.is_some() || tx.is_some() {
+            let mut series = Vec::new();
+            if rx.is_some() {
+                series.push(dom_series(
+                    "rx_power",
+                    oid_join(MT_OPTICAL_OID, 10, &suffix),
+                    Some(0.001),
+                    "Rx Power dBm",
+                ));
+            }
+            if tx.is_some() {
+                series.push(dom_series(
+                    "tx_power",
+                    oid_join(MT_OPTICAL_OID, 9, &suffix),
+                    Some(0.001),
+                    "Tx Power dBm",
+                ));
+            }
+            let mut detail = format!("{port} (ifIndex {idx})");
+            if let Some(wl) = cell_num(&cells, 5, &suffix).filter(|v| *v > 0.0) {
+                detail.push_str(&format!(", {:.0} nm", wl / 100.0));
+            }
+            let now = |v: Option<f64>| {
+                v.map(|n| format!("{:.3} dBm", n * 0.001))
+                    .unwrap_or_else(|| "no data".into())
+            };
+            detail.push_str(&format!(", Rx now {}, Tx now {}", now(rx), now(tx)));
+            if cell_num(&cells, 3, &suffix).is_some_and(|v| v != 0.0) {
+                detail.push_str(", RxLoss");
+            }
+            if cell_num(&cells, 4, &suffix).is_some_and(|v| v != 0.0) {
+                detail.push_str(", TxFault");
+            }
+            specs.push(spec(
+                format!("mt_dom:{idx}"),
+                "MikroTik — SFP DOM (Rx/Tx dBm)",
+                format!("{desc} - SFP DOM - {port}"),
+                detail,
+                "Interface - Optical DOM (dBm)",
+                series,
+            ));
+        }
+        let mut health = Vec::new();
+        if cell_num(&cells, 6, &suffix).is_some_and(|v| v != 0.0) {
+            health.push(ssr(
+                "module_temperature",
+                "gauge",
+                oid_join(MT_OPTICAL_OID, 6, &suffix),
+                None,
+                "Module Temperature °C",
+                Some(-40.0),
+                Some(125.0),
+            ));
+        }
+        if cell_num(&cells, 8, &suffix).is_some_and(|v| v != 0.0) {
+            health.push(ssr(
+                "bias_current",
+                "gauge",
+                oid_join(MT_OPTICAL_OID, 8, &suffix),
+                None,
+                "Bias Current mA",
+                None,
+                Some(200.0),
+            ));
+        }
+        if cell_num(&cells, 7, &suffix).is_some_and(|v| v != 0.0) {
+            health.push(ssr(
+                "module_voltage",
+                "gauge",
+                oid_join(MT_OPTICAL_OID, 7, &suffix),
+                Some(0.001),
+                "Module Voltage V",
+                None,
+                Some(10_000.0),
+            ));
+        }
+        if !health.is_empty() {
+            specs.push(spec(
+                format!("mt_sfp_health:{idx}"),
+                "SFP Module Health",
+                format!("{desc} - SFP Module Health - {port}"),
+                format!("{port} (ifIndex {idx}), module temperature/bias/voltage"),
+                "MikroTik - Health/Sessions",
+                health,
+            ));
+        }
+    }
+    specs
+}
+
+/// Angka ZTE optical: string desimal ("-10.056"), kosong/"N/A"/
+/// sentinel di luar rentang fisik = None. Poller as_f64 mem-parse
+/// string numerik yang sama, jadi series tanpa multiplier.
+fn zte_num(
+    cells: &HashMap<(u32, Vec<u32>), SnmpValue>,
+    col: u32,
+    suffix: &[u32],
+    lo: f64,
+    hi: f64,
+) -> Option<f64> {
+    let v = cell_num(cells, col, suffix)?;
+    if v < lo || v > hi {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// ZTE ZXROS optical DOM: index = panjang + ASCII nama port,
+/// Rx/Tx/bias/temp string desimal dBm/mA/°C, wavelength nm,
+/// voltage diduga /100 V. Port tidak present / Rx+Tx kosong
+/// (QSFP28 tanpa DOM per arah) tidak ditawarkan graph DOM-nya;
+/// health tetap ditawarkan bila temp/bias/voltage valid.
+fn zte_dom_specs(desc: &str, rows: &WalkRows) -> Vec<GraphSpec> {
+    let cells = table_cells(rows, &ZTE_OPTICAL_BASE);
+    let mut specs = Vec::new();
+    for suffix in table_suffixes(&cells) {
+        if cell_num(&cells, 3, &suffix).is_some_and(|v| v == 0.0) {
+            continue;
+        }
+        // Nama port dari index ASCII bila konsisten, else kolom nama.
+        let from_index = if suffix.len() > 1 && suffix[0] as usize == suffix.len() - 1 {
+            let bytes: Vec<u8> = suffix[1..]
+                .iter()
+                .filter_map(|n| u8::try_from(*n).ok())
+                .collect();
+            if bytes.len() == suffix.len() - 1 {
+                String::from_utf8(bytes)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let port = from_index
+            .or_else(|| cell_text(&cells, 2, &suffix))
+            .unwrap_or_else(|| format!("port {}", suffix_join(&suffix)));
+        let rx = zte_num(&cells, 18, &suffix, -60.0, 15.0).filter(|v| *v != 0.0);
+        let tx = zte_num(&cells, 20, &suffix, -60.0, 15.0).filter(|v| *v != 0.0);
+        if rx.is_some() || tx.is_some() {
+            let mut series = Vec::new();
+            if rx.is_some() {
+                series.push(dom_series(
+                    "rx_power",
+                    oid_join(ZTE_OPTICAL_OID, 18, &suffix),
+                    None,
+                    "Rx Power dBm",
+                ));
+            }
+            if tx.is_some() {
+                series.push(dom_series(
+                    "tx_power",
+                    oid_join(ZTE_OPTICAL_OID, 20, &suffix),
+                    None,
+                    "Tx Power dBm",
+                ));
+            }
+            let mut detail = port.clone();
+            if let Some(wl) = zte_num(&cells, 16, &suffix, 100.0, 100_000.0) {
+                detail.push_str(&format!(", {wl:.0} nm"));
+            }
+            if let Some(part) = cell_text(&cells, 29, &suffix) {
+                detail.push_str(&format!(", {part}"));
+            }
+            let now = |v: Option<f64>| {
+                v.map(|n| format!("{n:.3} dBm"))
+                    .unwrap_or_else(|| "no data".into())
+            };
+            detail.push_str(&format!(", Rx now {}, Tx now {}", now(rx), now(tx)));
+            specs.push(spec(
+                format!("zte_dom:{}", suffix_join(&suffix)),
+                "ZTE — SFP DOM (Rx/Tx dBm)",
+                format!("{desc} - SFP DOM - {port}"),
+                detail,
+                "Interface - Optical DOM (dBm)",
+                series,
+            ));
+        }
+        let mut health = Vec::new();
+        if zte_num(&cells, 24, &suffix, -40.0, 125.0).is_some_and(|v| v != 0.0) {
+            health.push(ssr(
+                "module_temperature",
+                "gauge",
+                oid_join(ZTE_OPTICAL_OID, 24, &suffix),
+                None,
+                "Module Temperature °C",
+                Some(-40.0),
+                Some(125.0),
+            ));
+        }
+        if zte_num(&cells, 22, &suffix, 0.0, 200.0).is_some_and(|v| v != 0.0) {
+            health.push(ssr(
+                "bias_current",
+                "gauge",
+                oid_join(ZTE_OPTICAL_OID, 22, &suffix),
+                None,
+                "Bias Current mA",
+                None,
+                Some(200.0),
+            ));
+        }
+        if zte_num(&cells, 57, &suffix, 0.0, 2_000.0).is_some_and(|v| v != 0.0) {
+            health.push(ssr(
+                "module_voltage",
+                "gauge",
+                oid_join(ZTE_OPTICAL_OID, 57, &suffix),
+                Some(0.01),
+                "Module Voltage V",
+                None,
+                Some(1_000.0),
+            ));
+        }
+        if !health.is_empty() {
+            specs.push(spec(
+                format!("zte_sfp_health:{}", suffix_join(&suffix)),
+                "SFP Module Health",
+                format!("{desc} - SFP Module Health - {port}"),
+                format!("{port}, module temperature/bias/voltage (voltage assumed V/100)"),
+                "ZTE - Health",
+                health,
+            ));
+        }
+    }
+    specs
+}
+
+fn bgp_state_label(state: f64) -> String {
+    match state as i64 {
+        1 => "idle".into(),
+        2 => "connect".into(),
+        3 => "active".into(),
+        4 => "opensent".into(),
+        5 => "openconfirm".into(),
+        6 => "established".into(),
+        other => format!("state {other}"),
+    }
+}
+
+fn afi_safi_label(afi: u32, safi: u32) -> String {
+    match (afi, safi) {
+        (1, 1) => "IPv4 Unicast".into(),
+        (2, 1) => "IPv6 Unicast".into(),
+        (1, 2) => "IPv4 Multicast".into(),
+        (2, 2) => "IPv6 Multicast".into(),
+        (1, 128) => "IPv4 VPN".into(),
+        (2, 128) => "IPv6 VPN".into(),
+        (25, 70) => "EVPN".into(),
+        _ => format!("AFI {afi} SAFI {safi}"),
+    }
+}
+
+/// Alamat peer dari index jnxBgpMib2: tipe 1=IPv4 (4 oktet),
+/// 2=IPv6 (16 oktet). Mengembalikan (alamat, sisa suffix).
+fn bgp_peer_addr(suffix: &[u32]) -> Option<(String, &[u32])> {
+    let (addr_type, rest) = suffix.split_first()?;
+    let len = match addr_type {
+        1 => 4,
+        2 => 16,
+        _ => return None,
+    };
+    if rest.len() < len {
+        return None;
+    }
+    let octets: Vec<u8> = rest[..len]
+        .iter()
+        .map(|n| u8::try_from(*n).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let addr = if len == 4 {
+        format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
+    } else {
+        let bytes: [u8; 16] = octets.try_into().ok()?;
+        std::net::Ipv6Addr::from(bytes).to_string()
+    };
+    Some((addr, &rest[len..]))
+}
+
+/// Juniper BGP (jnxBgpMib2): graph prefix received+advertised per
+/// peer established (per AFI/SAFI), peer non-established hanya
+/// disebut di note dengan state-nya — tanpa graph prefix kosong.
+/// Prefix table di-index peerIndex (col14 peer table).
+fn juniper_bgp_specs(
+    desc: &str,
+    peer_rows: &WalkRows,
+    prefix_rows: &WalkRows,
+) -> (Vec<GraphSpec>, Vec<String>) {
+    let peers = table_cells(peer_rows, &JNX_BGP_PEER_BASE);
+    let prefixes = table_cells(prefix_rows, &JNX_BGP_PREFIX_BASE);
+    let mut specs = Vec::new();
+    let mut notes = Vec::new();
+    let mut total = 0usize;
+    let mut established = 0usize;
+    let mut down: Vec<String> = Vec::new();
+    let mut no_counters: Vec<String> = Vec::new();
+    let mut seen_titles: Vec<String> = Vec::new();
+    for suffix in table_suffixes(&peers) {
+        // Index: instance, localType, localAddr, remoteType, remoteAddr.
+        let Some((instance, rest)) = suffix.split_first() else {
+            continue;
+        };
+        let Some((_local, rest)) = bgp_peer_addr(rest) else {
+            continue;
+        };
+        let Some((peer_ip, tail)) = bgp_peer_addr(rest) else {
+            continue;
+        };
+        if !tail.is_empty() {
+            continue;
+        }
+        let Some(state) = cell_num(&peers, 2, &suffix) else {
+            continue;
+        };
+        total += 1;
+        let remote_as = cell_num(&peers, 13, &suffix);
+        let local_as = cell_num(&peers, 9, &suffix);
+        let as_text = remote_as
+            .map(|n| format!("AS{n:.0}"))
+            .unwrap_or_else(|| "AS unknown".into());
+        if state != 6.0 {
+            down.push(format!("{peer_ip} ({as_text}, {})", bgp_state_label(state)));
+            continue;
+        }
+        established += 1;
+        let peer_index = cell_num(&peers, 14, &suffix).map(|n| n as u32);
+        // Baris prefix peer ini: suffix [peerIndex, afi, safi].
+        let mut afi_rows: Vec<(u32, u32, Vec<u32>)> = Vec::new();
+        if let Some(peer_index) = peer_index {
+            for s in table_suffixes(&prefixes) {
+                if s.len() == 3 && s[0] == peer_index {
+                    afi_rows.push((s[1], s[2], s));
+                }
+            }
+        }
+        afi_rows.sort();
+        afi_rows.dedup();
+        let mut series = Vec::new();
+        let mut counts: Vec<String> = Vec::new();
+        for (afi, safi, s) in &afi_rows {
+            let label = afi_safi_label(*afi, *safi);
+            let received = cell_num(&prefixes, 7, s);
+            let advertised = cell_num(&prefixes, 10, s);
+            if received.is_some() {
+                series.push(ss(
+                    &format!("prefixes_received_{afi}_{safi}"),
+                    "gauge",
+                    oid_join(JNX_BGP_PREFIX_OID, 7, s),
+                    None,
+                    &format!("Received {label}"),
+                ));
+            }
+            if advertised.is_some() {
+                series.push(ss(
+                    &format!("prefixes_advertised_{afi}_{safi}"),
+                    "gauge",
+                    oid_join(JNX_BGP_PREFIX_OID, 10, s),
+                    None,
+                    &format!("Advertised {label}"),
+                ));
+            }
+            counts.push(format!(
+                "{label} received {} advertised {}",
+                received
+                    .map(|n| format!("{n:.0}"))
+                    .unwrap_or_else(|| "-".into()),
+                advertised
+                    .map(|n| format!("{n:.0}"))
+                    .unwrap_or_else(|| "-".into())
+            ));
+        }
+        if series.is_empty() {
+            no_counters.push(format!("{peer_ip} ({as_text})"));
+            continue;
+        }
+        let mut title = format!("{desc} - BGP Prefixes - {peer_ip}");
+        if seen_titles.contains(&title) {
+            title = format!("{title} (instance {instance})");
+        }
+        seen_titles.push(title.clone());
+        let local_text = local_as
+            .map(|n| format!(", local AS{n:.0}"))
+            .unwrap_or_default();
+        specs.push(spec(
+            format!("jnx_bgp:{}", suffix_join(&suffix)),
+            "Juniper — BGP Peers",
+            title,
+            format!(
+                "peer {peer_ip}, remote {as_text}{local_text}, established, {}",
+                counts.join("; ")
+            ),
+            "Routing - BGP/OSPF Peers",
+            series,
+        ));
+    }
+    if total > 0 {
+        let mut note = format!(
+            "Juniper BGP peers: {total} peer(s), {established} established \
+             (prefix graphs offered above)."
+        );
+        if !down.is_empty() {
+            note.push_str(&format!(" Not established: {}.", down.join("; ")));
+        }
+        if !no_counters.is_empty() {
+            note.push_str(&format!(
+                " Established without prefix counters (no graph): {}.",
+                no_counters.join("; ")
+            ));
+        }
+        notes.push(note);
+    }
+    (specs, notes)
+}
+
+/// Total route inetCidrRouteNumber (skalar; tabel route tidak
+/// di-walk). Per-tabel/per-protokol tidak terekspos di MX.
+fn route_count_spec(desc: &str, value: Option<f64>) -> Option<GraphSpec> {
+    let value = value.filter(|v| v.is_finite() && *v >= 0.0)?;
+    Some(spec(
+        "jnx_routes_total".into(),
+        "Juniper — Routing",
+        format!("{desc} - Routing - Total Routes"),
+        format!("inetCidrRouteNumber now {value:.0} routes (all tables/protocols)"),
+        "Routing - BGP/OSPF Peers",
+        vec![ss(
+            "routes_total",
+            "gauge",
+            ".1.3.6.1.2.1.4.24.3.0".into(),
+            None,
+            "Total Routes",
+        )],
+    ))
 }
 
 async fn device_target(db: &PgPool, id: i64) -> Result<(DeviceRow, SnmpTarget), String> {
@@ -1984,6 +2903,16 @@ pub async fn test_cegatan(
     Json(serde_json::json!({"ok": true, "detail": detail, "qps": qps})).into_response()
 }
 
+/// Walk yang hanya jalan bila gate vendor cocok (device lain tidak
+/// diperlambat walk yang pasti kosong).
+async fn walk_gated(target: &SnmpTarget, run: bool, base: &[u32]) -> Vec<(Vec<u32>, SnmpValue)> {
+    if run {
+        target.walk(base).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Discovery nyata: hanya item yang dijawab device yang ditawarkan.
 async fn discover(
     db: &PgPool,
@@ -2014,6 +2943,21 @@ async fn discover(
     }
     let (dev, target) = device_target(db, id).await?;
     let desc = dev.description.clone();
+
+    // Gate vendor dari sysObjectID.0 (satu GET): blok Juniper/ZTE/
+    // MikroTik hanya jalan di vendornya, device lain tidak
+    // diperlambat walk vendor. GET gagal/tidak menjawab = vendor
+    // tidak diketahui, perilaku lama dipertahankan (blok MikroTik +
+    // BGP/OSPF generik tetap dicoba, blok vendor baru dilewati).
+    let vendor: Option<Vendor> = target
+        .get_many(&[vec![1, 3, 6, 1, 2, 1, 1, 2, 0]])
+        .await
+        .ok()
+        .and_then(|map| match map.get(".1.3.6.1.2.1.1.2.0") {
+            Some(SnmpValue::Oid(oid)) => Some(vendor_from_sys_oid(oid)),
+            _ => None,
+        });
+    let run_mikrotik = matches!(vendor, None | Some(Vendor::Mikrotik));
 
     // --- Interface (IF-MIB ifTable + ifXTable) ---
     // Error walk pertama disimpan: bila tidak ada item sama sekali,
@@ -2589,7 +3533,7 @@ async fn discover(
             ],
         ),
     ];
-    for (key, title_suffix, detail, series) in mt_scalars {
+    for (key, title_suffix, detail, series) in if run_mikrotik { mt_scalars } else { Vec::new() } {
         let oids: Vec<Vec<u32>> = series.iter().filter_map(|s| parse_oid(&s.oid)).collect();
         let map = target.get_many(&oids).await.unwrap_or_default();
         let live: Vec<SeriesSpec> = series
@@ -2615,16 +3559,20 @@ async fn discover(
     // Health gauge table RouterOS 7 (mtxrGaugeTable): baris per sensor,
     // nama dari device; voltage/poe dalam 0.1 unit, suhu derajat penuh.
     let gauge_names = text_map(
-        &target
-            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 3, 100, 1, 2])
-            .await
-            .unwrap_or_default(),
+        &walk_gated(
+            &target,
+            run_mikrotik,
+            &[1, 3, 6, 1, 4, 1, 14988, 1, 1, 3, 100, 1, 2],
+        )
+        .await,
     );
     let gauge_vals = walk_map(
-        &target
-            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 3, 100, 1, 3])
-            .await
-            .unwrap_or_default(),
+        &walk_gated(
+            &target,
+            run_mikrotik,
+            &[1, 3, 6, 1, 4, 1, 14988, 1, 1, 3, 100, 1, 3],
+        )
+        .await,
     );
     let mut g_idxs: Vec<i64> = gauge_names.keys().copied().collect();
     g_idxs.sort_unstable();
@@ -2656,16 +3604,20 @@ async fn discover(
 
     // Wireless AP table: clients/CCQ/noise per radio.
     let ap_ssid = text_map(
-        &target
-            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 3, 1, 4])
-            .await
-            .unwrap_or_default(),
+        &walk_gated(
+            &target,
+            run_mikrotik,
+            &[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 3, 1, 4],
+        )
+        .await,
     );
     let ap_clients = walk_map(
-        &target
-            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 3, 1, 6])
-            .await
-            .unwrap_or_default(),
+        &walk_gated(
+            &target,
+            run_mikrotik,
+            &[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 3, 1, 6],
+        )
+        .await,
     );
     let mut ap_idxs: Vec<i64> = ap_clients.keys().copied().collect();
     ap_idxs.sort_unstable();
@@ -2712,16 +3664,20 @@ async fn discover(
 
     // Wireless station/link table: signal/CCQ/rate per link.
     let wl_ssid = text_map(
-        &target
-            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 1, 1, 5])
-            .await
-            .unwrap_or_default(),
+        &walk_gated(
+            &target,
+            run_mikrotik,
+            &[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 1, 1, 5],
+        )
+        .await,
     );
     let wl_strength = walk_map(
-        &target
-            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 1, 1, 4])
-            .await
-            .unwrap_or_default(),
+        &walk_gated(
+            &target,
+            run_mikrotik,
+            &[1, 3, 6, 1, 4, 1, 14988, 1, 1, 1, 1, 1, 4],
+        )
+        .await,
     );
     let mut wl_idxs: Vec<i64> = wl_strength.keys().copied().collect();
     wl_idxs.sort_unstable();
@@ -2779,10 +3735,12 @@ async fn discover(
 
     // Queues: simple queue traffic + tree queue traffic.
     let q_names = text_map(
-        &target
-            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 2, 1, 1, 2])
-            .await
-            .unwrap_or_default(),
+        &walk_gated(
+            &target,
+            run_mikrotik,
+            &[1, 3, 6, 1, 4, 1, 14988, 1, 1, 2, 1, 1, 2],
+        )
+        .await,
     );
     let mut q_idxs: Vec<i64> = q_names.keys().copied().collect();
     q_idxs.sort_unstable();
@@ -2813,10 +3771,12 @@ async fn discover(
         ));
     }
     let qt_names = text_map(
-        &target
-            .walk(&[1, 3, 6, 1, 4, 1, 14988, 1, 1, 2, 2, 1, 2])
-            .await
-            .unwrap_or_default(),
+        &walk_gated(
+            &target,
+            run_mikrotik,
+            &[1, 3, 6, 1, 4, 1, 14988, 1, 1, 2, 2, 1, 2],
+        )
+        .await,
     );
     let mut qt_idxs: Vec<i64> = qt_names.keys().copied().collect();
     qt_idxs.sort_unstable();
@@ -2838,11 +3798,96 @@ async fn discover(
         ));
     }
 
+    // --- Vendor terverifikasi walk nyata 2026-12-30 (gate sysObjectID) ---
+    match vendor {
+        Some(Vendor::Juniper) => {
+            let module_rows = target.walk(&JNX_DOM_MODULE_BASE).await.unwrap_or_default();
+            let lane_rows = target.walk(&JNX_DOM_LANE_BASE).await.unwrap_or_default();
+            specs.extend(juniper_dom_specs(
+                &desc,
+                &if_names,
+                &module_rows,
+                &lane_rows,
+            ));
+            let operating_rows = target.walk(&JNX_OPERATING_BASE).await.unwrap_or_default();
+            specs.extend(juniper_health_specs(&desc, &operating_rows));
+            let peer_rows = target.walk(&JNX_BGP_PEER_BASE).await.unwrap_or_default();
+            let prefix_rows = target.walk(&JNX_BGP_PREFIX_BASE).await.unwrap_or_default();
+            let (bgp_specs, bgp_notes) = juniper_bgp_specs(&desc, &peer_rows, &prefix_rows);
+            if bgp_specs.is_empty() && bgp_notes.is_empty() {
+                notes.push("Juniper BGP peers: jnxBgpMib2 peer table did not answer.".into());
+            }
+            specs.extend(bgp_specs);
+            notes.extend(bgp_notes);
+            let routes = target
+                .get_many(&[vec![1, 3, 6, 1, 2, 1, 4, 24, 3, 0]])
+                .await
+                .ok()
+                .and_then(|map| map.get(".1.3.6.1.2.1.4.24.3.0").and_then(|v| v.as_f64()));
+            match route_count_spec(&desc, routes) {
+                Some(sp) => specs.push(sp),
+                None => notes.push("Routing total: inetCidrRouteNumber did not answer.".into()),
+            }
+            notes.push(
+                "Juniper Junos template (verified on MX204, Junos 23.4): SFP DOM, \
+                 component health, BGP peer prefixes and total route count are \
+                 discovered by sysObjectID, whatever host template is selected. \
+                 Per-table/per-protocol route counts and OSPF/IS-IS neighbors are \
+                 not exposed over SNMP on this platform, so they are not offered."
+                    .into(),
+            );
+        }
+        Some(Vendor::Zte) => {
+            let optical_rows = target.walk(&ZTE_OPTICAL_BASE).await.unwrap_or_default();
+            let zte_specs = zte_dom_specs(&desc, &optical_rows);
+            if zte_specs.is_empty() {
+                notes.push(
+                    "ZTE SFP DOM: optical table (1.3.6.1.4.1.3902.3.103) did not \
+                     answer or no module with DOM data was present."
+                        .into(),
+                );
+            }
+            specs.extend(zte_specs);
+            notes.push(
+                "ZTE ZXROS template (verified on ZXCTN 6120H-S V5.10): SFP DOM is \
+                 discovered by sysObjectID, whatever host template is selected. \
+                 HostResources CPU/memory did not answer on the verified host and \
+                 no private CPU/memory OID is mapped yet, so CPU/memory graphs \
+                 are not offered for ZTE."
+                    .into(),
+            );
+        }
+        Some(Vendor::Mikrotik) => {
+            let optical_rows = target.walk(&MT_OPTICAL_BASE).await.unwrap_or_default();
+            let mt_specs = mikrotik_dom_specs(&desc, &if_names, &optical_rows);
+            if mt_specs.is_empty() {
+                notes.push(
+                    "MikroTik SFP DOM: mtxrOpticalTable did not answer or no \
+                     DDM module was present."
+                        .into(),
+                );
+            }
+            specs.extend(mt_specs);
+            notes.push(
+                "MikroTik RouterOS template: health/sessions/wireless/queues and \
+                 SFP DOM are discovered by sysObjectID, whatever host template \
+                 is selected."
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+
     // BGP peer state (BGP4-MIB bgpPeerState: 6=established) per peer.
-    let bgp = target
-        .walk(&[1, 3, 6, 1, 2, 1, 15, 3, 1, 2])
-        .await
-        .unwrap_or_default();
+    // Juniper memakai jnxBgpMib2 di atas (prefix per peer), jadi
+    // state generik tidak diduplikasi di sana.
+    let run_generic_routing = vendor != Some(Vendor::Juniper);
+    let bgp = walk_gated(
+        &target,
+        run_generic_routing,
+        &[1, 3, 6, 1, 2, 1, 15, 3, 1, 2],
+    )
+    .await;
     for (oid, v) in &bgp {
         if oid.len() < 4 {
             continue;
@@ -2868,15 +3913,17 @@ async fn discover(
             )],
         ));
     }
-    if bgp.is_empty() {
+    if run_generic_routing && bgp.is_empty() {
         notes.push("BGP peers: BGP4-MIB bgpPeerTable did not answer.".into());
     }
 
     // OSPF neighbor state (OSPF-MIB ospfNbrState: 8=full) per neighbor.
-    let ospf = target
-        .walk(&[1, 3, 6, 1, 2, 1, 14, 10, 1, 6])
-        .await
-        .unwrap_or_default();
+    let ospf = walk_gated(
+        &target,
+        run_generic_routing,
+        &[1, 3, 6, 1, 2, 1, 14, 10, 1, 6],
+    )
+    .await;
     for (oid, v) in &ospf {
         if oid.len() < 5 {
             continue;
@@ -2907,12 +3954,14 @@ async fn discover(
             )],
         ));
     }
-    if ospf.is_empty() {
+    if run_generic_routing && ospf.is_empty() {
         notes.push("OSPF neighbors: OSPF-MIB ospfNbrTable did not answer.".into());
     }
 
-    // Kerangka vendor: template Huawei/ZTE memakai MIB standar di atas;
-    // OID privat vendor dipetakan saat host nyata pertama di-walk.
+    // Template Huawei masih kerangka (belum ada walk host nyata).
+    // Juniper/ZTE/MikroTik terverifikasi dan di-gate sysObjectID:
+    // template hanya label, jadi mismatch template vs sysObjectID
+    // disebut eksplisit supaya tidak dikira discovery-nya rusak.
     if let Some(tpl_id) = dev.host_template_id {
         let tpl_name: Option<String> =
             sqlx::query_scalar("SELECT name FROM host_templates WHERE id=$1")
@@ -2928,12 +3977,17 @@ async fn discover(
                  pending a walk of the first real Huawei host — no unverified OIDs are offered."
                     .into(),
             ),
-            Some(n) if n.contains("ZTE") => notes.push(
-                "ZTE framework template: standard IF-MIB/Host-MIB items above apply; \
-                 ZTE private MIB (1.3.6.1.4.1.3902) CPU/memory/optical mapping is \
-                 pending a walk of the first real ZTE host — no unverified OIDs are offered."
-                    .into(),
-            ),
+            Some(n)
+                if (n.contains("Juniper") && vendor != Some(Vendor::Juniper))
+                    || (n.contains("ZTE") && vendor != Some(Vendor::Zte))
+                    || (n.contains("MikroTik") && vendor != Some(Vendor::Mikrotik)) =>
+            {
+                notes.push(format!(
+                    "Host template is '{n}' but sysObjectID did not identify this \
+                     device as that vendor, so vendor items were not offered. \
+                     Vendor discovery is gated by sysObjectID, not by template."
+                ))
+            }
             _ => {}
         }
     }
@@ -2977,6 +4031,12 @@ impl DiscoveryCache {
 /// saat ini (hostname/description/template/SNMP/kredensial berubah
 /// = cache basi). Kredensial masuk sebagai ciphertext at-rest,
 /// tidak pernah plaintext.
+/// Versi logika discovery. Naikkan bila item discovery berubah
+/// (v2: Juniper/ZTE/MikroTik SFP DOM + MX BGP/routing) supaya cache
+/// lama terinvalidasi dan Create Graphs menawarkan item baru tanpa
+/// user harus Refresh manual.
+const DISCOVERY_VERSION: &str = "2";
+
 fn fingerprint_from_parts(parts: &[String]) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -3007,6 +4067,7 @@ async fn device_fingerprint(db: &PgPool, id: i64) -> Option<String> {
     .ok()
     .flatten()?;
     let parts: Vec<String> = vec![
+        DISCOVERY_VERSION.to_string(),
         r.get("description"),
         r.get("hostname"),
         r.get::<i64, _>("tpl").to_string(),
@@ -3702,8 +4763,9 @@ async fn create_one_graph(
             Some(id) => id,
             None => sqlx::query_scalar(
                 "INSERT INTO series (device_id, data_input_method_id, name, ds_type, \
-                 heartbeat_secs, active, data_source_id, legacy_data_source_id, poll_arg1) \
-                 VALUES ($1,$2,$3,$4,120,true,$5,-$5,$6) RETURNING id",
+                 heartbeat_secs, min_value, max_value, active, data_source_id, \
+                 legacy_data_source_id, poll_arg1) \
+                 VALUES ($1,$2,$3,$4,120,$7,$8,true,$5,-$5,$6) RETURNING id",
             )
             .bind(dev.id)
             .bind(input_method_id)
@@ -3711,12 +4773,27 @@ async fn create_one_graph(
             .bind(&s.ds_type)
             .bind(ds_id)
             .bind(&s.oid)
+            .bind(s.min)
+            .bind(s.max)
             .fetch_one(db)
             .await
             .map_err(|e| e.to_string())?,
         };
+        // Series lama (repair/re-create): batas raw spec diterapkan
+        // tanpa menimpa sisi yang tidak diset spec.
+        if s.min.is_some() || s.max.is_some() {
+            sqlx::query(
+                "UPDATE series SET min_value=COALESCE($2,min_value), \
+                 max_value=COALESCE($3,max_value) WHERE id=$1",
+            )
+            .bind(sid)
+            .bind(s.min)
+            .bind(s.max)
+            .execute(db)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
         // Poller item: SNMP action 0, Cegatan metrics action 3.
-        // Idempoten per (ds, series name, action).
         // legacy_data_source_id DS lokal = -ds_id: ruang legacy_id impor
         // Cacti tumpang tindih dengan id DS lokal, memakai +ds_id membuat
         // item ini menimpa poller item impor (bug graph tanpa data).
@@ -3954,12 +5031,30 @@ pub fn acl_allows(user: &Option<CurrentUser>, device_id: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        cegatan_specs, create_graphs_bar, create_one_graph, device_form_html,
-        fingerprint_from_parts, fmt_wib, format_uptime, group_specs, probe_alert_html,
-        snmp_value_display, spec, ss, validate_query_oid, DeviceRow, DiscoveryCache, GraphSpec,
-        SeriesSpec,
+        bgp_state_label, cegatan_specs, create_graphs_bar, create_one_graph, device_form_html,
+        fingerprint_from_parts, fmt_wib, format_uptime, group_specs, juniper_bgp_specs,
+        juniper_dom_specs, juniper_health_specs, mikrotik_dom_specs, probe_alert_html,
+        route_count_spec, snmp_value_display, spec, ss, validate_query_oid, vendor_from_sys_oid,
+        zte_dom_specs, DeviceRow, DiscoveryCache, GraphSpec, SeriesSpec, Vendor, DISCOVERY_VERSION,
+        JNX_BGP_PEER_BASE, JNX_BGP_PREFIX_BASE, JNX_DOM_LANE_BASE, JNX_DOM_MODULE_BASE,
+        JNX_OPERATING_BASE, MT_OPTICAL_BASE, ZTE_OPTICAL_BASE,
     };
     use bidara_poller::snmp::SnmpValue;
+    use std::collections::HashMap;
+
+    /// Baris walk fixture: base + kolom + suffix index.
+    fn row(base: &[u32], col: u32, suffix: &[u32], v: SnmpValue) -> (Vec<u32>, SnmpValue) {
+        let mut oid = base.to_vec();
+        oid.push(col);
+        oid.extend_from_slice(suffix);
+        (oid, v)
+    }
+    fn int(n: i64) -> SnmpValue {
+        SnmpValue::Integer(n)
+    }
+    fn text(s: &str) -> SnmpValue {
+        SnmpValue::OctetString(s.into())
+    }
 
     #[test]
     fn cegatan_specs_qps_first_and_honest_notes() {
@@ -4223,6 +5318,359 @@ mod tests {
         assert!(html.contains("Open Create Graphs"));
     }
 
+    #[test]
+    fn vendor_gate_from_sys_oid() {
+        assert_eq!(
+            vendor_from_sys_oid(&[1, 3, 6, 1, 4, 1, 2636, 1, 1, 1, 2, 144]),
+            Vendor::Juniper
+        );
+        assert_eq!(
+            vendor_from_sys_oid(&[1, 3, 6, 1, 4, 1, 3902, 3, 100, 8000, 34]),
+            Vendor::Zte
+        );
+        assert_eq!(
+            vendor_from_sys_oid(&[1, 3, 6, 1, 4, 1, 14988, 1]),
+            Vendor::Mikrotik
+        );
+        assert_eq!(
+            vendor_from_sys_oid(&[1, 3, 6, 1, 4, 1, 9, 1]),
+            Vendor::Other
+        );
+        assert_eq!(vendor_from_sys_oid(&[1, 3, 6, 1, 2, 1]), Vendor::Other);
+        // Versi discovery ikut fingerprint: cache lama terinvalidasi.
+        let parts = vec!["MX".to_string(), "host".to_string()];
+        let mut versioned = vec![DISCOVERY_VERSION.to_string()];
+        versioned.extend(parts.clone());
+        assert_ne!(
+            fingerprint_from_parts(&parts),
+            fingerprint_from_parts(&versioned)
+        );
+    }
+
+    #[test]
+    fn juniper_dom_multilane_single_and_no_data() {
+        let if_names: HashMap<i64, String> = [
+            (10, "et-0/0/1".to_string()),
+            (20, "xe-0/0/0".to_string()),
+            (30, "et-0/0/9".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let module = vec![
+            // QSFP multilane: temp/voltage/lane count.
+            row(&JNX_DOM_MODULE_BASE, 8, &[10], int(45)),
+            row(&JNX_DOM_MODULE_BASE, 25, &[10], int(3300)),
+            row(&JNX_DOM_MODULE_BASE, 30, &[10], int(4)),
+            // Single-lane SFP.
+            row(&JNX_DOM_MODULE_BASE, 5, &[20], int(-550)),
+            row(&JNX_DOM_MODULE_BASE, 7, &[20], int(-320)),
+            row(&JNX_DOM_MODULE_BASE, 6, &[20], int(6000)),
+            row(&JNX_DOM_MODULE_BASE, 8, &[20], int(40)),
+            row(&JNX_DOM_MODULE_BASE, 25, &[20], int(3300)),
+            row(&JNX_DOM_MODULE_BASE, 30, &[20], int(1)),
+            // DAC: semua 0 = no-data.
+            row(&JNX_DOM_MODULE_BASE, 5, &[30], int(0)),
+            row(&JNX_DOM_MODULE_BASE, 7, &[30], int(0)),
+            row(&JNX_DOM_MODULE_BASE, 6, &[30], int(0)),
+            row(&JNX_DOM_MODULE_BASE, 8, &[30], int(0)),
+            row(&JNX_DOM_MODULE_BASE, 25, &[30], int(0)),
+            row(&JNX_DOM_MODULE_BASE, 30, &[30], int(0)),
+        ];
+        let mut lane = Vec::new();
+        for (lane_no, rx, tx) in [
+            (1, -443, -63),
+            (2, -400, -100),
+            (3, -380, -180),
+            (4, -331, -240),
+        ] {
+            lane.push(row(&JNX_DOM_LANE_BASE, 6, &[10, lane_no], int(rx)));
+            lane.push(row(&JNX_DOM_LANE_BASE, 8, &[10, lane_no], int(tx)));
+            lane.push(row(&JNX_DOM_LANE_BASE, 7, &[10, lane_no], int(5000)));
+        }
+        let specs = juniper_dom_specs("MX", &if_names, &module, &lane);
+        let titles: Vec<&str> = specs.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "MX - SFP DOM - et-0/0/1 Rx",
+                "MX - SFP DOM - et-0/0/1 Tx",
+                "MX - SFP Module Health - et-0/0/1",
+                "MX - SFP DOM - xe-0/0/0",
+                "MX - SFP Module Health - xe-0/0/0",
+            ]
+        );
+        let rx = &specs[0];
+        assert_eq!(rx.section, "Juniper — SFP DOM (Rx/Tx dBm)");
+        assert_eq!(rx.graph_template, "Interface - Optical DOM (dBm)");
+        assert_eq!(rx.series.len(), 4);
+        assert_eq!(rx.series[0].label, "Rx Power Lane 1 dBm");
+        assert_eq!(rx.series[0].multiplier, Some(0.01));
+        // Batas raw centi-dBm, bukan dBm tampil.
+        assert_eq!(rx.series[0].min, Some(-6000.0));
+        assert_eq!(rx.series[0].max, Some(1500.0));
+        assert!(rx.detail.contains("-4.43"), "{}", rx.detail);
+        let single = &specs[3];
+        assert_eq!(single.series.len(), 2);
+        assert_eq!(single.series[0].label, "Rx Power dBm");
+        assert_eq!(single.series[1].label, "Tx Power dBm");
+        assert!(single.detail.contains("-5.50 dBm"), "{}", single.detail);
+        // Health multilane: temp + 4 bias lane + voltage.
+        assert_eq!(specs[2].section, "SFP Module Health");
+        assert_eq!(specs[2].series.len(), 6);
+        let groups = group_specs(&specs);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].1.len(), 3);
+        assert_eq!(groups[1].1.len(), 2);
+    }
+
+    #[test]
+    fn juniper_health_components() {
+        let rows = vec![
+            row(
+                &JNX_OPERATING_BASE,
+                5,
+                &[1, 0, 0, 0],
+                text("Routing Engine 0"),
+            ),
+            row(&JNX_OPERATING_BASE, 7, &[1, 0, 0, 0], int(40)),
+            row(&JNX_OPERATING_BASE, 8, &[1, 0, 0, 0], int(12)),
+            row(&JNX_OPERATING_BASE, 11, &[1, 0, 0, 0], int(30)),
+            row(&JNX_OPERATING_BASE, 12, &[1, 0, 0, 0], int(55)),
+            row(&JNX_OPERATING_BASE, 5, &[2, 0, 0, 0], text("FPC 0")),
+            row(&JNX_OPERATING_BASE, 7, &[2, 0, 0, 0], int(45)),
+            row(&JNX_OPERATING_BASE, 8, &[2, 0, 0, 0], int(8)),
+            row(&JNX_OPERATING_BASE, 5, &[3, 0, 0, 0], text("PEM 0")),
+            row(&JNX_OPERATING_BASE, 7, &[3, 0, 0, 0], int(35)),
+            // Tanpa sensor: tidak ditawarkan.
+            row(&JNX_OPERATING_BASE, 5, &[4, 0, 0, 0], text("Fan Tray 0")),
+        ];
+        let specs = juniper_health_specs("MX", &rows);
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].title, "MX - Juniper Health - Routing Engine 0");
+        assert_eq!(specs[0].section, "Juniper — Health");
+        assert_eq!(specs[0].series.len(), 4);
+        assert_eq!(specs[1].series.len(), 2);
+        assert_eq!(specs[2].series.len(), 1);
+        assert!(
+            specs[0].detail.contains("CPU now 12%"),
+            "{}",
+            specs[0].detail
+        );
+    }
+
+    #[test]
+    fn mikrotik_dom_floor_no_data_and_non_ddm() {
+        let if_names: HashMap<i64, String> = HashMap::new();
+        let rows = vec![
+            row(&MT_OPTICAL_BASE, 2, &[1], text("sfp1")),
+            row(&MT_OPTICAL_BASE, 5, &[1], int(131000)),
+            row(&MT_OPTICAL_BASE, 6, &[1], int(45)),
+            row(&MT_OPTICAL_BASE, 7, &[1], int(3300)),
+            row(&MT_OPTICAL_BASE, 8, &[1], int(5)),
+            row(&MT_OPTICAL_BASE, 9, &[1], int(-2500)),
+            row(&MT_OPTICAL_BASE, 10, &[1], int(-3200)),
+            // Non-DDM: semua 0.
+            row(&MT_OPTICAL_BASE, 2, &[2], text("sfp2")),
+            row(&MT_OPTICAL_BASE, 9, &[2], int(0)),
+            row(&MT_OPTICAL_BASE, 10, &[2], int(0)),
+            // Link putus: RxLoss + lantai -40.000 sah.
+            row(&MT_OPTICAL_BASE, 2, &[7], text("sfp7")),
+            row(&MT_OPTICAL_BASE, 3, &[7], int(1)),
+            row(&MT_OPTICAL_BASE, 9, &[7], int(-1000)),
+            row(&MT_OPTICAL_BASE, 10, &[7], int(-40000)),
+            // Rx 0 = no-data, Tx valid.
+            row(&MT_OPTICAL_BASE, 2, &[14], text("sfp14")),
+            row(&MT_OPTICAL_BASE, 9, &[14], int(-867)),
+            row(&MT_OPTICAL_BASE, 10, &[14], int(0)),
+        ];
+        let specs = mikrotik_dom_specs("CRS", &if_names, &rows);
+        let titles: Vec<&str> = specs.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "CRS - SFP DOM - sfp1",
+                "CRS - SFP Module Health - sfp1",
+                "CRS - SFP DOM - sfp7",
+                "CRS - SFP DOM - sfp14",
+            ]
+        );
+        assert_eq!(specs[0].section, "MikroTik — SFP DOM (Rx/Tx dBm)");
+        assert_eq!(specs[0].series[0].min, Some(-60000.0));
+        assert_eq!(specs[0].series[0].max, Some(15000.0));
+        assert!(specs[0].detail.contains("1310 nm"), "{}", specs[0].detail);
+        assert!(specs[2].detail.contains("RxLoss"), "{}", specs[2].detail);
+        assert!(
+            specs[2].detail.contains("-40.000 dBm"),
+            "{}",
+            specs[2].detail
+        );
+        assert_eq!(specs[3].series.len(), 1);
+        assert_eq!(specs[3].series[0].label, "Tx Power dBm");
+    }
+
+    #[test]
+    fn zte_dom_string_values_sentinel_and_empty() {
+        let suffix = |port: &str| -> Vec<u32> {
+            let mut s = vec![port.len() as u32];
+            s.extend(port.bytes().map(u32::from));
+            s
+        };
+        let p1 = suffix("xgei-1/1/0/1");
+        let p2 = suffix("xxvgei-1/1/0/16");
+        let p3 = suffix("cgei-1/1/0/35");
+        let rows = vec![
+            row(&ZTE_OPTICAL_BASE, 2, &p1, text("xgei-1/1/0/1")),
+            row(&ZTE_OPTICAL_BASE, 3, &p1, int(1)),
+            row(&ZTE_OPTICAL_BASE, 16, &p1, int(1310)),
+            row(&ZTE_OPTICAL_BASE, 18, &p1, text("-10.056")),
+            row(&ZTE_OPTICAL_BASE, 20, &p1, text("-2.500")),
+            row(&ZTE_OPTICAL_BASE, 22, &p1, text("5.100")),
+            row(&ZTE_OPTICAL_BASE, 24, &p1, text("42.0")),
+            row(&ZTE_OPTICAL_BASE, 29, &p1, text("SFP-10G-LR")),
+            row(&ZTE_OPTICAL_BASE, 57, &p1, int(330)),
+            // N/A + sentinel: tidak ada spec sama sekali.
+            row(&ZTE_OPTICAL_BASE, 3, &p2, int(1)),
+            row(&ZTE_OPTICAL_BASE, 18, &p2, text("N/A")),
+            row(&ZTE_OPTICAL_BASE, 20, &p2, text("-9999")),
+            row(&ZTE_OPTICAL_BASE, 22, &p2, text("")),
+            row(&ZTE_OPTICAL_BASE, 24, &p2, text("N/A")),
+            // QSFP28 Rx/Tx kosong: health saja.
+            row(&ZTE_OPTICAL_BASE, 3, &p3, int(1)),
+            row(&ZTE_OPTICAL_BASE, 18, &p3, text("")),
+            row(&ZTE_OPTICAL_BASE, 20, &p3, text("")),
+            row(&ZTE_OPTICAL_BASE, 24, &p3, text("40.0")),
+            row(&ZTE_OPTICAL_BASE, 57, &p3, int(330)),
+        ];
+        let specs = zte_dom_specs("ZTE", &rows);
+        let titles: Vec<&str> = specs.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "ZTE - SFP DOM - xgei-1/1/0/1",
+                "ZTE - SFP Module Health - xgei-1/1/0/1",
+                "ZTE - SFP Module Health - cgei-1/1/0/35",
+            ]
+        );
+        let dom = &specs[0];
+        assert_eq!(dom.section, "ZTE — SFP DOM (Rx/Tx dBm)");
+        assert_eq!(dom.series[0].multiplier, None);
+        assert_eq!(dom.series[0].min, Some(-60.0));
+        assert_eq!(dom.series[0].max, Some(15.0));
+        assert!(dom.detail.contains("1310 nm"), "{}", dom.detail);
+        assert!(dom.detail.contains("SFP-10G-LR"), "{}", dom.detail);
+        assert!(dom.detail.contains("-10.056 dBm"), "{}", dom.detail);
+        assert_eq!(specs[1].graph_template, "ZTE - Health");
+    }
+
+    #[test]
+    fn juniper_bgp_prefix_specs_and_down_note() {
+        assert_eq!(bgp_state_label(6.0), "established");
+        assert_eq!(bgp_state_label(3.0), "active");
+        assert_eq!(bgp_state_label(2.0), "connect");
+        assert_eq!(bgp_state_label(99.0), "state 99");
+        // Index peer: instance, localType+addr, remoteType+addr.
+        let peer = |remote: [u32; 4]| -> Vec<u32> {
+            let mut s = vec![1, 1, 198, 51, 100, 2, 1];
+            s.extend_from_slice(&remote);
+            s
+        };
+        let p1 = peer([192, 0, 2, 1]);
+        let p2 = peer([192, 0, 2, 2]);
+        let mut p3 = vec![1, 1, 198, 51, 100, 2, 2];
+        p3.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let peers = vec![
+            row(&JNX_BGP_PEER_BASE, 2, &p1, int(6)),
+            row(&JNX_BGP_PEER_BASE, 9, &p1, int(64512)),
+            row(&JNX_BGP_PEER_BASE, 13, &p1, int(64513)),
+            row(&JNX_BGP_PEER_BASE, 14, &p1, int(7)),
+            row(&JNX_BGP_PEER_BASE, 2, &p2, int(3)),
+            row(&JNX_BGP_PEER_BASE, 13, &p2, int(64514)),
+            row(&JNX_BGP_PEER_BASE, 14, &p2, int(8)),
+            row(&JNX_BGP_PEER_BASE, 2, &p3, int(6)),
+            row(&JNX_BGP_PEER_BASE, 13, &p3, int(64515)),
+            row(&JNX_BGP_PEER_BASE, 14, &p3, int(9)),
+        ];
+        let prefixes = vec![
+            row(&JNX_BGP_PREFIX_BASE, 7, &[7, 1, 1], int(12345)),
+            row(&JNX_BGP_PREFIX_BASE, 10, &[7, 1, 1], int(10)),
+            row(&JNX_BGP_PREFIX_BASE, 7, &[7, 2, 1], int(100)),
+            row(&JNX_BGP_PREFIX_BASE, 10, &[7, 2, 1], int(5)),
+            row(&JNX_BGP_PREFIX_BASE, 7, &[9, 2, 1], int(200)),
+            row(&JNX_BGP_PREFIX_BASE, 10, &[9, 2, 1], int(5)),
+        ];
+        let (specs, notes) = juniper_bgp_specs("MX", &peers, &prefixes);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].title, "MX - BGP Prefixes - 192.0.2.1");
+        assert_eq!(specs[0].section, "Juniper — BGP Peers");
+        assert_eq!(specs[0].series.len(), 4);
+        assert_eq!(specs[0].series[0].label, "Received IPv4 Unicast");
+        assert!(specs[0].detail.contains("AS64513"), "{}", specs[0].detail);
+        assert!(
+            specs[0].detail.contains("received 12345"),
+            "{}",
+            specs[0].detail
+        );
+        assert_eq!(specs[1].title, "MX - BGP Prefixes - 2001:db8::1");
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].contains("3 peer(s), 2 established"),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[0].contains("192.0.2.2 (AS64514, active)"),
+            "{}",
+            notes[0]
+        );
+
+        let routes = route_count_spec("MX", Some(1_117_304.0)).unwrap();
+        assert_eq!(routes.title, "MX - Routing - Total Routes");
+        assert_eq!(routes.section, "Juniper — Routing");
+        assert!(routes.detail.contains("1117304"), "{}", routes.detail);
+        assert!(route_count_spec("MX", None).is_none());
+        assert!(route_count_spec("MX", Some(-1.0)).is_none());
+    }
+
+    #[test]
+    fn discovery_specs_old_json_without_min_max() {
+        // Cache discovery sebelum SeriesSpec.min/max ada.
+        let old = serde_json::json!([{
+            "key": "iface:4",
+            "section": "Interfaces",
+            "title": "MX - Traffic - et-0/0/1",
+            "detail": "ifIndex 4",
+            "graph_template": "Interface - Traffic (bits/sec)",
+            "series": [{
+                "name": "traffic_in",
+                "ds_type": "counter",
+                "oid": ".1.3.6.1.2.1.31.1.1.1.6.4",
+                "multiplier": 8.0,
+                "label": "Inbound"
+            }]
+        }]);
+        let back: Vec<GraphSpec> = serde_json::from_value(old).unwrap();
+        assert_eq!(back[0].series[0].min, None);
+        assert_eq!(back[0].series[0].max, None);
+        // Spec baru dengan batas ikut ter-serialisasi.
+        let specs = vec![spec(
+            "jnx_dom:20".into(),
+            "Juniper — SFP DOM (Rx/Tx dBm)",
+            "MX - SFP DOM - xe-0/0/0".into(),
+            "d".into(),
+            "Interface - Optical DOM (dBm)",
+            vec![super::dom_series(
+                "rx_power",
+                ".1.3.6.1.4.1.2636.3.60.1.1.1.1.5.20".into(),
+                Some(0.01),
+                "Rx Power dBm",
+            )],
+        )];
+        let json = serde_json::to_value(&specs).unwrap();
+        assert_eq!(json[0]["series"][0]["min"], serde_json::json!(-6000.0));
+        let back: Vec<GraphSpec> = serde_json::from_value(json).unwrap();
+        assert_eq!(back[0].series[0].max, Some(1500.0));
+    }
+
     /// Regresi: DS lokal yang id-nya sama dengan legacy_id DS impor
     /// tidak boleh menimpa poller item impor; graph baru wajib punya
     /// poller item sendiri (legacy negatif).
@@ -4306,6 +5754,8 @@ mod tests {
                 multiplier: Some(8.0),
                 label: "Inbound".into(),
                 color: None,
+                min: None,
+                max: None,
             }],
             default_checked: true,
         };

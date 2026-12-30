@@ -140,8 +140,12 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0024_graph_swap_in_out.sql"),
     ),
     (
-        "0025_cegatan_dns",
-        include_str!("../migrations/0025_cegatan_dns.sql"),
+        "0025_juniper_zte_sfp_templates",
+        include_str!("../migrations/0025_juniper_zte_sfp_templates.sql"),
+    ),
+    (
+        "0026_cegatan_dns",
+        include_str!("../migrations/0026_cegatan_dns.sql"),
     ),
 ];
 
@@ -151,7 +155,10 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 25);
+        assert_eq!(MIGRATIONS.len(), 26);
+        assert!(MIGRATIONS[24].1.contains("Juniper Junos"));
+        assert!(MIGRATIONS[24].1.contains("ZTE ZXROS"));
+        assert!(MIGRATIONS[25].1.contains("Cegatan DNS"));
         assert!(MIGRATIONS[0].1.contains("CREATE TABLE devices"));
         assert!(MIGRATIONS[1].1.contains("create_hypertable"));
         assert!(MIGRATIONS[2].1.contains("CREATE TABLE plugins"));
