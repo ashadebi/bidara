@@ -3695,8 +3695,12 @@ pub async fn test_cegatan(
 // FDB per VLAN, PVID per port, dot1dStp port state/transitions.
 // POWER-ETHERNET-MIB + LAG MIB tidak dijawab model ini; PoE/bonding
 // hanya ditawarkan bila tabel/interface-nya benar-benar ada.
-// DS-P7001-04 DeltaStream: IF-MIB + FDB 666 MAC + health privat
-// 11863.6.4 (CPU/mem/temp); tabel ONU/PON DOM tidak diekspos SNMP.
+// DS-P7001-04 DeltaStream: IF-MIB + FDB + health privat 11863.6.4
+// (CPU/mem/temp). MIB resmi vendor (TPLINK-OLT-MIB 11863.6.100 +
+// TPLINK-DDMSTATUS-MIB 11863.6.96, diuji ke device 2026-12-30):
+// tpOltPortInfoTable online ONU per PON, onuInfoTable per-ONU
+// (status/description/Rx/Tx/OLT-Rx string dBm), ddmStatusTable
+// DOM per port. Subtree "easy" 11863.6.107 tidak dijawab firmware.
 
 fn stp_state_label(v: f64) -> &'static str {
     match v as i64 {
@@ -3926,12 +3930,28 @@ fn mikrotik_switch_specs(
     specs
 }
 
+struct TpLinkOltRows<'a> {
+    health_rows: &'a WalkRows,
+    fdb_rows: &'a WalkRows,
+    /// tpOltPortInfoTable 11863.6.100.1.1.2.1.<col>.0.<port>
+    port_info_rows: &'a WalkRows,
+    /// ddmStatusTable 11863.6.96.1.7.1.1.<col>.<ifIndex>
+    ddm_rows: &'a WalkRows,
+    /// onuInfoTable online 11863.6.100.1.7.2.1.11.0.<port>.<onu>
+    onu_online_rows: &'a WalkRows,
+    /// onuInfoTable description col 5 (nama pelanggan di device)
+    onu_desc_rows: &'a WalkRows,
+    /// onuInfoTable Rx col 26 (string dBm, kosong bila offline)
+    onu_rx_rows: &'a WalkRows,
+}
+
 fn tplink_olt_specs(
     desc: &str,
     if_names: &HashMap<i64, String>,
-    health_rows: &WalkRows,
-    fdb_rows: &WalkRows,
+    rows: &TpLinkOltRows,
 ) -> Vec<GraphSpec> {
+    let health_rows = rows.health_rows;
+    let fdb_rows = rows.fdb_rows;
     let mut specs = Vec::new();
     let health: HashMap<String, f64> = health_rows
         .iter()
@@ -4005,7 +4025,7 @@ fn tplink_olt_specs(
             "OLT — Health / PON / ONU",
             format!("{desc} - OLT Learned MAC Count"),
             format!(
-                "dot1dTpFdb learned MACs now {} (ONU count itself is not exposed over SNMP on this firmware)",
+                "dot1dTpFdb learned MACs now {}",
                 fdb_rows.len()
             ),
             "TP-Link OLT - Health",
@@ -4029,7 +4049,7 @@ fn tplink_olt_specs(
                 format!("olt_pon:{idx}"),
                 "OLT — Health / PON / ONU",
                 format!("{desc} - PON {name} - Traffic/Status"),
-                format!("GPON port ifIndex {idx}: traffic + oper status (per-ONU/DOM not exposed over SNMP)"),
+                format!("GPON port ifIndex {idx}: traffic + oper status"),
                 "TP-Link OLT - PON",
                 vec![
                     ss(
@@ -4058,6 +4078,183 @@ fn tplink_olt_specs(
             "",
             *idx,
         ));
+    }
+
+    // --- MIB vendor: ONU per PON + DOM GPON + per-ONU optik ---
+    // tpOltPortInfoTable: col 3 nama port, col 5 online ONU count.
+    let mut pon_ports: Vec<(u32, String, f64)> = Vec::new();
+    for (oid, v) in rows.port_info_rows {
+        // ...100.1.1.2.1.<col>.0.<port>
+        if oid.len() == 16 && oid[13] == 5 {
+            let port = oid[15];
+            let name = rows
+                .port_info_rows
+                .iter()
+                .find(|(o, _)| o.len() == 16 && o[13] == 3 && o[15] == port)
+                .and_then(|(_, nv)| match nv {
+                    SnmpValue::OctetString(t) => Some(t.trim().to_string()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| format!("GPON 1/0/{port}"));
+            if let Some(online) = v.as_f64() {
+                pon_ports.push((port, name, online));
+            }
+        }
+    }
+    pon_ports.sort_by_key(|(p, _, _)| *p);
+    for (port, name, online) in &pon_ports {
+        specs.push(spec(
+            format!("olt_onu_count:{port}"),
+            "OLT — Health / PON / ONU",
+            format!("{desc} - PON {name} - ONU Count"),
+            format!(
+                "TPLINK-OLT-MIB tpOltPortInfoTable: {online:.0} ONU online now; registered = onuInfoTable rows on this PON"
+            ),
+            "TP-Link OLT - ONU",
+            vec![
+                ss(
+                    "onu_online",
+                    "gauge",
+                    format!(".1.3.6.1.4.1.11863.6.100.1.1.2.1.5.0.{port}"),
+                    None,
+                    "ONU Online",
+                ),
+                ss(
+                    "onu_registered",
+                    "gauge",
+                    format!("walkcount:.1.3.6.1.4.1.11863.6.100.1.7.2.1.11.0.{port}"),
+                    None,
+                    "ONU Registered",
+                ),
+            ],
+        ));
+    }
+    // ddmStatusTable per ifIndex: 1 nama, 2 suhu, 3 tegangan,
+    // 4 bias, 5 Tx dBm, 6 Rx dBm (string; N/A = tidak ditawarkan).
+    let mut ddm: HashMap<i64, HashMap<u32, String>> = HashMap::new();
+    for (oid, v) in rows.ddm_rows {
+        if oid.len() == 15 {
+            if let SnmpValue::OctetString(t) = v {
+                ddm.entry(oid[14] as i64)
+                    .or_default()
+                    .insert(oid[13], t.trim().to_string());
+            }
+        }
+    }
+    let mut ddm_idxs: Vec<i64> = ddm.keys().copied().collect();
+    ddm_idxs.sort_unstable();
+    for idx in ddm_idxs {
+        let cols = &ddm[&idx];
+        let name = cols
+            .get(&1)
+            .cloned()
+            .filter(|n| !n.is_empty())
+            .or_else(|| if_names.get(&idx).cloned())
+            .unwrap_or_else(|| format!("ifIndex {idx}"));
+        let numeric = |col: u32| {
+            cols.get(&col)
+                .and_then(|t| t.parse::<f64>().ok())
+        };
+        let base = ".1.3.6.1.4.1.11863.6.96.1.7.1.1";
+        if numeric(6).is_some() || numeric(5).is_some() {
+            let mut series = Vec::new();
+            if numeric(6).is_some() {
+                series.push(dom_series("rx_dbm", format!("{base}.6.{idx}"), None, "Rx dBm"));
+            }
+            if numeric(5).is_some() {
+                series.push(dom_series("tx_dbm", format!("{base}.5.{idx}"), None, "Tx dBm"));
+            }
+            specs.push(with_port(
+                spec(
+                    format!("olt_dom:{idx}"),
+                    "OLT — Health / PON / ONU",
+                    format!("{desc} - PON {name} - SFP DOM"),
+                    "TPLINK-DDMSTATUS-MIB ddmStatusTable Rx/Tx dBm".into(),
+                    "TP-Link OLT - Optical",
+                    series,
+                ),
+                "",
+                idx,
+            ));
+        }
+        if numeric(2).is_some() || numeric(3).is_some() || numeric(4).is_some() {
+            let mut series = Vec::new();
+            if numeric(2).is_some() {
+                series.push(ss("temperature", "gauge", format!("{base}.2.{idx}"), None, "Temperature C"));
+            }
+            if numeric(3).is_some() {
+                series.push(ss("voltage", "gauge", format!("{base}.3.{idx}"), None, "Voltage V"));
+            }
+            if numeric(4).is_some() {
+                series.push(ss("bias", "gauge", format!("{base}.4.{idx}"), None, "Bias mA"));
+            }
+            specs.push(with_port(
+                spec(
+                    format!("olt_dom_health:{idx}"),
+                    "OLT — Health / PON / ONU",
+                    format!("{desc} - PON {name} - Module Health"),
+                    "TPLINK-DDMSTATUS-MIB module temperature/voltage/bias".into(),
+                    "TP-Link OLT - Optical",
+                    series,
+                ),
+                "",
+                idx,
+            ));
+        }
+    }
+    // Per-ONU optik: hanya ONU online yang Rx-nya dijawab, batas
+    // 512 spec, tidak tercentang default (poller item hanya bila
+    // user memilih). Description ONU = baris kecil bawah judul.
+    let onu_desc: HashMap<(u32, u32), String> = rows
+        .onu_desc_rows
+        .iter()
+        .filter(|(oid, _)| oid.len() == 17)
+        .filter_map(|(oid, v)| match v {
+            SnmpValue::OctetString(t) if !t.trim().is_empty() => {
+                Some(((oid[15], oid[16]), t.trim().to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    let onu_rx: HashMap<(u32, u32), f64> = rows
+        .onu_rx_rows
+        .iter()
+        .filter(|(oid, _)| oid.len() == 17)
+        .filter_map(|(oid, v)| v.as_f64().map(|n| ((oid[15], oid[16]), n)))
+        .collect();
+    let mut onus: Vec<(u32, u32)> = rows
+        .onu_online_rows
+        .iter()
+        .filter(|(oid, v)| oid.len() == 17 && v.as_f64() == Some(1.0))
+        .map(|(oid, _)| (oid[15], oid[16]))
+        .filter(|k| onu_rx.contains_key(k))
+        .collect();
+    onus.sort_unstable();
+    onus.dedup();
+    for (port, onu) in onus.iter().take(512) {
+        let base = ".1.3.6.1.4.1.11863.6.100.1.7.2.1";
+        let mut sp = spec(
+            format!("olt_onu_optical:{port}:{onu}"),
+            "OLT — ONU Optical (per ONU)",
+            format!("{desc} - ONU GPON 1/0/{port} #{onu} - Optical"),
+            format!(
+                "TPLINK-OLT-MIB onuInfoTable: ONU Rx now {:.2} dBm; Tx + OLT-side Rx + temperature",
+                onu_rx[&(*port, *onu)]
+            ),
+            "TP-Link OLT - ONU",
+            vec![
+                dom_series("onu_rx_dbm", format!("{base}.26.0.{port}.{onu}"), None, "ONU Rx dBm"),
+                dom_series("onu_tx_dbm", format!("{base}.27.0.{port}.{onu}"), None, "ONU Tx dBm"),
+                dom_series("olt_rx_dbm", format!("{base}.28.0.{port}.{onu}"), None, "OLT Rx dBm"),
+                ss("temperature", "gauge", format!("{base}.31.0.{port}.{onu}"), None, "Temperature C"),
+            ],
+        );
+        sp.default_checked = false;
+        sp.port_description = onu_desc
+            .get(&(*port, *onu))
+            .cloned()
+            .unwrap_or_default();
+        specs.push(sp);
     }
     specs
 }
@@ -5146,13 +5343,47 @@ async fn discover(
                 .walk(&[1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 1])
                 .await
                 .unwrap_or_default();
-            specs.extend(tplink_olt_specs(&desc, &if_names, &health_rows, &fdb_rows));
+            // MIB resmi vendor: port info + DDM + tabel ONU.
+            let port_info_rows = target
+                .walk(&[1, 3, 6, 1, 4, 1, 11863, 6, 100, 1, 1, 2])
+                .await
+                .unwrap_or_default();
+            let ddm_rows = target
+                .walk(&[1, 3, 6, 1, 4, 1, 11863, 6, 96, 1, 7, 1, 1])
+                .await
+                .unwrap_or_default();
+            let onu_online_rows = target
+                .walk(&[1, 3, 6, 1, 4, 1, 11863, 6, 100, 1, 7, 2, 1, 11])
+                .await
+                .unwrap_or_default();
+            let onu_desc_rows = target
+                .walk(&[1, 3, 6, 1, 4, 1, 11863, 6, 100, 1, 7, 2, 1, 5])
+                .await
+                .unwrap_or_default();
+            let onu_rx_rows = target
+                .walk(&[1, 3, 6, 1, 4, 1, 11863, 6, 100, 1, 7, 2, 1, 26])
+                .await
+                .unwrap_or_default();
+            specs.extend(tplink_olt_specs(
+                &desc,
+                &if_names,
+                &TpLinkOltRows {
+                    health_rows: &health_rows,
+                    fdb_rows: &fdb_rows,
+                    port_info_rows: &port_info_rows,
+                    ddm_rows: &ddm_rows,
+                    onu_online_rows: &onu_online_rows,
+                    onu_desc_rows: &onu_desc_rows,
+                    onu_rx_rows: &onu_rx_rows,
+                },
+            ));
             notes.push(
                 "TP-Link OLT template (verified on DeltaStream DS-P7001-04, \
-                 firmware 1.1.0): interface/PON traffic, CPU/memory/temperature \
-                 and learned MAC count are discovered by sysObjectID. Per-ONU \
-                 status/count and PON optical DOM are not exposed over SNMP \
-                 on this firmware, so they are not offered."
+                 firmware 1.1.0, vendor MIB TPLINK-OLT-MIB + \
+                 TPLINK-DDMSTATUS-MIB): PON traffic, CPU/memory/temperature, \
+                 learned MAC count, ONU online/registered per PON, GPON \
+                 optical DOM and per-ONU optical (online ONUs, unchecked by \
+                 default) are discovered by sysObjectID."
                     .into(),
             );
         }
@@ -5373,7 +5604,7 @@ impl DiscoveryCache {
 /// Nexus SFP DOM/health + QFX health) supaya cache
 /// lama terinvalidasi dan Create Graphs menawarkan item baru tanpa
 /// user harus Refresh manual.
-const DISCOVERY_VERSION: &str = "4";
+const DISCOVERY_VERSION: &str = "5";
 
 fn fingerprint_from_parts(parts: &[String]) -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -6458,7 +6689,7 @@ mod tests {
         format_uptime, group_specs, juniper_bgp_specs, juniper_dom_specs, juniper_health_specs,
         mikrotik_dom_specs, mikrotik_switch_specs, probe_alert_html, route_count_spec,
         snmp_value_display, spec, ss, tplink_olt_specs, validate_query_oid, vendor_from_sys_oid,
-        zte_dom_specs, CiscoRows, DeviceRow, DiscoveryCache, GraphSpec, SeriesSpec, SwitchRows,
+        zte_dom_specs, CiscoRows, TpLinkOltRows, DeviceRow, DiscoveryCache, GraphSpec, SeriesSpec, SwitchRows,
         Vendor, CISCO_CPU_BASE, CISCO_FAN_SPEED_BASE, CISCO_FAN_TRAY_BASE, CISCO_MEMPOOL_BASE,
         CISCO_POWER_BASE, CISCO_PSU_STATUS_BASE, CISCO_SENSOR_BASE, DISCOVERY_VERSION,
         JNX_BGP_PEER_BASE, JNX_BGP_PREFIX_BASE, JNX_DOM_LANE_BASE, JNX_DOM_MODULE_BASE,
@@ -6830,12 +7061,43 @@ mod tests {
         ];
         let olt_names: HashMap<i64, String> =
             [(114689, "gpon 1/0/1".to_string())].into_iter().collect();
-        let olt = tplink_olt_specs("OLT", &olt_names, &health, &fdb);
+        let port_info = vec![
+            (vec![1,3,6,1,4,1,11863,6,100,1,1,2,1,3,0,1], SnmpValue::OctetString("GPON 1/0/1".into())),
+            (vec![1,3,6,1,4,1,11863,6,100,1,1,2,1,5,0,1], SnmpValue::Integer(62)),
+        ];
+        let ddm = vec![
+            (vec![1,3,6,1,4,1,11863,6,96,1,7,1,1,1,114689], SnmpValue::OctetString("GPON 1/0/1".into())),
+            (vec![1,3,6,1,4,1,11863,6,96,1,7,1,1,5,114689], SnmpValue::OctetString("7.16".into())),
+            (vec![1,3,6,1,4,1,11863,6,96,1,7,1,1,6,114689], SnmpValue::OctetString("-32.22".into())),
+            (vec![1,3,6,1,4,1,11863,6,96,1,7,1,1,6,49153], SnmpValue::OctetString("N/A".into())),
+        ];
+        let onu_online = vec![
+            (vec![1,3,6,1,4,1,11863,6,100,1,7,2,1,11,0,1,0], SnmpValue::Integer(1)),
+            (vec![1,3,6,1,4,1,11863,6,100,1,7,2,1,11,0,1,1], SnmpValue::Integer(0)),
+        ];
+        let onu_desc = vec![
+            (vec![1,3,6,1,4,1,11863,6,100,1,7,2,1,5,0,1,0], SnmpValue::OctetString("CLIENT-EXAMPLE".into())),
+        ];
+        let onu_rx = vec![
+            (vec![1,3,6,1,4,1,11863,6,100,1,7,2,1,26,0,1,0], SnmpValue::OctetString("-22.36".into())),
+        ];
+        let olt = tplink_olt_specs("OLT", &olt_names, &TpLinkOltRows {
+            health_rows: &health, fdb_rows: &fdb, port_info_rows: &port_info,
+            ddm_rows: &ddm, onu_online_rows: &onu_online,
+            onu_desc_rows: &onu_desc, onu_rx_rows: &onu_rx,
+        });
         let titles: Vec<&str> = olt.iter().map(|s| s.title.as_str()).collect();
         assert!(titles.contains(&"OLT - OLT CPU Utilization"));
         assert!(titles.contains(&"OLT - OLT Temperature"));
         assert!(titles.contains(&"OLT - PON gpon 1/0/1 - Traffic/Status"));
         assert!(!titles.iter().any(|t| t.contains("Memory")));
+        assert!(titles.contains(&"OLT - PON GPON 1/0/1 - ONU Count"));
+        assert!(titles.contains(&"OLT - PON GPON 1/0/1 - SFP DOM"));
+        assert!(titles.contains(&"OLT - ONU GPON 1/0/1 #0 - Optical"));
+        assert!(!titles.iter().any(|t| t.contains("#1 - Optical")));
+        let onu_spec = olt.iter().find(|s| s.key == "olt_onu_optical:1:0").unwrap();
+        assert!(!onu_spec.default_checked);
+        assert_eq!(onu_spec.port_description, "CLIENT-EXAMPLE");
     }
 
     #[test]
