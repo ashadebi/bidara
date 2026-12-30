@@ -1627,6 +1627,7 @@ enum Vendor {
     Juniper,
     Zte,
     Mikrotik,
+    Cisco,
     Other,
 }
 
@@ -1637,6 +1638,7 @@ fn vendor_from_sys_oid(oid: &[u32]) -> Vendor {
             2636 => Vendor::Juniper,
             3902 => Vendor::Zte,
             14988 => Vendor::Mikrotik,
+            9 => Vendor::Cisco,
             _ => Vendor::Other,
         };
     }
@@ -1719,6 +1721,20 @@ const ZTE_OPTICAL_OID: &str = ".1.3.6.1.4.1.3902.3.103.11.1.1";
 const JNX_BGP_PEER_BASE: [u32; 14] = [1, 3, 6, 1, 4, 1, 2636, 5, 1, 1, 2, 1, 1, 1];
 const JNX_BGP_PREFIX_BASE: [u32; 14] = [1, 3, 6, 1, 4, 1, 2636, 5, 1, 1, 2, 6, 2, 1];
 const JNX_BGP_PREFIX_OID: &str = ".1.3.6.1.4.1.2636.5.1.1.2.6.2.1";
+const CISCO_SENSOR_BASE: [u32; 13] = [1, 3, 6, 1, 4, 1, 9, 9, 91, 1, 1, 1, 1];
+const CISCO_SENSOR_OID: &str = ".1.3.6.1.4.1.9.9.91.1.1.1.1";
+const CISCO_CPU_BASE: [u32; 13] = [1, 3, 6, 1, 4, 1, 9, 9, 109, 1, 1, 1, 1];
+const CISCO_CPU_OID: &str = ".1.3.6.1.4.1.9.9.109.1.1.1.1";
+const CISCO_MEMPOOL_BASE: [u32; 13] = [1, 3, 6, 1, 4, 1, 9, 9, 221, 1, 1, 1, 1];
+const CISCO_MEMPOOL_OID: &str = ".1.3.6.1.4.1.9.9.221.1.1.1.1";
+const CISCO_FAN_SPEED_BASE: [u32; 13] = [1, 3, 6, 1, 4, 1, 9, 9, 117, 1, 4, 2, 1];
+const CISCO_FAN_SPEED_OID: &str = ".1.3.6.1.4.1.9.9.117.1.4.2.1";
+const CISCO_POWER_BASE: [u32; 13] = [1, 3, 6, 1, 4, 1, 9, 9, 117, 1, 1, 1, 1];
+const CISCO_POWER_OID: &str = ".1.3.6.1.4.1.9.9.117.1.1.1.1";
+const CISCO_PSU_STATUS_BASE: [u32; 13] = [1, 3, 6, 1, 4, 1, 9, 9, 117, 1, 1, 2, 1];
+const CISCO_PSU_STATUS_OID: &str = ".1.3.6.1.4.1.9.9.117.1.1.2.1";
+const CISCO_FAN_TRAY_BASE: [u32; 13] = [1, 3, 6, 1, 4, 1, 9, 9, 117, 1, 4, 1, 1];
+const CISCO_FAN_TRAY_OID: &str = ".1.3.6.1.4.1.9.9.117.1.4.1.1";
 
 /// Juniper SFP DOM (jnxDomCurrentTable + lane table). Rx/Tx
 /// centi-dBm (x0.01), bias 0.001 mA, voltage mV (x0.001), temp °C.
@@ -1817,20 +1833,14 @@ fn juniper_dom_specs(
                 .map(|v| (v, oid_join(JNX_DOM_MODULE_OID, 5, &suffix)))
                 .or_else(|| {
                     rx_lanes.first().map(|(lane_no, v)| {
-                        (
-                            *v,
-                            oid_join(JNX_DOM_LANE_OID, 6, &[idx as u32, *lane_no]),
-                        )
+                        (*v, oid_join(JNX_DOM_LANE_OID, 6, &[idx as u32, *lane_no]))
                     })
                 });
             let tx_src = module_tx
                 .map(|v| (v, oid_join(JNX_DOM_MODULE_OID, 7, &suffix)))
                 .or_else(|| {
                     tx_lanes.first().map(|(lane_no, v)| {
-                        (
-                            *v,
-                            oid_join(JNX_DOM_LANE_OID, 8, &[idx as u32, *lane_no]),
-                        )
+                        (*v, oid_join(JNX_DOM_LANE_OID, 8, &[idx as u32, *lane_no]))
                     })
                 });
             let rx = rx_src.as_ref().map(|(v, _)| *v);
@@ -1962,7 +1972,15 @@ fn juniper_health_specs(desc: &str, rows: &WalkRows) -> Vec<GraphSpec> {
         } else {
             None
         };
-        if temp.is_none() && cpu.is_none() && buffer.is_none() && heap.is_none() {
+        // Komponen tanpa sensor nyata (PSU/fan/PIC di QFX5200
+        // menjawab temp/cpu/buffer/heap semua 0) tidak ditawarkan:
+        // graph CPU 0% permanen bukan data health.
+        let any_real = temp.is_some()
+            || cpu.is_some_and(|v| v != 0.0)
+            || buffer.is_some_and(|v| v != 0.0)
+            || heap.is_some_and(|v| v != 0.0)
+            || (is_re && (cpu.is_some() || buffer.is_some() || heap.is_some()));
+        if !any_real {
             continue;
         }
         let mut series = Vec::new();
@@ -2277,6 +2295,673 @@ fn zte_dom_specs(desc: &str, rows: &WalkRows) -> Vec<GraphSpec> {
                 format!("{port}, module temperature/bias/voltage (voltage assumed V/100)"),
                 "ZTE - Health",
                 health,
+            ));
+        }
+    }
+    specs
+}
+
+/// Baris walk Cisco Nexus yang dibutuhkan builder (dipisah supaya
+/// builder murni dan ter-test fixture generik).
+struct CiscoRows<'a> {
+    sensors: &'a WalkRows,
+    cpu: &'a WalkRows,
+    mempool: &'a WalkRows,
+    fan_speed: &'a WalkRows,
+    psu_status: &'a WalkRows,
+    fan_tray: &'a WalkRows,
+    power: &'a WalkRows,
+}
+
+#[derive(Clone)]
+struct CiscoSensor {
+    index: u32,
+    typ: i64,
+    scale: i64,
+    precision: i64,
+    value: f64,
+    name: Option<String>,
+}
+
+impl CiscoSensor {
+    /// Pengali raw -> satuan tampil. entPhySensorScale: 7=micro,
+    /// 8=milli, 9=units, 10=kilo (dst), precision = desimal ekstra.
+    /// extra_exp untuk konversi satuan tampil (bias A -> mA = +3).
+    fn multiplier(&self, extra_exp: i32) -> f64 {
+        let exp = match self.scale {
+            1 => -24,
+            2 => -21,
+            3 => -18,
+            4 => -15,
+            5 => -12,
+            6 => -9,
+            7 => -6,
+            8 => -3,
+            9 => 0,
+            10 => 3,
+            11 => 6,
+            12 => 9,
+            13 => 12,
+            14 => 15,
+            15 => 18,
+            16 => 21,
+            17 => 24,
+            _ => 0,
+        };
+        10f64.powi(exp - self.precision as i32 + extra_exp)
+    }
+    fn display(&self, extra_exp: i32) -> f64 {
+        self.value * self.multiplier(extra_exp)
+    }
+    fn oid(&self) -> String {
+        oid_join(CISCO_SENSOR_OID, 4, &[self.index])
+    }
+}
+
+/// (label port, key stabil, lane terurut, nama dari ENTITY-MIB?)
+type CiscoPortGroup = (String, String, Vec<(u32, CiscoLane)>, bool);
+
+/// Satu lane optik Cisco: sensor Rx/Tx + health modulnya.
+#[derive(Default, Clone)]
+struct CiscoLane {
+    rx: Option<CiscoSensor>,
+    tx: Option<CiscoSensor>,
+    temperature: Option<CiscoSensor>,
+    bias: Option<CiscoSensor>,
+    voltage: Option<CiscoSensor>,
+}
+
+/// Cisco Nexus (NX-OS) template, terverifikasi walk nyata
+/// N3K-C3232C NX-OS 9.3(9) 2026-12-30: CISCO-ENTITY-SENSOR-MIB
+/// (dBm milli, voltage milli-V, bias micro-A, suhu milli-°C /
+/// units °C), CISCO-PROCESS-MIB CPU, CISCO-ENHANCED-MEMPOOL-MIB
+/// HC used/free, CISCO-ENTITY-FRU-CONTROL-MIB fan speed + FRU
+/// status + total drawn current/voltage. Sensor transceiver
+/// bernama "Ethernet1/3 Lane 1 Transceiver Receive Power Sensor";
+/// satu grup transceiver di host terverifikasi tidak punya nama
+/// ENTITY-MIB sama sekali — grup itu dilabeli jujur per index
+/// sensor, bukan ditebak port-nya. Pasangan Rx/Tx = index
+/// berurutan, lane berikutnya stride 16, health lane di
+/// Rx-10 (voltage) / Rx-9 (bias) / Rx-6 (temperature).
+fn cisco_nexus_specs(
+    desc: &str,
+    physical_names: &HashMap<u32, String>,
+    rows: &CiscoRows,
+) -> Vec<GraphSpec> {
+    let cells = table_cells(rows.sensors, &CISCO_SENSOR_BASE);
+    let mut sensors: Vec<CiscoSensor> = Vec::new();
+    for suffix in table_suffixes(&cells) {
+        if suffix.len() != 1 {
+            continue;
+        }
+        let index = suffix[0];
+        let (Some(typ), Some(value)) = (cell_num(&cells, 1, &suffix), cell_num(&cells, 4, &suffix))
+        else {
+            continue;
+        };
+        let scale = cell_num(&cells, 2, &suffix).unwrap_or(9.0) as i64;
+        let precision = cell_num(&cells, 3, &suffix).unwrap_or(0.0) as i64;
+        // Scale/precision di luar range MIB: skala tidak bisa
+        // dipercaya, sensor dilewati daripada graph salah satuan.
+        if !(1..=17).contains(&scale) || !(0..=9).contains(&precision) {
+            continue;
+        }
+        sensors.push(CiscoSensor {
+            index,
+            typ: typ as i64,
+            scale,
+            precision,
+            value,
+            name: physical_names.get(&index).cloned(),
+        });
+    }
+    let by_index: HashMap<u32, CiscoSensor> =
+        sensors.iter().map(|s| (s.index, s.clone())).collect();
+
+    // --- Kelompokkan lane optik per port ---
+    // (label port, key stabil, lane terurut, catatan nama)
+    let mut ports: Vec<CiscoPortGroup> = Vec::new();
+    let mut named: Vec<(String, u32, String, CiscoSensor)> = Vec::new();
+    for s in &sensors {
+        let Some(name) = &s.name else { continue };
+        let mut parts = name.split_whitespace();
+        let Some(port) = parts.next() else { continue };
+        // "Ethernet1/3 Lane 1 Transceiver ..." atau single-lane
+        // "Ethernet1/33 Transceiver ..." (lane 1).
+        let lane_no = match (parts.next(), parts.next(), parts.next()) {
+            (Some("Lane"), Some(n), Some("Transceiver")) => match n.parse::<u32>() {
+                Ok(n) => n,
+                Err(_) => continue,
+            },
+            (Some("Transceiver"), _, _) => 1,
+            _ => continue,
+        };
+        named.push((port.to_string(), lane_no, name.clone(), s.clone()));
+    }
+    let mut named_ports: Vec<String> = named.iter().map(|(p, _, _, _)| p.clone()).collect();
+    // Urut natural: Ethernet1/2 sebelum Ethernet1/10.
+    named_ports.sort_by(|a, b| {
+        let key = |p: &str| {
+            p.split(|c: char| !c.is_ascii_digit())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.parse::<u64>().unwrap_or(0))
+                .collect::<Vec<u64>>()
+        };
+        key(a).cmp(&key(b)).then_with(|| a.cmp(b))
+    });
+    named_ports.dedup();
+    for port in named_ports {
+        let mut lanes: Vec<(u32, CiscoLane)> = Vec::new();
+        for (_, lane_no, name, s) in named.iter().filter(|(p, _, _, _)| *p == port) {
+            let entry = match lanes.iter_mut().find(|(n, _)| n == lane_no) {
+                Some(e) => &mut e.1,
+                None => {
+                    lanes.push((*lane_no, CiscoLane::default()));
+                    &mut lanes.last_mut().expect("lane baru").1
+                }
+            };
+            if name.contains("Receive Power") {
+                entry.rx = Some(s.clone());
+            } else if name.contains("Transmit Power") {
+                entry.tx = Some(s.clone());
+            } else if name.contains("Temperature") {
+                entry.temperature = Some(s.clone());
+            } else if name.contains("Bias Current") {
+                entry.bias = Some(s.clone());
+            } else if name.contains("Voltage") {
+                entry.voltage = Some(s.clone());
+            }
+        }
+        lanes.sort_by_key(|(n, _)| *n);
+        ports.push((port.clone(), format!("cisco_dom:{port}"), lanes, true));
+    }
+    // Grup tanpa nama ENTITY-MIB: pasangan dBm Rx/Tx index
+    // berurutan yang belum terpakai grup bernama.
+    let named_indexes: Vec<u32> = named.iter().map(|(_, _, _, s)| s.index).collect();
+    let mut unnamed_rx: Vec<&CiscoSensor> = sensors
+        .iter()
+        .filter(|s| {
+            s.typ == 14
+                && s.name.is_none()
+                && !named_indexes.contains(&s.index)
+                && s.index
+                    .checked_add(1)
+                    .and_then(|i| by_index.get(&i))
+                    .is_some_and(|tx| tx.typ == 14 && tx.name.is_none())
+        })
+        .collect();
+    unnamed_rx.sort_by_key(|s| s.index);
+    let mut clusters: Vec<Vec<&CiscoSensor>> = Vec::new();
+    for rx in unnamed_rx {
+        match clusters.last_mut() {
+            Some(last) if rx.index - last.last().expect("cluster").index == 16 => last.push(rx),
+            _ => clusters.push(vec![rx]),
+        }
+    }
+    for cluster in clusters {
+        let first = cluster[0].index;
+        let lanes: Vec<(u32, CiscoLane)> = cluster
+            .iter()
+            .enumerate()
+            .map(|(i, rx)| {
+                let lane = CiscoLane {
+                    rx: Some((*rx).clone()),
+                    tx: rx
+                        .index
+                        .checked_add(1)
+                        .and_then(|i| by_index.get(&i))
+                        .cloned(),
+                    temperature: rx
+                        .index
+                        .checked_sub(6)
+                        .and_then(|i| by_index.get(&i))
+                        .filter(|s| s.typ == 8)
+                        .cloned(),
+                    bias: rx
+                        .index
+                        .checked_sub(9)
+                        .and_then(|i| by_index.get(&i))
+                        .filter(|s| s.typ == 5)
+                        .cloned(),
+                    voltage: rx
+                        .index
+                        .checked_sub(10)
+                        .and_then(|i| by_index.get(&i))
+                        .filter(|s| s.typ == 4)
+                        .cloned(),
+                };
+                (i as u32 + 1, lane)
+            })
+            .collect();
+        ports.push((
+            format!("Transceiver (sensor {first})"),
+            format!("cisco_dom:sensor{first}"),
+            lanes,
+            false,
+        ));
+    }
+
+    let mut specs = Vec::new();
+    for (port, key, lanes, named_port) in &ports {
+        let multilane = lanes.len() > 1;
+        let name_note = if *named_port {
+            String::new()
+        } else {
+            ", ENTITY-MIB name not exposed for this transceiver".to_string()
+        };
+        for (dir, pick) in [
+            (
+                "Rx",
+                &(|l: &CiscoLane| l.rx.clone()) as &dyn Fn(&CiscoLane) -> Option<CiscoSensor>,
+            ),
+            (
+                "Tx",
+                &(|l: &CiscoLane| l.tx.clone()) as &dyn Fn(&CiscoLane) -> Option<CiscoSensor>,
+            ),
+        ] {
+            let present: Vec<(u32, CiscoSensor)> = lanes
+                .iter()
+                .filter_map(|(n, l)| pick(l).map(|s| (*n, s)))
+                .collect();
+            if present.is_empty() {
+                continue;
+            }
+            if multilane {
+                let series: Vec<SeriesSpec> = present
+                    .iter()
+                    .map(|(lane_no, s)| {
+                        dom_series(
+                            &format!("{}_lane{lane_no}", dir.to_lowercase()),
+                            s.oid(),
+                            Some(s.multiplier(0)),
+                            &format!("{dir} Power Lane {lane_no} dBm"),
+                        )
+                    })
+                    .collect();
+                let now: Vec<String> = present
+                    .iter()
+                    .map(|(lane_no, s)| format!("L{lane_no} {:.2}", s.display(0)))
+                    .collect();
+                specs.push(spec(
+                    format!("{key}:{}", dir.to_lowercase()),
+                    "Cisco — SFP DOM (Rx/Tx dBm)",
+                    format!("{desc} - SFP DOM - {port} {dir}"),
+                    format!(
+                        "{port}, {} lanes, {dir} now {} dBm{name_note}",
+                        present.len(),
+                        now.join(", ")
+                    ),
+                    "Interface - Optical DOM (dBm)",
+                    series,
+                ));
+            }
+        }
+        if !multilane {
+            let lane = &lanes[0].1;
+            let mut series = Vec::new();
+            if let Some(s) = &lane.rx {
+                series.push(dom_series(
+                    "rx_power",
+                    s.oid(),
+                    Some(s.multiplier(0)),
+                    "Rx Power dBm",
+                ));
+            }
+            if let Some(s) = &lane.tx {
+                series.push(dom_series(
+                    "tx_power",
+                    s.oid(),
+                    Some(s.multiplier(0)),
+                    "Tx Power dBm",
+                ));
+            }
+            if !series.is_empty() {
+                let now = |s: &Option<CiscoSensor>| {
+                    s.as_ref()
+                        .map(|s| format!("{:.2} dBm", s.display(0)))
+                        .unwrap_or_else(|| "no data".into())
+                };
+                specs.push(spec(
+                    key.clone(),
+                    "Cisco — SFP DOM (Rx/Tx dBm)",
+                    format!("{desc} - SFP DOM - {port}"),
+                    format!(
+                        "{port}, Rx now {}, Tx now {}{name_note}",
+                        now(&lane.rx),
+                        now(&lane.tx)
+                    ),
+                    "Interface - Optical DOM (dBm)",
+                    series,
+                ));
+            }
+        }
+        // Health modul: suhu + voltage lane pertama, bias per lane.
+        let mut health: Vec<SeriesSpec> = Vec::new();
+        if let Some(s) = lanes.iter().find_map(|(_, l)| l.temperature.clone()) {
+            health.push(ssr(
+                "module_temperature",
+                "gauge",
+                s.oid(),
+                Some(s.multiplier(0)),
+                "Module Temperature °C",
+                Some(-40.0 / s.multiplier(0)),
+                Some(125.0 / s.multiplier(0)),
+            ));
+        }
+        for (lane_no, lane) in lanes {
+            if let Some(s) = &lane.bias {
+                health.push(ssr(
+                    &format!("bias_lane{lane_no}"),
+                    "gauge",
+                    s.oid(),
+                    Some(s.multiplier(3)),
+                    &format!("Bias Lane {lane_no} mA"),
+                    None,
+                    Some(200.0 / s.multiplier(3)),
+                ));
+            }
+        }
+        if let Some(s) = lanes.iter().find_map(|(_, l)| l.voltage.clone()) {
+            health.push(ssr(
+                "module_voltage",
+                "gauge",
+                s.oid(),
+                Some(s.multiplier(0)),
+                "Module Voltage V",
+                None,
+                Some(10.0 / s.multiplier(0)),
+            ));
+        }
+        if !health.is_empty() {
+            specs.push(spec(
+                format!("{}:health", key.replace("cisco_dom", "cisco_sfp_health")),
+                "SFP Module Health",
+                format!("{desc} - SFP Module Health - {port}"),
+                format!("{port}, module temperature/bias/voltage{name_note}"),
+                "Cisco - Health",
+                health,
+            ));
+        }
+    }
+
+    // --- Health chassis ---
+    // CPU per prosesor (5s/1m/5m %).
+    let cpu_cells = table_cells(rows.cpu, &CISCO_CPU_BASE);
+    let mut seen_cpu_titles: Vec<String> = Vec::new();
+    for suffix in table_suffixes(&cpu_cells) {
+        let mut series = Vec::new();
+        for (col, name, label) in [
+            (6, "cpu_5s", "CPU 5s %"),
+            (7, "cpu_1m", "CPU 1m %"),
+            (8, "cpu_5m", "CPU 5m %"),
+        ] {
+            if cell_num(&cpu_cells, col, &suffix).is_some() {
+                series.push(ssr(
+                    name,
+                    "gauge",
+                    oid_join(CISCO_CPU_OID, col, &suffix),
+                    None,
+                    label,
+                    None,
+                    Some(100.0),
+                ));
+            }
+        }
+        if !series.is_empty() {
+            let now = cell_num(&cpu_cells, 7, &suffix)
+                .map(|v| format!(", CPU 1m now {v:.0}%"))
+                .unwrap_or_default();
+            let mut title = format!("{desc} - Cisco Health - CPU");
+            if seen_cpu_titles.contains(&title) {
+                title = format!("{title} ({})", suffix_join(&suffix));
+            }
+            seen_cpu_titles.push(title.clone());
+            specs.push(spec(
+                format!("cisco_cpu:{}", suffix_join(&suffix)),
+                "Cisco — Health",
+                title,
+                format!("CISCO-PROCESS-MIB cpmCPUTotal{now}"),
+                "Cisco - Health",
+                series,
+            ));
+        }
+    }
+    // Memory pool HC used/free (bytes), fallback gauge32.
+    let mem_cells = table_cells(rows.mempool, &CISCO_MEMPOOL_BASE);
+    let mut seen_mem_titles: Vec<String> = Vec::new();
+    for suffix in table_suffixes(&mem_cells) {
+        let pool = cell_text(&mem_cells, 3, &suffix).unwrap_or_else(|| "Memory".into());
+        let (used_col, free_col) = if cell_num(&mem_cells, 18, &suffix).is_some() {
+            (18, 20)
+        } else {
+            (7, 8)
+        };
+        let mut series = Vec::new();
+        if cell_num(&mem_cells, used_col, &suffix).is_some() {
+            series.push(ss(
+                "memory_used",
+                "gauge",
+                oid_join(CISCO_MEMPOOL_OID, used_col, &suffix),
+                None,
+                "Memory Used bytes",
+            ));
+        }
+        if cell_num(&mem_cells, free_col, &suffix).is_some() {
+            series.push(ss(
+                "memory_free",
+                "gauge",
+                oid_join(CISCO_MEMPOOL_OID, free_col, &suffix),
+                None,
+                "Memory Free bytes",
+            ));
+        }
+        if !series.is_empty() {
+            let mut title = format!("{desc} - Cisco Health - Memory {pool}");
+            if seen_mem_titles.contains(&title) {
+                title = format!("{title} ({})", suffix_join(&suffix));
+            }
+            seen_mem_titles.push(title.clone());
+            specs.push(spec(
+                format!("cisco_memory:{}", suffix_join(&suffix)),
+                "Cisco — Health",
+                title,
+                "CISCO-ENHANCED-MEMPOOL-MIB HC used/free".into(),
+                "Cisco - Health",
+                series,
+            ));
+        }
+    }
+    // Suhu modul/chassis (sensor celsius bernama, bukan transceiver).
+    let module_temps: Vec<&CiscoSensor> = sensors
+        .iter()
+        .filter(|s| {
+            s.typ == 8
+                && s.name
+                    .as_deref()
+                    .is_some_and(|n| !n.contains("Transceiver"))
+        })
+        .collect();
+    if !module_temps.is_empty() {
+        let series: Vec<SeriesSpec> = module_temps
+            .iter()
+            .map(|s| {
+                ssr(
+                    &format!("temp_{}", s.index),
+                    "gauge",
+                    s.oid(),
+                    Some(s.multiplier(0)),
+                    &format!("{} °C", s.name.as_deref().unwrap_or("Temperature")),
+                    Some(-40.0 / s.multiplier(0)),
+                    Some(125.0 / s.multiplier(0)),
+                )
+            })
+            .collect();
+        specs.push(spec(
+            "cisco_temperature".into(),
+            "Cisco — Health",
+            format!("{desc} - Cisco Health - Temperature"),
+            "CISCO-ENTITY-SENSOR-MIB module temperature sensors".into(),
+            "Cisco - Health",
+            series,
+        ));
+    }
+    // Fan speed rpm + persen.
+    let fan_cells = table_cells(rows.fan_speed, &CISCO_FAN_SPEED_BASE);
+    let fan_suffixes: Vec<Vec<u32>> = table_suffixes(&fan_cells)
+        .into_iter()
+        .filter(|s| s.len() == 1)
+        .collect();
+    if !fan_suffixes.is_empty() {
+        let fan_label = |suffix: &[u32]| {
+            physical_names
+                .get(&suffix[0])
+                .cloned()
+                .unwrap_or_else(|| format!("Fan {}", suffix[0]))
+        };
+        let rpm: Vec<SeriesSpec> = fan_suffixes
+            .iter()
+            .filter(|s| cell_num(&fan_cells, 1, s).is_some())
+            .map(|s| {
+                ss(
+                    &format!("fan_rpm_{}", s[0]),
+                    "gauge",
+                    oid_join(CISCO_FAN_SPEED_OID, 1, s),
+                    None,
+                    &format!("{} rpm", fan_label(s)),
+                )
+            })
+            .collect();
+        if !rpm.is_empty() {
+            specs.push(spec(
+                "cisco_fan_rpm".into(),
+                "Cisco — Health",
+                format!("{desc} - Cisco Health - Fan Speed"),
+                "CISCO-ENTITY-FRU-CONTROL-MIB cefcFanSpeed".into(),
+                "Cisco - Health",
+                rpm,
+            ));
+        }
+        let pct: Vec<SeriesSpec> = fan_suffixes
+            .iter()
+            .filter(|s| cell_num(&fan_cells, 2, s).is_some_and(|v| v >= 0.0))
+            .map(|s| {
+                ssr(
+                    &format!("fan_pct_{}", s[0]),
+                    "gauge",
+                    oid_join(CISCO_FAN_SPEED_OID, 2, s),
+                    None,
+                    &format!("{} %", fan_label(s)),
+                    Some(0.0),
+                    Some(100.0),
+                )
+            })
+            .collect();
+        if !pct.is_empty() {
+            specs.push(spec(
+                "cisco_fan_pct".into(),
+                "Cisco — Health",
+                format!("{desc} - Cisco Health - Fan Percent"),
+                "CISCO-ENTITY-FRU-CONTROL-MIB cefcFanSpeedPercent".into(),
+                "Cisco - Health",
+                pct,
+            ));
+        }
+    }
+    // Status PSU (cefcFRUPowerOperStatus col2, 2=on, 8=failed) +
+    // fan tray (cefcFanTrayOperStatus col1, 2=up). BUKAN
+    // cefcPhysicalStatus (.117.1.5) yang nilainya supported/
+    // unsupported — PSU failed tetap terbaca 2 di sana.
+    let mut status_series: Vec<SeriesSpec> = Vec::new();
+    let psu_cells = table_cells(rows.psu_status, &CISCO_PSU_STATUS_BASE);
+    for suffix in table_suffixes(&psu_cells) {
+        if suffix.len() != 1 || cell_num(&psu_cells, 2, &suffix).is_none() {
+            continue;
+        }
+        let name = physical_names
+            .get(&suffix[0])
+            .cloned()
+            .unwrap_or_else(|| format!("PowerSupply {}", suffix[0]));
+        status_series.push(ss(
+            &format!("psu_status_{}", suffix[0]),
+            "gauge",
+            oid_join(CISCO_PSU_STATUS_OID, 2, &suffix),
+            None,
+            &format!("{name} status (2=on, 8=failed)"),
+        ));
+    }
+    let tray_cells = table_cells(rows.fan_tray, &CISCO_FAN_TRAY_BASE);
+    for suffix in table_suffixes(&tray_cells) {
+        if suffix.len() != 1 || cell_num(&tray_cells, 1, &suffix).is_none() {
+            continue;
+        }
+        let name = physical_names
+            .get(&suffix[0])
+            .cloned()
+            .unwrap_or_else(|| format!("Fan Tray {}", suffix[0]));
+        status_series.push(ss(
+            &format!("fan_status_{}", suffix[0]),
+            "gauge",
+            oid_join(CISCO_FAN_TRAY_OID, 1, &suffix),
+            None,
+            &format!("{name} status (2=up)"),
+        ));
+    }
+    if !status_series.is_empty() {
+        specs.push(spec(
+            "cisco_fru_status".into(),
+            "Cisco — Health",
+            format!("{desc} - Cisco Health - PSU/Fan Status"),
+            "CISCO-ENTITY-FRU-CONTROL-MIB cefcFRUPowerOperStatus (2=on, 8=failed) + cefcFanTrayOperStatus (2=up)"
+                .into(),
+            "Cisco - Health",
+            status_series,
+        ));
+    }
+    // Arus chassis: col3 cefcTotalAvailableCurrent, col4
+    // cefcTotalDrawnCurrent; satuan dari cefcPowerUnits (col2) —
+    // hanya ditawarkan bila centiAmps (x0.01 A), satuan lain tidak
+    // ditebak skalanya.
+    let power_cells = table_cells(rows.power, &CISCO_POWER_BASE);
+    let mut seen_power_titles: Vec<String> = Vec::new();
+    for suffix in table_suffixes(&power_cells) {
+        let units = cell_text(&power_cells, 2, &suffix).unwrap_or_default();
+        if !units.to_lowercase().contains("centiamp") {
+            continue;
+        }
+        let mut series = Vec::new();
+        if cell_num(&power_cells, 4, &suffix).is_some() {
+            series.push(ss(
+                "drawn_current",
+                "gauge",
+                oid_join(CISCO_POWER_OID, 4, &suffix),
+                Some(0.01),
+                "Total Drawn Current A",
+            ));
+        }
+        if cell_num(&power_cells, 3, &suffix).is_some() {
+            series.push(ss(
+                "available_current",
+                "gauge",
+                oid_join(CISCO_POWER_OID, 3, &suffix),
+                Some(0.01),
+                "Total Available Current A",
+            ));
+        }
+        if !series.is_empty() {
+            let mut title = format!("{desc} - Cisco Health - Power");
+            if seen_power_titles.contains(&title) {
+                title = format!("{title} ({})", suffix_join(&suffix));
+            }
+            seen_power_titles.push(title.clone());
+            specs.push(spec(
+                format!("cisco_power:{}", suffix_join(&suffix)),
+                "Cisco — Health",
+                title,
+                format!(
+                    "CISCO-ENTITY-FRU-CONTROL-MIB cefcTotalDrawnCurrent/cefcTotalAvailableCurrent ({units})"
+                ),
+                "Cisco - Health",
+                series,
             ));
         }
     }
@@ -3829,7 +4514,8 @@ async fn discover(
                 None => notes.push("Routing total: inetCidrRouteNumber did not answer.".into()),
             }
             notes.push(
-                "Juniper Junos template (verified on MX204, Junos 23.4): SFP DOM, \
+                "Juniper Junos template (verified on MX204 Junos 23.4 and \
+                 QFX5200-32C Junos 17.3): SFP DOM, \
                  component health, BGP peer prefixes and total route count are \
                  discovered by sysObjectID, whatever host template is selected. \
                  Per-table/per-protocol route counts and OSPF/IS-IS neighbors are \
@@ -3872,6 +4558,59 @@ async fn discover(
                 "MikroTik RouterOS template: health/sessions/wireless/queues and \
                  SFP DOM are discovered by sysObjectID, whatever host template \
                  is selected."
+                    .into(),
+            );
+        }
+        Some(Vendor::Cisco) => {
+            let sensor_rows = target.walk(&CISCO_SENSOR_BASE).await.unwrap_or_default();
+            let cpu_rows = target.walk(&CISCO_CPU_BASE).await.unwrap_or_default();
+            let mempool_rows = target.walk(&CISCO_MEMPOOL_BASE).await.unwrap_or_default();
+            let fan_rows = target.walk(&CISCO_FAN_SPEED_BASE).await.unwrap_or_default();
+            let psu_rows = target
+                .walk(&CISCO_PSU_STATUS_BASE)
+                .await
+                .unwrap_or_default();
+            let tray_rows = target.walk(&CISCO_FAN_TRAY_BASE).await.unwrap_or_default();
+            let power_rows = target.walk(&CISCO_POWER_BASE).await.unwrap_or_default();
+            let physical_names: HashMap<u32, String> = target
+                .walk(&[1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 7])
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|(oid, v)| match (oid.last(), v) {
+                    (Some(idx), SnmpValue::OctetString(name)) if !name.trim().is_empty() => {
+                        Some((*idx, name.trim().to_string()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let cisco_specs = cisco_nexus_specs(
+                &desc,
+                &physical_names,
+                &CiscoRows {
+                    sensors: &sensor_rows,
+                    cpu: &cpu_rows,
+                    mempool: &mempool_rows,
+                    fan_speed: &fan_rows,
+                    psu_status: &psu_rows,
+                    fan_tray: &tray_rows,
+                    power: &power_rows,
+                },
+            );
+            if cisco_specs.is_empty() {
+                notes.push(
+                    "Cisco Nexus SFP DOM/health: CISCO-ENTITY-SENSOR-MIB did not \
+                     answer or no transceiver with DOM data was present."
+                        .into(),
+                );
+            }
+            specs.extend(cisco_specs);
+            notes.push(
+                "Cisco Nexus template (verified on N3K-C3232C, NX-OS 9.3(9)): \
+                 SFP DOM, CPU/memory, temperature, fan and PSU status are \
+                 discovered by sysObjectID, whatever host template is selected. \
+                 A transceiver group without an ENTITY-MIB name is labelled by \
+                 sensor index, not guessed to a port."
                     .into(),
             );
         }
@@ -3980,7 +4719,8 @@ async fn discover(
             Some(n)
                 if (n.contains("Juniper") && vendor != Some(Vendor::Juniper))
                     || (n.contains("ZTE") && vendor != Some(Vendor::Zte))
-                    || (n.contains("MikroTik") && vendor != Some(Vendor::Mikrotik)) =>
+                    || (n.contains("MikroTik") && vendor != Some(Vendor::Mikrotik))
+                    || (n.contains("Cisco Nexus") && vendor != Some(Vendor::Cisco)) =>
             {
                 notes.push(format!(
                     "Host template is '{n}' but sysObjectID did not identify this \
@@ -4032,10 +4772,11 @@ impl DiscoveryCache {
 /// = cache basi). Kredensial masuk sebagai ciphertext at-rest,
 /// tidak pernah plaintext.
 /// Versi logika discovery. Naikkan bila item discovery berubah
-/// (v2: Juniper/ZTE/MikroTik SFP DOM + MX BGP/routing) supaya cache
+/// (v2: Juniper/ZTE/MikroTik SFP DOM + MX BGP/routing; v3: Cisco
+/// Nexus SFP DOM/health + QFX health) supaya cache
 /// lama terinvalidasi dan Create Graphs menawarkan item baru tanpa
 /// user harus Refresh manual.
-const DISCOVERY_VERSION: &str = "2";
+const DISCOVERY_VERSION: &str = "3";
 
 fn fingerprint_from_parts(parts: &[String]) -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -5031,13 +5772,15 @@ pub fn acl_allows(user: &Option<CurrentUser>, device_id: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        bgp_state_label, cegatan_specs, create_graphs_bar, create_one_graph, device_form_html,
-        fingerprint_from_parts, fmt_wib, format_uptime, group_specs, juniper_bgp_specs,
-        juniper_dom_specs, juniper_health_specs, mikrotik_dom_specs, probe_alert_html,
-        route_count_spec, snmp_value_display, spec, ss, validate_query_oid, vendor_from_sys_oid,
-        zte_dom_specs, DeviceRow, DiscoveryCache, GraphSpec, SeriesSpec, Vendor, DISCOVERY_VERSION,
-        JNX_BGP_PEER_BASE, JNX_BGP_PREFIX_BASE, JNX_DOM_LANE_BASE, JNX_DOM_MODULE_BASE,
-        JNX_OPERATING_BASE, MT_OPTICAL_BASE, ZTE_OPTICAL_BASE,
+        bgp_state_label, cegatan_specs, cisco_nexus_specs, create_graphs_bar, create_one_graph,
+        device_form_html, fingerprint_from_parts, fmt_wib, format_uptime, group_specs,
+        juniper_bgp_specs, juniper_dom_specs, juniper_health_specs, mikrotik_dom_specs,
+        probe_alert_html, route_count_spec, snmp_value_display, spec, ss, validate_query_oid,
+        vendor_from_sys_oid, zte_dom_specs, CiscoRows, DeviceRow, DiscoveryCache, GraphSpec,
+        SeriesSpec, Vendor, CISCO_CPU_BASE, CISCO_FAN_SPEED_BASE, CISCO_FAN_TRAY_BASE,
+        CISCO_MEMPOOL_BASE, CISCO_POWER_BASE, CISCO_PSU_STATUS_BASE, CISCO_SENSOR_BASE,
+        DISCOVERY_VERSION, JNX_BGP_PEER_BASE, JNX_BGP_PREFIX_BASE, JNX_DOM_LANE_BASE,
+        JNX_DOM_MODULE_BASE, JNX_OPERATING_BASE, MT_OPTICAL_BASE, ZTE_OPTICAL_BASE,
     };
     use bidara_poller::snmp::SnmpValue;
     use std::collections::HashMap;
@@ -5333,8 +6076,8 @@ mod tests {
             Vendor::Mikrotik
         );
         assert_eq!(
-            vendor_from_sys_oid(&[1, 3, 6, 1, 4, 1, 9, 1]),
-            Vendor::Other
+            vendor_from_sys_oid(&[1, 3, 6, 1, 4, 1, 9, 12, 3, 1, 3, 1697]),
+            Vendor::Cisco
         );
         assert_eq!(vendor_from_sys_oid(&[1, 3, 6, 1, 2, 1]), Vendor::Other);
         // Versi discovery ikut fingerprint: cache lama terinvalidasi.
@@ -5443,6 +6186,15 @@ mod tests {
             row(&JNX_OPERATING_BASE, 7, &[3, 0, 0, 0], int(35)),
             // Tanpa sensor: tidak ditawarkan.
             row(&JNX_OPERATING_BASE, 5, &[4, 0, 0, 0], text("Fan Tray 0")),
+            // PSU QFX: semua 0 = tidak terekspos, tidak ditawarkan.
+            row(
+                &JNX_OPERATING_BASE,
+                5,
+                &[2, 1, 1, 0],
+                text("Power Supply 0"),
+            ),
+            row(&JNX_OPERATING_BASE, 7, &[2, 1, 1, 0], int(0)),
+            row(&JNX_OPERATING_BASE, 8, &[2, 1, 1, 0], int(0)),
         ];
         let specs = juniper_health_specs("MX", &rows);
         assert_eq!(specs.len(), 3);
@@ -5560,6 +6312,134 @@ mod tests {
         assert!(dom.detail.contains("SFP-10G-LR"), "{}", dom.detail);
         assert!(dom.detail.contains("-10.056 dBm"), "{}", dom.detail);
         assert_eq!(specs[1].graph_template, "ZTE - Health");
+    }
+
+    #[test]
+    fn cisco_nexus_dom_named_unnamed_scale_and_health() {
+        // Fixture generik pola Nexus 3232C: port bernama 2 lane,
+        // satu grup transceiver tanpa nama ENTITY-MIB, suhu modul,
+        // CPU/memory/fan/PSU/power.
+        let mut sensors = Vec::new();
+        let mut sensor = |index: u32, typ: i64, scale: i64, value: i64| {
+            sensors.push(row(&CISCO_SENSOR_BASE, 1, &[index], int(typ)));
+            sensors.push(row(&CISCO_SENSOR_BASE, 2, &[index], int(scale)));
+            sensors.push(row(&CISCO_SENSOR_BASE, 3, &[index], int(0)));
+            sensors.push(row(&CISCO_SENSOR_BASE, 4, &[index], int(value)));
+        };
+        // Ethernet1/3 lane 1: volt/bias/temp/Rx/Tx (milli/micro).
+        sensor(1000, 4, 8, 3272);
+        sensor(1001, 5, 7, 64754);
+        sensor(1004, 8, 8, 33609);
+        sensor(1010, 14, 8, -5850);
+        sensor(1011, 14, 8, 1322);
+        // Lane 2 (stride 16).
+        sensor(1016, 4, 8, 3272);
+        sensor(1017, 5, 7, 49892);
+        sensor(1020, 8, 8, 33609);
+        sensor(1026, 14, 8, -6161);
+        sensor(1027, 14, 8, 1673);
+        // Grup tanpa nama, 1 lane.
+        sensor(2000, 4, 8, 3277);
+        sensor(2001, 5, 7, 55914);
+        sensor(2004, 8, 8, 35003);
+        sensor(2010, 14, 8, 962);
+        sensor(2011, 14, 8, 1559);
+        // Suhu modul units °C.
+        sensor(300, 8, 9, 32);
+        let physical_names: HashMap<u32, String> = [
+            (1000, "Ethernet1/3 Lane 1 Transceiver Voltage Sensor"),
+            (1001, "Ethernet1/3 Lane 1 Transceiver Bias Current Sensor"),
+            (1004, "Ethernet1/3 Lane 1 Transceiver Temperature Sensor"),
+            (1010, "Ethernet1/3 Lane 1 Transceiver Receive Power Sensor"),
+            (1011, "Ethernet1/3 Lane 1 Transceiver Transmit Power Sensor"),
+            (1016, "Ethernet1/3 Lane 2 Transceiver Voltage Sensor"),
+            (1017, "Ethernet1/3 Lane 2 Transceiver Bias Current Sensor"),
+            (1020, "Ethernet1/3 Lane 2 Transceiver Temperature Sensor"),
+            (1026, "Ethernet1/3 Lane 2 Transceiver Receive Power Sensor"),
+            (1027, "Ethernet1/3 Lane 2 Transceiver Transmit Power Sensor"),
+            (300, "module-1 CPU"),
+            (470, "PowerSupply-1"),
+            (534, "Fan Module-1"),
+            (119000, "Fan Module-1 Fan-1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k, v.to_string()))
+        .collect();
+        let cpu = vec![
+            row(&CISCO_CPU_BASE, 6, &[22], int(20)),
+            row(&CISCO_CPU_BASE, 7, &[22], int(17)),
+            row(&CISCO_CPU_BASE, 8, &[22], int(12)),
+        ];
+        let mempool = vec![
+            row(&CISCO_MEMPOOL_BASE, 3, &[22, 1], text("Processor")),
+            row(&CISCO_MEMPOOL_BASE, 18, &[22, 1], int(5_180_366_848)),
+            row(&CISCO_MEMPOOL_BASE, 20, &[22, 1], int(3_169_406_976)),
+        ];
+        let fan_speed = vec![
+            row(&CISCO_FAN_SPEED_BASE, 1, &[119000], int(9625)),
+            row(&CISCO_FAN_SPEED_BASE, 2, &[119000], int(80)),
+        ];
+        let psu_status = vec![row(&CISCO_PSU_STATUS_BASE, 2, &[470], int(2))];
+        let fan_tray = vec![row(&CISCO_FAN_TRAY_BASE, 1, &[534], int(2))];
+        let power = vec![
+            row(&CISCO_POWER_BASE, 2, &[116950], text("centiAmps @ 12V")),
+            row(&CISCO_POWER_BASE, 3, &[116950], int(5416)),
+            row(&CISCO_POWER_BASE, 4, &[116950], int(1233)),
+        ];
+        let specs = cisco_nexus_specs(
+            "Nexus",
+            &physical_names,
+            &CiscoRows {
+                sensors: &sensors,
+                cpu: &cpu,
+                mempool: &mempool,
+                fan_speed: &fan_speed,
+                psu_status: &psu_status,
+                fan_tray: &fan_tray,
+                power: &power,
+            },
+        );
+        let titles: Vec<&str> = specs.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Nexus - SFP DOM - Ethernet1/3 Rx",
+                "Nexus - SFP DOM - Ethernet1/3 Tx",
+                "Nexus - SFP Module Health - Ethernet1/3",
+                "Nexus - SFP DOM - Transceiver (sensor 2010)",
+                "Nexus - SFP Module Health - Transceiver (sensor 2010)",
+                "Nexus - Cisco Health - CPU",
+                "Nexus - Cisco Health - Memory Processor",
+                "Nexus - Cisco Health - Temperature",
+                "Nexus - Cisco Health - Fan Speed",
+                "Nexus - Cisco Health - Fan Percent",
+                "Nexus - Cisco Health - PSU/Fan Status",
+                "Nexus - Cisco Health - Power",
+            ]
+        );
+        let rx = &specs[0];
+        assert_eq!(rx.section, "Cisco — SFP DOM (Rx/Tx dBm)");
+        assert_eq!(rx.series.len(), 2);
+        // milli-dBm: multiplier 0.001, batas raw -60000..15000.
+        assert_eq!(rx.series[0].multiplier, Some(0.001));
+        assert_eq!(rx.series[0].min, Some(-60000.0));
+        assert_eq!(rx.series[0].max, Some(15000.0));
+        assert!(rx.detail.contains("-5.85"), "{}", rx.detail);
+        // Health: suhu + bias 2 lane (micro-A -> mA) + voltage.
+        assert_eq!(specs[2].series.len(), 4);
+        assert_eq!(specs[2].series[1].label, "Bias Lane 1 mA");
+        assert_eq!(specs[2].series[1].multiplier, Some(0.001));
+        // Grup tanpa nama dilabeli jujur, Rx/Tx satu graph.
+        assert_eq!(specs[3].series.len(), 2);
+        assert!(specs[3].detail.contains("0.96 dBm"), "{}", specs[3].detail);
+        assert!(
+            specs[3].detail.contains("ENTITY-MIB name not exposed"),
+            "{}",
+            specs[3].detail
+        );
+        assert_eq!(specs[5].series.len(), 3);
+        assert_eq!(specs[6].series[0].label, "Memory Used bytes");
+        assert_eq!(specs[10].series.len(), 2);
     }
 
     #[test]
