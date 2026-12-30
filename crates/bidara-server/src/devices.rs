@@ -6646,31 +6646,53 @@ async fn create_one_graph(
         // legacy_data_source_id DS lokal = -ds_id: ruang legacy_id impor
         // Cacti tumpang tindih dengan id DS lokal, memakai +ds_id membuat
         // item ini menimpa poller item impor (bug graph tanpa data).
-        sqlx::query(
-            "INSERT INTO poller_items (legacy_data_source_id, data_source_id, device_id, \
-             action, hostname, rrd_name, rrd_step, arg1) VALUES (-$1,$1,$2,$6,$3,$4,60,$5) \
-             ON CONFLICT (legacy_data_source_id, rrd_name, action) \
-             DO UPDATE SET arg1=EXCLUDED.arg1, hostname=EXCLUDED.hostname, \
-             device_id=EXCLUDED.device_id, data_source_id=EXCLUDED.data_source_id",
-        )
-        .bind(ds_id)
-        .bind(dev.id)
-        .bind(&dev.hostname)
-        .bind(&s.name)
-        .bind(match s.oid.strip_prefix("walkcount:") {
+        // Tapi bila DS ini DS impor yang dipakai ulang, poller item
+        // impornya (legacy positif) sudah ada untuk series yang sama:
+        // perbarui item itu, jangan buat item kedua — dua item untuk
+        // series sama membuat batch poller duplikat dan seluruh siklus
+        // gagal (insiden 30 Des 2026, STH).
+        let poll_arg = match s.oid.strip_prefix("walkcount:") {
             Some(oid) => format!("snmpwalk {oid}"),
             None => s.oid.clone(),
-        })
-        .bind(if s.oid.starts_with("cegatan:") {
-            3i16
+        };
+        let poll_action: i16 = if s.oid.starts_with("cegatan:") {
+            3
         } else if s.oid.starts_with("walkcount:") {
-            1i16
+            1
         } else {
-            0i16
-        })
+            0
+        };
+        let updated = sqlx::query(
+            "UPDATE poller_items SET arg1=$3, hostname=$4, device_id=$5, action=$6 \
+             WHERE data_source_id=$1 AND rrd_name=$2",
+        )
+        .bind(ds_id)
+        .bind(&s.name)
+        .bind(&poll_arg)
+        .bind(&dev.hostname)
+        .bind(dev.id)
+        .bind(poll_action)
         .execute(db)
         .await
         .map_err(|e| e.to_string())?;
+        if updated.rows_affected() == 0 {
+            sqlx::query(
+                "INSERT INTO poller_items (legacy_data_source_id, data_source_id, device_id, \
+                 action, hostname, rrd_name, rrd_step, arg1) VALUES (-$1,$1,$2,$6,$3,$4,60,$5) \
+                 ON CONFLICT (legacy_data_source_id, rrd_name, action) \
+                 DO UPDATE SET arg1=EXCLUDED.arg1, hostname=EXCLUDED.hostname, \
+                 device_id=EXCLUDED.device_id, data_source_id=EXCLUDED.data_source_id",
+            )
+            .bind(ds_id)
+            .bind(dev.id)
+            .bind(&dev.hostname)
+            .bind(&s.name)
+            .bind(&poll_arg)
+            .bind(poll_action)
+            .execute(db)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
         series_ids.push((sid, s));
     }
 

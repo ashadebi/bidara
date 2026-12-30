@@ -190,6 +190,33 @@ struct SampleOut {
     heartbeat_secs: i64,
 }
 
+/// Dedupe batch sampel satu siklus: series yang sama hanya boleh
+/// muncul sekali, nilai terakhir menang. Tanpa ini, dua poller item
+/// yang menunjuk series sama membuat INSERT ... ON CONFLICT DO UPDATE
+/// gagal ("cannot affect row a second time") dan seluruh siklus hilang.
+fn dedupe_batch(
+    ids: &mut Vec<i64>,
+    raw: &mut Vec<f64>,
+    rate: &mut Vec<Option<f64>>,
+    index: &mut HashMap<i64, usize>,
+    series_id: i64,
+    raw_value: f64,
+    rate_value: Option<f64>,
+) {
+    match index.get(&series_id) {
+        Some(&i) => {
+            raw[i] = raw_value;
+            rate[i] = rate_value;
+        }
+        None => {
+            index.insert(series_id, ids.len());
+            ids.push(series_id);
+            raw.push(raw_value);
+            rate.push(rate_value);
+        }
+    }
+}
+
 struct Outcome {
     item_id: i64,
     action: i16,
@@ -1239,6 +1266,7 @@ pub async fn run_cycle(
     let mut s_ids: Vec<i64> = Vec::new();
     let mut s_raw: Vec<f64> = Vec::new();
     let mut s_rate: Vec<Option<f64>> = Vec::new();
+    let mut s_index: HashMap<i64, usize> = HashMap::new();
     let mut st_ids: Vec<i64> = Vec::new();
     let mut st_status: Vec<String> = Vec::new();
     let mut st_error: Vec<Option<String>> = Vec::new();
@@ -1295,9 +1323,15 @@ pub async fn run_cycle(
                 // Kandidat spike/min-max/heartbeat; hitung kasar untuk log.
                 spikes_dropped += 1;
             }
-            s_ids.push(sample.series_id);
-            s_raw.push(sample.raw);
-            s_rate.push(computed);
+            dedupe_batch(
+                &mut s_ids,
+                &mut s_raw,
+                &mut s_rate,
+                &mut s_index,
+                sample.series_id,
+                sample.raw,
+                computed,
+            );
         }
     }
     stats.samples_written = s_ids.len() as i64;
@@ -1537,6 +1571,22 @@ pub async fn run_engine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regresi 30 Des 2026: dua poller item menunjuk series sama
+    /// (DS impor dipakai ulang create graph) membuat batch berisi
+    /// series_id duplikat dan seluruh siklus poller gagal di
+    /// ON CONFLICT DO UPDATE. Batch wajib unik per series.
+    #[test]
+    fn dedupe_batch_keeps_last_value_per_series() {
+        let (mut ids, mut raw, mut rate) = (Vec::new(), Vec::new(), Vec::new());
+        let mut index = HashMap::new();
+        dedupe_batch(&mut ids, &mut raw, &mut rate, &mut index, 7, 100.0, Some(1.0));
+        dedupe_batch(&mut ids, &mut raw, &mut rate, &mut index, 8, 200.0, None);
+        dedupe_batch(&mut ids, &mut raw, &mut rate, &mut index, 7, 150.0, Some(2.0));
+        assert_eq!(ids, vec![7, 8]);
+        assert_eq!(raw, vec![150.0, 200.0]);
+        assert_eq!(rate, vec![Some(2.0), None]);
+    }
 
     #[test]
     fn classify_kinds() {
