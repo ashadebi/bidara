@@ -53,7 +53,7 @@ fn chk(on: bool) -> &'static str {
 }
 
 #[derive(Default, Clone)]
-struct DeviceRow {
+pub(crate) struct DeviceRow {
     id: i64,
     description: String,
     hostname: String,
@@ -644,6 +644,11 @@ pub async fn device_edit_page(
             ));
         }
     }
+    msg.push_str(&format!(
+        "<form method=\"post\" action=\"/admin/devices/{id}/refresh-metadata\" style=\"display:inline\">\
+         <input type=\"submit\" value=\"Refresh metadata (dynamic titles)\"></form> \
+         <span>Updates interface/VLAN names for graph titles; runs automatically on the Settings interval.</span>"
+    ));
     let has_ping: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM graphs WHERE device_id=$1 AND title ILIKE '%advanced ping%')",
     )
@@ -1560,6 +1565,13 @@ struct GraphSpec {
     /// ifIndex interface asal spec (untuk snmp_index data source).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     if_index: Option<i64>,
+    /// Metadata nama untuk judul graph dinamis (0031).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    if_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vlan_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    vlan_name: String,
 }
 
 fn spec(
@@ -1580,6 +1592,9 @@ fn spec(
         default_checked: true,
         port_description: String::new(),
         if_index: None,
+        if_name: String::new(),
+        vlan_id: None,
+        vlan_name: String::new(),
     }
 }
 
@@ -1613,7 +1628,20 @@ fn attach_port_descriptions(
         .collect();
     ports.sort_by_key(|(_, name, _)| std::cmp::Reverse(name.len()));
     for sp in specs.iter_mut() {
-        if !sp.port_description.trim().is_empty() {
+        // Metadata judul dinamis: if_name + alias dari ifIndex spec.
+        if let Some(idx) = sp.if_index {
+            if sp.if_name.is_empty() {
+                if let Some(n) = if_names.get(&idx) {
+                    sp.if_name = n.clone();
+                }
+            }
+            if sp.port_description.trim().is_empty() {
+                if let Some(a) = alias_map.get(&idx) {
+                    sp.port_description = a.trim().to_string();
+                }
+            }
+        }
+        if !sp.port_description.trim().is_empty() && !sp.if_name.is_empty() {
             continue;
         }
         for (idx, name, alias) in &ports {
@@ -1628,6 +1656,9 @@ fn attach_port_descriptions(
             });
             if matched {
                 sp.port_description = alias.trim().to_string();
+                if sp.if_name.is_empty() {
+                    sp.if_name = (*name).clone();
+                }
                 if sp.if_index.is_none() {
                     sp.if_index = Some(**idx);
                 }
@@ -3244,7 +3275,7 @@ fn route_count_spec(desc: &str, value: Option<f64>) -> Option<GraphSpec> {
     ))
 }
 
-async fn device_target(db: &PgPool, id: i64) -> Result<(DeviceRow, SnmpTarget), String> {
+pub(crate) async fn device_target(db: &PgPool, id: i64) -> Result<(DeviceRow, SnmpTarget), String> {
     let dev = load_device(db, id).await.ok_or("device not found")?;
     if dev.snmp_version == 0 {
         return Err("SNMP is disabled on this device".into());
@@ -3687,6 +3718,7 @@ struct SwitchRows<'a> {
     stp_transitions: &'a HashMap<i64, SnmpValue>,
     base_port_ifindex: &'a HashMap<i64, SnmpValue>,
     poe_rows: &'a WalkRows,
+    vlan_names: &'a HashMap<i64, String>,
 }
 
 fn mikrotik_switch_specs(
@@ -3738,10 +3770,20 @@ fn mikrotik_switch_specs(
             )],
         ));
         for (vlan, count) in vlans.iter().take(12) {
-            specs.push(spec(
+            let vlan_name = rows
+                .vlan_names
+                .get(&(*vlan as i64))
+                .cloned()
+                .unwrap_or_default();
+            let title = if vlan_name.is_empty() {
+                format!("{desc} - Switch - MAC Count VLAN {vlan}")
+            } else {
+                format!("{desc} - Switch - MAC Count VLAN {vlan} ({vlan_name})")
+            };
+            let mut sp = spec(
                 format!("switch_mac_vlan:{vlan}"),
                 section,
-                format!("{desc} - Switch - MAC Count VLAN {vlan}"),
+                title,
                 format!("Q-BRIDGE FDB learned MACs in VLAN {vlan}, now {count}"),
                 "MikroTik - Switch",
                 vec![ss(
@@ -3751,7 +3793,10 @@ fn mikrotik_switch_specs(
                     None,
                     "MAC Count",
                 )],
-            ));
+            );
+            sp.vlan_id = Some(*vlan as i64);
+            sp.vlan_name = vlan_name;
+            specs.push(sp);
         }
     }
     let mut ports: Vec<i64> = rows.stp_state.keys().copied().collect();
@@ -5046,6 +5091,13 @@ async fn discover(
                 .walk(&[1, 3, 6, 1, 2, 1, 105, 1, 1, 1])
                 .await
                 .unwrap_or_default();
+            // Nama VLAN (dot1qVlanStaticName) untuk judul dinamis.
+            let vlan_names = text_map(
+                &target
+                    .walk(&[1, 3, 6, 1, 2, 1, 17, 7, 1, 4, 3, 1, 1])
+                    .await
+                    .unwrap_or_default(),
+            );
             let switch_specs = mikrotik_switch_specs(
                 &desc,
                 &if_names,
@@ -5057,6 +5109,7 @@ async fn discover(
                     stp_transitions: &stp_transitions,
                     base_port_ifindex: &base_port_ifindex,
                     poe_rows: &poe_rows,
+                    vlan_names: &vlan_names,
                 },
             );
             if switch_specs.is_empty() {
@@ -5978,11 +6031,15 @@ async fn create_one_graph(
     sp: &GraphSpec,
     tree_id: Option<i64>,
 ) -> Result<(i64, bool), String> {
+    // Cocokkan judul ATAU spec_key: judul dinamis bisa berubah
+    // mengikuti metadata, spec_key adalah identitas stabilnya.
     let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM graphs WHERE device_id=$1 AND title=$2 ORDER BY id LIMIT 1",
+        "SELECT id FROM graphs WHERE device_id=$1 AND (title=$2 OR spec_key=$3) \
+         ORDER BY (spec_key=$3) DESC, id LIMIT 1",
     )
     .bind(dev.id)
     .bind(&sp.title)
+    .bind(&sp.key)
     .fetch_optional(db)
     .await
     .map_err(|e| e.to_string())?;
@@ -6013,10 +6070,16 @@ async fn create_one_graph(
 
     // Data source per graph (name_cache = judul).
     let ds_id: i64 = match sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM data_sources WHERE device_id=$1 AND name_cache=$2 ORDER BY id LIMIT 1",
+        "SELECT id FROM data_sources WHERE device_id=$1 AND (name_cache=$2 \
+         OR ($3::bigint IS NOT NULL AND vlan_id=$3 AND name_cache LIKE '%MAC Count VLAN%') \
+         OR ($4::text IS NOT NULL AND snmp_index=$4 AND if_name=$5)) \
+         ORDER BY (name_cache=$2) DESC, id LIMIT 1",
     )
     .bind(dev.id)
     .bind(&sp.title)
+    .bind(sp.vlan_id)
+    .bind(sp.if_index.map(|i| i.to_string()))
+    .bind(sp.if_name.trim())
     .fetch_optional(db)
     .await
     .map_err(|e| e.to_string())?
@@ -6024,29 +6087,42 @@ async fn create_one_graph(
         Some(id) => id,
         None => sqlx::query_scalar(
             "INSERT INTO data_sources (device_id, data_input_method_id, name, name_cache, \
-             active, step_secs, port_description, snmp_index) \
-             VALUES ($1,$2,$3,$3,true,60,NULLIF($4,''),$5) RETURNING id",
+             active, step_secs, port_description, snmp_index, if_name, vlan_id, vlan_name) \
+             VALUES ($1,$2,$3,$3,true,60,NULLIF($4,''),$5,NULLIF($6,''),$7,NULLIF($8,'')) RETURNING id",
         )
         .bind(dev.id)
         .bind(input_method_id)
         .bind(&sp.title)
         .bind(sp.port_description.trim())
         .bind(sp.if_index.map(|i| i.to_string()))
+        .bind(sp.if_name.trim())
+        .bind(sp.vlan_id)
+        .bind(sp.vlan_name.trim())
         .fetch_one(db)
         .await
         .map_err(|e| e.to_string())?,
     };
     // Graph dibuat ulang / repair: description port spec terbaru
     // menimpa yang lama di data source (refresh ifAlias).
-    if !sp.port_description.trim().is_empty() || sp.if_index.is_some() {
+    if !sp.port_description.trim().is_empty()
+        || sp.if_index.is_some()
+        || !sp.if_name.trim().is_empty()
+        || sp.vlan_id.is_some()
+    {
         let _ = sqlx::query(
             "UPDATE data_sources SET \
              port_description=COALESCE(NULLIF($2,''),port_description), \
-             snmp_index=COALESCE($3,snmp_index) WHERE id=$1",
+             snmp_index=COALESCE($3,snmp_index), \
+             if_name=COALESCE(NULLIF($4,''),if_name), \
+             vlan_id=COALESCE($5,vlan_id), \
+             vlan_name=COALESCE(NULLIF($6,''),vlan_name) WHERE id=$1",
         )
         .bind(ds_id)
         .bind(sp.port_description.trim())
         .bind(sp.if_index.map(|i| i.to_string()))
+        .bind(sp.if_name.trim())
+        .bind(sp.vlan_id)
+        .bind(sp.vlan_name.trim())
         .execute(db)
         .await;
     }
@@ -6127,14 +6203,47 @@ async fn create_one_graph(
         series_ids.push((sid, s));
     }
 
+    // Judul dinamis: pola + kunci metadata; judul tampil adalah
+    // render dari metadata terbaru (refresh berkala/manual).
+    let title_meta = crate::titles::TitleMeta {
+        device: dev.description.clone(),
+        if_name: sp.if_name.clone(),
+        if_alias: sp.port_description.clone(),
+        vlan_id: sp.vlan_id,
+        vlan_name: sp.vlan_name.clone(),
+    };
+    let title_template = crate::titles::derive_template(&sp.title, &title_meta);
     let graph_id: i64 = match existing_graph {
-        Some(gid) => gid,
+        Some(gid) => {
+            // Repair/rediscovery: metadata + pola diperbarui, judul
+            // manual user tidak ditimpa.
+            let _ = sqlx::query(
+                "UPDATE graphs SET title_template=$2, spec_key=$3, \
+                 meta_if_index=COALESCE($4,meta_if_index), \
+                 meta_vlan_id=COALESCE($5,meta_vlan_id) \
+                 WHERE id=$1 AND NOT title_manual",
+            )
+            .bind(gid)
+            .bind(&title_template)
+            .bind(&sp.key)
+            .bind(sp.if_index)
+            .bind(sp.vlan_id)
+            .execute(db)
+            .await;
+            crate::titles::rerender_device_titles(db, dev.id).await;
+            gid
+        }
         None => sqlx::query_scalar(
-            "INSERT INTO graphs (device_id, graph_template_id, title) VALUES ($1,$2,$3) RETURNING id",
+            "INSERT INTO graphs (device_id, graph_template_id, title, title_template, \
+             spec_key, meta_if_index, meta_vlan_id) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id",
         )
         .bind(dev.id)
         .bind(graph_template_id)
         .bind(&sp.title)
+        .bind(&title_template)
+        .bind(&sp.key)
+        .bind(sp.if_index)
+        .bind(sp.vlan_id)
         .fetch_one(db)
         .await
         .map_err(|e| e.to_string())?,
@@ -6693,6 +6802,7 @@ mod tests {
                 stp_transitions: &trans,
                 base_port_ifindex: &base,
                 poe_rows: &[],
+                vlan_names: &HashMap::new(),
             },
         );
         let titles: Vec<&str> = specs.iter().map(|s| s.title.as_str()).collect();
@@ -7316,6 +7426,9 @@ mod tests {
             default_checked: true,
             port_description: String::new(),
             if_index: None,
+            if_name: String::new(),
+            vlan_id: None,
+            vlan_name: String::new(),
         };
         let (gid, created) = create_one_graph(&db, &dev, &sp, None).await.unwrap();
         assert!(created);

@@ -32,6 +32,7 @@ pub mod propagation;
 pub mod reports;
 pub mod secrets;
 pub mod telegram;
+pub mod titles;
 pub mod topology;
 pub mod trees;
 
@@ -3041,6 +3042,159 @@ async fn spike_settings_save(
     Redirect::to("/admin/settings?spike_saved=1#spike").into_response()
 }
 
+
+// ---------- Judul graph dinamis + refresh metadata (0031) ----------
+
+async fn metadata_settings_section(state: &AppState, user: &Option<CurrentUser>, saved: bool) -> String {
+    let minutes = match &state.db {
+        Some(db) => titles::refresh_interval_minutes(db).await,
+        None => 30,
+    };
+    let can = user.as_ref().is_some_and(|u| u.can("settings.edit"));
+    let mut opts = String::new();
+    for (v, label) in [(0,"Off"),(5,"5 minutes"),(15,"15 minutes"),(30,"30 minutes"),(60,"60 minutes")] {
+        let sel = if v == minutes { " selected" } else { "" };
+        let _ = write!(opts, "<option value=\"{v}\"{sel}>{label}</option>");
+    }
+    format!("<h2 id=\"metadata\">Dynamic Graph Titles</h2>{}<p>Graph titles follow device metadata (interface name, port description, VLAN name). Metadata is refreshed separately from the 60-second poller, staggered per device, and only for ports/VLANs that have graphs — a few name OIDs per refresh, no full walk.</p><form method=\"post\" action=\"/admin/settings/metadata-refresh\"><div class=\"row\"><label>Metadata refresh interval</label><select name=\"minutes\"{}>{opts}</select></div><div class=\"row\"><label></label><input type=\"submit\" value=\"Save\"{}></div></form>",
+        if saved { "<div class=\"notice\">Metadata refresh settings saved.</div>" } else { "" },
+        if can { "" } else { " disabled" }, if can { "" } else { " disabled" })
+}
+
+async fn metadata_settings_save(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    axum::Form(form): axum::Form<HashMap<String, String>>,
+) -> Response {
+    if !user.as_ref().is_some_and(|u| u.can("settings.edit")) {
+        return (StatusCode::FORBIDDEN, "settings.edit required").into_response();
+    }
+    let Some(db) = &state.db else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no db").into_response();
+    };
+    let minutes: i64 = form.get("minutes").and_then(|v| v.parse().ok()).unwrap_or(30);
+    let minutes = if [0, 5, 15, 30, 60].contains(&minutes) { minutes } else { 30 };
+    let _ = sqlx::query("INSERT INTO settings(name,value) VALUES('metadata_refresh_minutes',$1) ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value")
+        .bind(minutes.to_string()).execute(db).await;
+    axum::response::Redirect::to("/admin/settings?metadata_saved=1").into_response()
+}
+
+/// Refresh metadata nama satu device sekarang (manual).
+async fn device_refresh_metadata(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if !user.as_ref().is_some_and(|u| u.can("graph_management.edit")) {
+        return (StatusCode::FORBIDDEN, "graph_management.edit required").into_response();
+    }
+    let Some(db) = &state.db else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no db").into_response();
+    };
+    let report = titles::refresh_device_metadata(db, id).await;
+    auth::audit(db, user.as_ref(), "", "metadata_refresh",
+        &format!("device {id}: {}", report.note), &client_ip(&headers)).await;
+    axum::response::Redirect::to(&format!(
+        "/admin/devices/{id}/edit?msg={}",
+        urlencoding(&format!("Metadata refresh: {} ({} ms)", report.note, report.duration_ms))
+    )).into_response()
+}
+
+/// Form edit judul graph: override manual / kembali dinamis.
+async fn graph_title_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no db").into_response();
+    };
+    if !graph_visible(db, &user, id).await {
+        return (StatusCode::FORBIDDEN, "graph out of scope").into_response();
+    }
+    let row = sqlx::query(
+        "SELECT title, COALESCE(title_template,'') AS tpl, title_manual, \
+                COALESCE(spec_key,'') AS spec_key FROM graphs WHERE id=$1",
+    ).bind(id).fetch_optional(db).await.ok().flatten();
+    let Some(r) = row else {
+        return (StatusCode::NOT_FOUND, "graph not found").into_response();
+    };
+    let title: String = r.get("title");
+    let tpl: String = r.get("tpl");
+    let manual: bool = r.get("title_manual");
+    let can = user.as_ref().is_some_and(|u| u.can("graph_management.edit"));
+    let mode = if manual {
+        "Manual title — metadata refresh will not overwrite it."
+    } else if tpl.is_empty() {
+        "Static title (created before dynamic titles, or pattern not recognised)."
+    } else {
+        "Dynamic title — follows interface/VLAN metadata on refresh."
+    };
+    let body = format!(
+        "<p>{mode}</p>\
+         <form method=\"post\" action=\"/admin/graphs/{id}/title\">\
+         <div class=\"row\"><label>Graph title</label>\
+         <input name=\"title\" size=\"70\" value=\"{}\"{}></div>\
+         <div class=\"row\"><label>Title pattern</label>\
+         <input size=\"70\" value=\"{}\" disabled></div>\
+         <div class=\"row\"><label></label>\
+         <input type=\"submit\" name=\"action\" value=\"Save manual title\"{}> \
+         <input type=\"submit\" name=\"action\" value=\"Reset to dynamic\"{}> \
+         <a href=\"/admin/graphs\">Back to Graph Management</a></div></form>\
+         <p>Placeholders: {{device}} {{ifName}} {{ifAlias}} {{vlan_id}} {{vlan_name}}. \
+         Saving a manual title stops automatic updates; Reset to dynamic resumes them.</p>",
+        esc(&title), if can { "" } else { " disabled" },
+        esc(&tpl),
+        if can { "" } else { " disabled" }, if can { "" } else { " disabled" },
+    );
+    page("Graph Title", "console", user_of(&user), &body).into_response()
+}
+
+async fn graph_title_submit(
+    State(state): State<AppState>,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+    axum::Form(form): axum::Form<HashMap<String, String>>,
+) -> Response {
+    if !user.as_ref().is_some_and(|u| u.can("graph_management.edit")) {
+        return (StatusCode::FORBIDDEN, "graph_management.edit required").into_response();
+    }
+    let Some(db) = &state.db else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no db").into_response();
+    };
+    if !graph_visible(db, &user, id).await {
+        return (StatusCode::FORBIDDEN, "graph out of scope").into_response();
+    }
+    let action = form.get("action").cloned().unwrap_or_default();
+    let device_id: Option<i64> = sqlx::query_scalar("SELECT device_id FROM graphs WHERE id=$1")
+        .bind(id).fetch_optional(db).await.ok().flatten().flatten();
+    if action.starts_with("Reset") {
+        let _ = sqlx::query("UPDATE graphs SET title_manual=false WHERE id=$1")
+            .bind(id).execute(db).await;
+        if let Some(d) = device_id {
+            titles::rerender_device_titles(db, d).await;
+        }
+        auth::audit(db, user.as_ref(), "", "graph_title_dynamic",
+            &format!("graph {id}"), &client_ip(&headers)).await;
+        return axum::response::Redirect::to(&format!(
+            "/admin/graphs?msg={}", urlencoding(&format!("Graph {id}: dynamic title restored"))
+        )).into_response();
+    }
+    let title = form.get("title").cloned().unwrap_or_default().trim().to_string();
+    if title.is_empty() {
+        return axum::response::Redirect::to(&format!("/admin/graphs/{id}/title")).into_response();
+    }
+    let _ = sqlx::query("UPDATE graphs SET title=$2, title_manual=true WHERE id=$1")
+        .bind(id).bind(&title).execute(db).await;
+    auth::audit(db, user.as_ref(), "", "graph_title_manual",
+        &format!("graph {id}"), &client_ip(&headers)).await;
+    axum::response::Redirect::to(&format!(
+        "/admin/graphs?msg={}", urlencoding(&format!("Graph {id}: manual title saved"))
+    )).into_response()
+}
+
 async fn settings_page(
     State(state): State<AppState>,
     Extension(user): Extension<Option<CurrentUser>>,
@@ -3062,6 +3216,8 @@ async fn settings_page(
     );
     let spike_section =
         spike_settings_section(&state, &user, params.contains_key("spike_saved")).await;
+    let metadata_section =
+        metadata_settings_section(&state, &user, params.contains_key("metadata_saved")).await;
     let mut html = table_page(
         &state,
         &user,
@@ -3081,7 +3237,7 @@ async fn settings_page(
     html.0 = html.0.replace(
         "<h1>Settings</h1>",
         &format!(
-            "<h1>Settings</h1>{tabs}{spike_section}{alarm_section}<h2>Imported Cacti Settings</h2>"
+            "<h1>Settings</h1>{tabs}{metadata_section}{spike_section}{alarm_section}<h2>Imported Cacti Settings</h2>"
         ),
     );
     html
@@ -5125,7 +5281,8 @@ async fn favicon() -> ([(header::HeaderName, &'static str); 1], &'static [u8]) {
 pub fn spawn_background(db: PgPool) {
     tokio::spawn(backup::scheduler_loop(db.clone()));
     tokio::spawn(telegram::daemon_loop(db.clone()));
-    tokio::spawn(reports::evaluator_loop(db));
+    tokio::spawn(reports::evaluator_loop(db.clone()));
+    tokio::spawn(titles::scheduler_loop(db));
 }
 
 pub fn router() -> Router {
@@ -5258,6 +5415,18 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/api/menu", get(menu_api))
         .route("/admin/graphs", get(graph_management_page))
         .route("/admin/graphs/bulk", axum::routing::post(graph_bulk_submit))
+        .route(
+            "/admin/graphs/{id}/title",
+            get(graph_title_page).post(graph_title_submit),
+        )
+        .route(
+            "/admin/devices/{id}/refresh-metadata",
+            axum::routing::post(device_refresh_metadata),
+        )
+        .route(
+            "/admin/settings/metadata-refresh",
+            axum::routing::post(metadata_settings_save),
+        )
         .route(
             "/admin/graphs/{id}/swap",
             axum::routing::post(graph_swap_submit),
@@ -5811,7 +5980,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 30);
+        assert_eq!(h.migrations, 31);
     }
 
     #[test]

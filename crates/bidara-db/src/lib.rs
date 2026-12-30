@@ -163,6 +163,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0030_tplink_olt_switch_templates",
         include_str!("../migrations/0030_tplink_olt_switch_templates.sql"),
     ),
+    (
+        "0031_dynamic_graph_titles",
+        include_str!("../migrations/0031_dynamic_graph_titles.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -171,7 +175,7 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 30);
+        assert_eq!(MIGRATIONS.len(), 31);
         assert!(MIGRATIONS[26].1.contains("Cisco Nexus"));
         assert!(MIGRATIONS[24].1.contains("Juniper Junos"));
         assert!(MIGRATIONS[24].1.contains("ZTE ZXROS"));
