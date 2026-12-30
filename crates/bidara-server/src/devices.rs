@@ -1585,6 +1585,52 @@ fn with_port(mut sp: GraphSpec, alias: &str, idx: i64) -> GraphSpec {
     sp
 }
 
+/// Pasang description port (ifAlias) ke semua spec per-port yang
+/// belum punya: traffic, errors, status, SFP DOM Rx/Tx, module
+/// health — dicocokkan dari nama interface di judul graph
+/// (nama terpanjang menang, batas kata spasi/akhir judul).
+fn attach_port_descriptions(
+    specs: &mut [GraphSpec],
+    if_names: &HashMap<i64, String>,
+    alias_map: &HashMap<i64, String>,
+) {
+    let mut ports: Vec<(&i64, &String, &String)> = if_names
+        .iter()
+        .filter_map(|(idx, name)| {
+            let alias = alias_map.get(idx)?;
+            if name.len() < 3 || alias.trim().is_empty() {
+                None
+            } else {
+                Some((idx, name, alias))
+            }
+        })
+        .collect();
+    ports.sort_by_key(|(_, name, _)| std::cmp::Reverse(name.len()));
+    for sp in specs.iter_mut() {
+        if !sp.port_description.trim().is_empty() {
+            continue;
+        }
+        for (idx, name, alias) in &ports {
+            let title = &sp.title;
+            let matched = title.match_indices(name.as_str()).any(|(pos, _)| {
+                let before_ok = pos == 0
+                    || title[..pos].ends_with(|c: char| c.is_whitespace() || c == '-');
+                let after = &title[pos + name.len()..];
+                let after_ok = after.is_empty()
+                    || after.starts_with(|c: char| c.is_whitespace() || c == '(');
+                before_ok && after_ok
+            });
+            if matched {
+                sp.port_description = alias.trim().to_string();
+                if sp.if_index.is_none() {
+                    sp.if_index = Some(**idx);
+                }
+                break;
+            }
+        }
+    }
+}
+
 fn ss(name: &str, ds_type: &str, oid: String, multiplier: Option<f64>, label: &str) -> SeriesSpec {
     SeriesSpec {
         name: name.to_string(),
@@ -4769,6 +4815,7 @@ async fn discover(
             return Err(format!("no items discovered — first SNMP walk failed: {e}"));
         }
     }
+    attach_port_descriptions(&mut specs, &if_names, &alias_map);
     Ok((dev, specs, notes))
 }
 
@@ -5821,7 +5868,7 @@ pub fn acl_allows(user: &Option<CurrentUser>, device_id: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        bgp_state_label, cegatan_specs, cisco_nexus_specs, create_graphs_bar, create_one_graph,
+        attach_port_descriptions, bgp_state_label, cegatan_specs, cisco_nexus_specs, create_graphs_bar, create_one_graph,
         device_form_html, fingerprint_from_parts, fmt_wib, format_uptime, group_specs,
         juniper_bgp_specs, juniper_dom_specs, juniper_health_specs, mikrotik_dom_specs,
         probe_alert_html, route_count_spec, snmp_value_display, spec, ss, validate_query_oid,
@@ -5833,6 +5880,51 @@ mod tests {
     };
     use bidara_poller::snmp::SnmpValue;
     use std::collections::HashMap;
+
+    #[test]
+    fn attach_port_descriptions_covers_dom_and_traffic() {
+        let if_names: HashMap<i64, String> =
+            [(501, "et-0/0/2".to_owned()), (502, "et-0/0/20".to_owned())]
+                .into_iter()
+                .collect();
+        let alias: HashMap<i64, String> = [
+            (501, "Uplink to peer A".to_owned()),
+            (502, "Uplink to peer B".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let mut specs = vec![
+            spec(
+                "jnx_dom_rx:501".into(),
+                "Juniper — SFP DOM (Rx/Tx dBm)",
+                "MX204 - SFP DOM - et-0/0/2 Rx".into(),
+                String::new(),
+                "Juniper SFP DOM",
+                vec![],
+            ),
+            spec(
+                "iface:502".into(),
+                "Interfaces",
+                "MX204 - Traffic - et-0/0/20".into(),
+                String::new(),
+                "Interface - Traffic (bits/sec)",
+                vec![],
+            ),
+            spec(
+                "cpu".into(),
+                "System",
+                "MX204 - CPU Utilization".into(),
+                String::new(),
+                "Host MIB - CPU Utilization",
+                vec![],
+            ),
+        ];
+        attach_port_descriptions(&mut specs, &if_names, &alias);
+        assert_eq!(specs[0].port_description, "Uplink to peer A");
+        assert_eq!(specs[0].if_index, Some(501));
+        assert_eq!(specs[1].port_description, "Uplink to peer B");
+        assert_eq!(specs[2].port_description, "");
+    }
 
     /// Baris walk fixture: base + kolom + suffix index.
     fn row(base: &[u32], col: u32, suffix: &[u32], v: SnmpValue) -> (Vec<u32>, SnmpValue) {
