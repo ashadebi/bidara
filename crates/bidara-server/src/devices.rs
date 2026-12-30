@@ -79,6 +79,8 @@ pub(crate) struct DeviceRow {
     has_v3_priv: bool,
     metrics_url: String,
     has_metrics_token: bool,
+    metrics_source: String,
+    metrics_oid: String,
     host_template_name: String,
 }
 
@@ -94,6 +96,8 @@ async fn load_device(db: &PgPool, id: i64) -> Option<DeviceRow> {
                 COALESCE(snmp_v3_priv_password_enc,'')<>'' AS has_v3_priv, \
                 COALESCE(metrics_url,'') AS metrics_url, \
                 COALESCE(metrics_token_enc,'')<>'' AS has_metrics_token, \
+                COALESCE(metrics_source,'http') AS metrics_source, \
+                COALESCE(metrics_oid,'') AS metrics_oid, \
                 COALESCE((SELECT name FROM host_templates t \
                           WHERE t.id=devices.host_template_id),'') AS host_template_name \
          FROM devices WHERE id=$1",
@@ -129,6 +133,8 @@ async fn load_device(db: &PgPool, id: i64) -> Option<DeviceRow> {
         has_v3_priv: r.get("has_v3_priv"),
         metrics_url: r.get("metrics_url"),
         has_metrics_token: r.get("has_metrics_token"),
+        metrics_source: r.get("metrics_source"),
+        metrics_oid: r.get("metrics_oid"),
         host_template_name: r.get("host_template_name"),
     })
 }
@@ -254,6 +260,14 @@ fn device_form_html(
             esc(name)
         );
     }
+    let d = if d.metrics_source.is_empty() {
+        DeviceRow {
+            metrics_source: "http".into(),
+            ..d
+        }
+    } else {
+        d
+    };
     let community_note = if d.has_community {
         "saved (encrypted) — leave blank to keep"
     } else {
@@ -401,22 +415,46 @@ fn device_form_html(
         <div id=\"snmp-query-result\" class=\"snmp-result\" hidden></div>\
         </section>\
         <h2>Cegatan DNS Metrics</h2>\
-        <p>For the <b>Cegatan DNS</b> host template: Bidara scrapes the \
-        Cegatan dashboard Prometheus <span class=\"mono\">/metrics</span> \
-        endpoint every poller cycle (QPS first, plus cache, response codes, \
-        health, CPU/RAM/disk). Leave the URL empty to use \
-        <span class=\"mono\">http://&lt;hostname&gt;:8080/metrics</span>. \
-        The Cegatan host must allow this Bidara host in its metrics \
-        allowlist, or set a metrics Bearer token there and paste it here.</p>\
+        <p>For the <b>Cegatan DNS</b> host template (QPS first, plus cache, \
+        response codes, health, CPU/RAM/disk). Choose where Bidara reads \
+        the DNS counters from:</p>\
+        <div class=\"row\"><label>Metrics Source</label>\
+        <select name=\"metrics_source\">\
+        <option value=\"http\"{ms_http}>Dashboard /metrics (HTTP scrape)</option>\
+        <option value=\"snmp_extend\"{ms_snmp}>Backend only — SNMP extend (no dashboard)</option>\
+        </select></div>\
         <div class=\"row\"><label>Metrics URL</label>\
         <input name=\"metrics_url\" size=\"50\" value=\"{metrics_url}\" \
-        placeholder=\"http://dns-host:8080/metrics\"></div>\
+        placeholder=\"http://dns-host:8080/metrics\"> \
+        (HTTP source only; empty = http://&lt;hostname&gt;:8080/metrics. \
+        The Cegatan host must allow this Bidara host in its metrics \
+        allowlist, or set a metrics Bearer token there and paste it below.)</div>\
         <div class=\"row\"><label>Metrics Token</label>\
         <input name=\"metrics_token\" type=\"password\" size=\"40\" autocomplete=\"new-password\"> \
         ({metrics_token_note}; stored encrypted, never shown again)</div>\
+        <div class=\"row\"><label>Extend OID</label>\
+        <input name=\"metrics_oid\" size=\"50\" value=\"{metrics_oid}\" \
+        placeholder=\"{extend_oid_default}\"> \
+        (SNMP extend source only; empty = default token \"cegatan\". \
+        Uses this device's SNMP version/community above — same agent \
+        as CPU/RAM/disk/interface, no extra port.)</div>\
         <div class=\"row\"><label></label>\
         <button type=\"button\" id=\"test-cegatan\">Test Cegatan Metrics</button> \
         <span id=\"test-cegatan-result\"></span></div>\
+        <details class=\"cegatan-backend-only\"><summary>Backend-only install (no dashboard): one-time setup on the DNS host</summary>\
+        <p>dnsdist/Unbound have no SNMP agent of their own and host SNMP \
+        alone has no DNS QPS, so a tiny net-snmp <span class=\"mono\">extend</span> \
+        script reads dnsdist + Unbound locally and Bidara polls it over SNMP:</p>\
+        <ol><li>Install net-snmp on the DNS host and enable SNMP for this device above.</li>\
+        <li>Copy <span class=\"mono\">deploy/cegatan-snmp/cegatan-stats.py</span> from the Bidara repo to \
+        <span class=\"mono\">/usr/local/bin/cegatan-stats.py</span>, make it executable. \
+        It reads the dnsdist web API on 127.0.0.1:8083 (api key file \
+        <span class=\"mono\">/etc/dnsdist/api.key</span> if present) and \
+        <span class=\"mono\">unbound-control stats_noreset</span> — the snmpd user needs \
+        read access to that key file and the unbound-control socket.</li>\
+        <li>Add to <span class=\"mono\">snmpd.conf</span>: \
+        <span class=\"mono\">extend cegatan /usr/local/bin/cegatan-stats.py</span>, restart snmpd.</li>\
+        <li>Pick \"Backend only — SNMP extend\" above, Test, Save, then Create Graphs.</li></ol></details>\
         {backup_section}\
         <div id=\"save-loading\" class=\"save-loading\" hidden role=\"status\">\
         <span class=\"spinner\" aria-hidden=\"true\"></span>\
@@ -477,6 +515,12 @@ fn device_form_html(
             "not set"
         },
         metrics_url = esc(&d.metrics_url),
+        metrics_oid = esc(&d.metrics_oid),
+        extend_oid_default = bidara_core::cegatan::extend_oid(
+            bidara_core::cegatan::DEFAULT_EXTEND_NAME
+        ),
+        ms_http = sel(&d.metrics_source, "http"),
+        ms_snmp = sel(&d.metrics_source, "snmp_extend"),
         metrics_token_note = if d.has_metrics_token {
             "saved (encrypted) — leave blank to keep"
         } else {
@@ -703,6 +747,14 @@ async fn save_device(
     {
         return Err("Metrics URL must start with http:// or https://".into());
     }
+    let metrics_source = match f(form, "metrics_source").as_str() {
+        "snmp_extend" => "snmp_extend".to_string(),
+        _ => "http".to_string(),
+    };
+    let metrics_oid = f(form, "metrics_oid");
+    if !metrics_oid.is_empty() && parse_oid(&metrics_oid).is_none() {
+        return Err("Extend OID is not a valid OID".into());
+    }
     let tpl: Option<i64> = f(form, "host_template_id").parse().ok();
     let ping_port: Option<i64> = f(form, "ping_port").parse().ok();
     let args = (
@@ -735,8 +787,8 @@ async fn save_device(
                  ping_retries, notes, disabled, snmp_v3_username, \
                  snmp_v3_auth_protocol, snmp_v3_priv_protocol, snmp_v3_context_name, \
                  snmp_community_enc, snmp_v3_auth_password_enc, snmp_v3_priv_password_enc, \
-                 metrics_url, metrics_token_enc) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) \
+                 metrics_url, metrics_token_enc, metrics_source, metrics_oid) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26) \
                  RETURNING id",
             )
             .bind(&args.0)
@@ -763,6 +815,8 @@ async fn save_device(
             .bind(&v3_priv_enc)
             .bind(&metrics_url)
             .bind(&metrics_token_enc)
+            .bind(&metrics_source)
+            .bind(&metrics_oid)
             .fetch_one(db)
             .await
             .map_err(|e| e.to_string())?
@@ -781,6 +835,7 @@ async fn save_device(
                  snmp_v3_priv_password_enc=COALESCE($23, snmp_v3_priv_password_enc), \
                  metrics_url=$24, \
                  metrics_token_enc=COALESCE($25, metrics_token_enc), \
+                 metrics_source=$26, metrics_oid=$27, \
                  updated_at=now() WHERE id=$1",
             )
             .bind(id)
@@ -808,6 +863,8 @@ async fn save_device(
             .bind(&v3_priv_enc)
             .bind(&metrics_url)
             .bind(&metrics_token_enc)
+            .bind(&metrics_source)
+            .bind(&metrics_oid)
             .execute(db)
             .await
             .map_err(|e| e.to_string())?;
@@ -919,13 +976,13 @@ pub async fn device_duplicate(
          snmp_max_oid, availability_method, ping_method, ping_port, ping_timeout_ms, \
          ping_retries, notes, disabled, snmp_v3_username, snmp_v3_auth_protocol, \
          snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc, snmp_v3_context_name, \
-         metrics_url, metrics_token_enc) \
+         metrics_url, metrics_token_enc, metrics_source, metrics_oid) \
          SELECT host_template_id, description || ' (copy)', hostname, snmp_version, \
          snmp_community, snmp_community_enc, snmp_port, snmp_timeout_ms, snmp_retries, \
          snmp_max_oid, availability_method, ping_method, ping_port, ping_timeout_ms, \
          ping_retries, notes, TRUE, snmp_v3_username, snmp_v3_auth_protocol, \
          snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc, snmp_v3_context_name, \
-         metrics_url, metrics_token_enc \
+         metrics_url, metrics_token_enc, metrics_source, metrics_oid \
          FROM devices WHERE id=$1 RETURNING id",
     )
     .bind(id)
@@ -3387,6 +3444,77 @@ async fn fetch_cegatan_metrics(
     Ok(samples)
 }
 
+/// Catalog values from either source. Returns
+/// (values, qtypes, downstream, source_label).
+type CegatanValues = (
+    std::collections::HashMap<&'static str, f64>,
+    Vec<(String, f64)>,
+    Vec<(String, f64)>,
+    &'static str,
+);
+
+async fn fetch_cegatan_snmp_values(
+    target: &SnmpTarget,
+    oid_str: &str,
+) -> Result<std::collections::HashMap<&'static str, f64>, String> {
+    let oid = parse_oid(oid_str).ok_or("Extend OID is not a valid OID")?;
+    let mut target = target.clone();
+    target.timeout = target.timeout.max(Duration::from_secs(3));
+    target.retries = target.retries.min(1);
+    let map = target
+        .get_many(&[oid])
+        .await
+        .map_err(|e| format!("Cegatan SNMP extend: {e} (snmpd/extend installed?)"))?;
+    match map.get(oid_str) {
+        Some(SnmpValue::OctetString(text)) => {
+            let values = bidara_core::cegatan::parse_extend_output(text);
+            if values.is_empty() {
+                Err("Cegatan SNMP extend answered but no catalog key=value lines parsed".into())
+            } else {
+                Ok(values)
+            }
+        }
+        Some(_) => {
+            Err("Cegatan extend OID answered non-string (extend not installed on DNS host?)".into())
+        }
+        None => {
+            Err("Cegatan extend OID no such instance (extend not installed on DNS host?)".into())
+        }
+    }
+}
+
+fn cegatan_oid(dev: &DeviceRow) -> String {
+    if dev.metrics_oid.trim().is_empty() {
+        bidara_core::cegatan::extend_oid(bidara_core::cegatan::DEFAULT_EXTEND_NAME)
+    } else {
+        dev.metrics_oid.trim().to_string()
+    }
+}
+
+/// Discovery fetch for a saved device, either source.
+async fn fetch_cegatan_values(db: &PgPool, dev: &DeviceRow) -> Result<CegatanValues, String> {
+    if dev.metrics_source == "snmp_extend" {
+        let (_, target) = device_target(db, dev.id).await?;
+        let values = fetch_cegatan_snmp_values(&target, &cegatan_oid(dev)).await?;
+        Ok((values, Vec::new(), Vec::new(), "SNMP extend"))
+    } else {
+        let token = cegatan_token(db, dev.id).await;
+        let samples = fetch_cegatan_metrics(&cegatan_url(dev), &token).await?;
+        let values = bidara_core::cegatan::catalog_values(&samples);
+        let qtypes = bidara_core::cegatan::labeled_values(
+            &samples,
+            "cegatan_dns_queries_by_type_total",
+            "qtype",
+        );
+        let downstream = bidara_core::cegatan::labeled_values(
+            &samples,
+            "cegatan_dns_downstream_queries_total",
+            "server",
+        );
+        Ok((values, qtypes, downstream, "/metrics"))
+    }
+}
+
 fn cegatan_series(
     values: &std::collections::HashMap<&'static str, f64>,
     keys: &[(&str, &str)],
@@ -3410,11 +3538,32 @@ fn cegatan_series(
 
 /// GraphSpec Cegatan dari satu scrape. Hanya metric yang benar-benar
 /// ada yang ditawarkan; sisanya jadi catatan unsupported jujur.
+#[cfg(test)]
 fn cegatan_specs(
     dev: &DeviceRow,
     samples: &[bidara_core::cegatan::PromSample],
 ) -> (Vec<GraphSpec>, Vec<String>) {
     let values = bidara_core::cegatan::catalog_values(samples);
+    let qtypes =
+        bidara_core::cegatan::labeled_values(samples, "cegatan_dns_queries_by_type_total", "qtype");
+    let downstream = bidara_core::cegatan::labeled_values(
+        samples,
+        "cegatan_dns_downstream_queries_total",
+        "server",
+    );
+    cegatan_specs_values(dev, &values, &qtypes, &downstream, "/metrics")
+}
+
+/// Same graph items regardless of source (HTTP /metrics or SNMP
+/// extend); only the source label in details/notes differs.
+fn cegatan_specs_values(
+    dev: &DeviceRow,
+    values: &std::collections::HashMap<&'static str, f64>,
+    qtypes_in: &[(String, f64)],
+    downstream_in: &[(String, f64)],
+    source_label: &str,
+) -> (Vec<GraphSpec>, Vec<String>) {
+    let values = values.clone();
     let desc = &dev.description;
     let section = "Cegatan DNS — QPS / Cache / Health (metrics)";
     let mut specs = Vec::new();
@@ -3436,7 +3585,7 @@ fn cegatan_specs(
     add(
         "cegatan:qps",
         format!("{desc} - Cegatan DNS - QPS"),
-        "queries/allowed/drops/SERVFAIL per second (counter rate from /metrics)",
+        "queries/allowed/drops/SERVFAIL per second (counter rate)",
         "Cegatan DNS - QPS",
         cegatan_series(
             &values,
@@ -3465,8 +3614,8 @@ fn cegatan_specs(
     );
     if !values.contains_key("blocked_cdb") {
         notes.push(
-            "Cegatan DNS - Blocked (CDB) qps/%: not in /metrics today \
-             (CDB blocked lives in dnstap aggregates; /metrics blocked_total \
+            "Cegatan DNS - Blocked (CDB) qps/%: not exported by this source today \
+             (CDB blocked lives in dnstap aggregates; blocked_total \
              is dnsdist drops, graphed as Drops in the QPS graph)."
                 .into(),
         );
@@ -3514,7 +3663,7 @@ fn cegatan_specs(
     ] {
         if !values.contains_key(key) {
             notes.push(format!(
-                "Cegatan DNS - {name}: not exported by /metrics on this host."
+                "Cegatan DNS - {name}: not exported by {source_label} on this host."
             ));
         }
     }
@@ -3531,11 +3680,10 @@ fn cegatan_specs(
         &mut specs,
     );
     // Query types (dynamic labels, only when exported).
-    let qtypes =
-        bidara_core::cegatan::labeled_values(samples, "cegatan_dns_queries_by_type_total", "qtype");
+    let qtypes = qtypes_in;
     if qtypes.is_empty() {
         notes.push(
-            "Cegatan DNS - Query Types (A/AAAA/HTTPS/...): not exported by /metrics on this host."
+            "Cegatan DNS - Query Types (A/AAAA/HTTPS/...): not exported by this source on this host."
                 .into(),
         );
     } else {
@@ -3565,13 +3713,9 @@ fn cegatan_specs(
             &mut specs,
         );
     }
-    let downstream = bidara_core::cegatan::labeled_values(
-        samples,
-        "cegatan_dns_downstream_queries_total",
-        "server",
-    );
+    let downstream = downstream_in;
     if downstream.is_empty() {
-        notes.push("Cegatan DNS - Downstream backends: per-backend queries not exported by /metrics on this host.".into());
+        notes.push("Cegatan DNS - Downstream backends: per-backend queries not exported by this source on this host.".into());
     } else {
         let palette = ["00CF00", "002A97", "FF8000", "F51D30"];
         let series = downstream
@@ -3626,7 +3770,7 @@ fn cegatan_specs(
     add(
         "cegatan:host",
         format!("{desc} - Cegatan DNS - Host Load/RAM/Disk"),
-        "load1, RAM used %, disk used % from /metrics (CPU/interface via SNMP below)",
+        "load1, RAM used %, disk used % (CPU/interface via SNMP below)",
         "Cegatan DNS - Host",
         cegatan_series(
             &values,
@@ -3643,7 +3787,9 @@ fn cegatan_specs(
 }
 
 fn is_cegatan_device(dev: &DeviceRow) -> bool {
-    dev.host_template_name == "Cegatan DNS" || !dev.metrics_url.trim().is_empty()
+    dev.host_template_name == "Cegatan DNS"
+        || !dev.metrics_url.trim().is_empty()
+        || dev.metrics_source == "snmp_extend"
 }
 
 /// Test button: scrape twice ~2 s apart so live QPS is shown
@@ -3652,39 +3798,52 @@ pub async fn test_cegatan(
     State(state): State<AppState>,
     Json(form): Json<HashMap<String, String>>,
 ) -> Response {
-    let hostname = f(&form, "hostname");
-    let mut url = f(&form, "metrics_url");
-    if url.is_empty() {
-        if hostname.is_empty() {
-            return Json(serde_json::json!({"ok": false,
-                "detail": "Hostname/IP is empty and no Metrics URL set"}))
-            .into_response();
+    // Fetch catalog values twice ~2 s apart (either source) so live
+    // QPS is shown before Save.
+    let fetch = |state: AppState, form: HashMap<String, String>| async move {
+        if f(&form, "metrics_source") == "snmp_extend" {
+            let (target, _) = target_from_form(&state, &form).await?;
+            let oid = {
+                let o = f(&form, "metrics_oid");
+                if o.is_empty() {
+                    bidara_core::cegatan::extend_oid(bidara_core::cegatan::DEFAULT_EXTEND_NAME)
+                } else {
+                    o
+                }
+            };
+            fetch_cegatan_snmp_values(&target, &oid).await
+        } else {
+            let hostname = f(&form, "hostname");
+            let mut url = f(&form, "metrics_url");
+            if url.is_empty() {
+                if hostname.is_empty() {
+                    return Err("Hostname/IP is empty and no Metrics URL set".to_string());
+                }
+                url = format!("http://{hostname}:8080/metrics");
+            }
+            let mut token = f(&form, "metrics_token");
+            let device_id = f(&form, "device_id").parse::<i64>().ok().filter(|i| *i > 0);
+            if token.is_empty() {
+                if let (Some(db), Some(id)) = (&state.db, device_id) {
+                    token = cegatan_token(db, id).await;
+                }
+            }
+            let samples = fetch_cegatan_metrics(&url, &token).await?;
+            Ok(bidara_core::cegatan::catalog_values(&samples))
         }
-        url = format!("http://{hostname}:8080/metrics");
-    }
-    let mut token = f(&form, "metrics_token");
-    let device_id = f(&form, "device_id").parse::<i64>().ok().filter(|i| *i > 0);
-    if token.is_empty() {
-        if let (Some(db), Some(id)) = (&state.db, device_id) {
-            token = cegatan_token(db, id).await;
-        }
-    }
-    let first = match fetch_cegatan_metrics(&url, &token).await {
-        Ok(s) => s,
+    };
+    let v1 = match fetch(state.clone(), form.clone()).await {
+        Ok(v) => v,
         Err(e) => {
             return Json(serde_json::json!({"ok": false, "detail": e})).into_response();
         }
     };
-    let v1 = bidara_core::cegatan::catalog_values(&first);
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let qps = match fetch_cegatan_metrics(&url, &token).await {
-        Ok(second) => {
-            let v2 = bidara_core::cegatan::catalog_values(&second);
-            match (v1.get("queries"), v2.get("queries")) {
-                (Some(a), Some(b)) if b >= a => Some((b - a) / 2.0),
-                _ => None,
-            }
-        }
+    let qps = match fetch(state, form).await {
+        Ok(v2) => match (v1.get("queries"), v2.get("queries")) {
+            (Some(a), Some(b)) if b >= a => Some((b - a) / 2.0),
+            _ => None,
+        },
         Err(_) => None,
     };
     let items = v1.len();
@@ -4034,10 +4193,7 @@ fn tplink_olt_specs(
             "olt_mac_count".into(),
             "OLT — Health / PON / ONU",
             format!("{desc} - OLT Learned MAC Count"),
-            format!(
-                "dot1dTpFdb learned MACs now {}",
-                fdb_rows.len()
-            ),
+            format!("dot1dTpFdb learned MACs now {}", fdb_rows.len()),
             "TP-Link OLT - Health",
             vec![ss(
                 "mac_count",
@@ -4161,18 +4317,25 @@ fn tplink_olt_specs(
             .filter(|n| !n.is_empty())
             .or_else(|| if_names.get(&idx).cloned())
             .unwrap_or_else(|| format!("ifIndex {idx}"));
-        let numeric = |col: u32| {
-            cols.get(&col)
-                .and_then(|t| t.parse::<f64>().ok())
-        };
+        let numeric = |col: u32| cols.get(&col).and_then(|t| t.parse::<f64>().ok());
         let base = ".1.3.6.1.4.1.11863.6.96.1.7.1.1";
         if numeric(6).is_some() || numeric(5).is_some() {
             let mut series = Vec::new();
             if numeric(6).is_some() {
-                series.push(dom_series("rx_dbm", format!("{base}.6.{idx}"), None, "Rx dBm"));
+                series.push(dom_series(
+                    "rx_dbm",
+                    format!("{base}.6.{idx}"),
+                    None,
+                    "Rx dBm",
+                ));
             }
             if numeric(5).is_some() {
-                series.push(dom_series("tx_dbm", format!("{base}.5.{idx}"), None, "Tx dBm"));
+                series.push(dom_series(
+                    "tx_dbm",
+                    format!("{base}.5.{idx}"),
+                    None,
+                    "Tx dBm",
+                ));
             }
             specs.push(with_port(
                 spec(
@@ -4190,13 +4353,31 @@ fn tplink_olt_specs(
         if numeric(2).is_some() || numeric(3).is_some() || numeric(4).is_some() {
             let mut series = Vec::new();
             if numeric(2).is_some() {
-                series.push(ss("temperature", "gauge", format!("{base}.2.{idx}"), None, "Temperature C"));
+                series.push(ss(
+                    "temperature",
+                    "gauge",
+                    format!("{base}.2.{idx}"),
+                    None,
+                    "Temperature C",
+                ));
             }
             if numeric(3).is_some() {
-                series.push(ss("voltage", "gauge", format!("{base}.3.{idx}"), None, "Voltage V"));
+                series.push(ss(
+                    "voltage",
+                    "gauge",
+                    format!("{base}.3.{idx}"),
+                    None,
+                    "Voltage V",
+                ));
             }
             if numeric(4).is_some() {
-                series.push(ss("bias", "gauge", format!("{base}.4.{idx}"), None, "Bias mA"));
+                series.push(ss(
+                    "bias",
+                    "gauge",
+                    format!("{base}.4.{idx}"),
+                    None,
+                    "Bias mA",
+                ));
             }
             specs.push(with_port(
                 spec(
@@ -4253,17 +4434,35 @@ fn tplink_olt_specs(
             ),
             "TP-Link OLT - ONU",
             vec![
-                dom_series("onu_rx_dbm", format!("{base}.26.0.{port}.{onu}"), None, "ONU Rx dBm"),
-                dom_series("onu_tx_dbm", format!("{base}.27.0.{port}.{onu}"), None, "ONU Tx dBm"),
-                dom_series("olt_rx_dbm", format!("{base}.28.0.{port}.{onu}"), None, "OLT Rx dBm"),
-                ss("temperature", "gauge", format!("{base}.31.0.{port}.{onu}"), None, "Temperature C"),
+                dom_series(
+                    "onu_rx_dbm",
+                    format!("{base}.26.0.{port}.{onu}"),
+                    None,
+                    "ONU Rx dBm",
+                ),
+                dom_series(
+                    "onu_tx_dbm",
+                    format!("{base}.27.0.{port}.{onu}"),
+                    None,
+                    "ONU Tx dBm",
+                ),
+                dom_series(
+                    "olt_rx_dbm",
+                    format!("{base}.28.0.{port}.{onu}"),
+                    None,
+                    "OLT Rx dBm",
+                ),
+                ss(
+                    "temperature",
+                    "gauge",
+                    format!("{base}.31.0.{port}.{onu}"),
+                    None,
+                    "Temperature C",
+                ),
             ],
         );
         sp.default_checked = false;
-        sp.port_description = onu_desc
-            .get(&(*port, *onu))
-            .cloned()
-            .unwrap_or_default();
+        sp.port_description = onu_desc.get(&(*port, *onu)).cloned().unwrap_or_default();
         specs.push(sp);
     }
     specs
@@ -4290,10 +4489,9 @@ async fn discover(
     let mut specs: Vec<GraphSpec> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     if is_cegatan_device(&dev0) {
-        let token = cegatan_token(db, id).await;
-        match fetch_cegatan_metrics(&cegatan_url(&dev0), &token).await {
-            Ok(samples) => {
-                let (cs, cn) = cegatan_specs(&dev0, &samples);
+        match fetch_cegatan_values(db, &dev0).await {
+            Ok((values, qtypes, downstream, label)) => {
+                let (cs, cn) = cegatan_specs_values(&dev0, &values, &qtypes, &downstream, label);
                 specs.extend(cs);
                 notes.extend(cn);
             }
@@ -6731,11 +6929,11 @@ mod tests {
         format_uptime, group_specs, juniper_bgp_specs, juniper_dom_specs, juniper_health_specs,
         mikrotik_dom_specs, mikrotik_switch_specs, probe_alert_html, route_count_spec,
         snmp_value_display, spec, ss, tplink_olt_specs, validate_query_oid, vendor_from_sys_oid,
-        zte_dom_specs, CiscoRows, TpLinkOltRows, DeviceRow, DiscoveryCache, GraphSpec, SeriesSpec, SwitchRows,
-        Vendor, CISCO_CPU_BASE, CISCO_FAN_SPEED_BASE, CISCO_FAN_TRAY_BASE, CISCO_MEMPOOL_BASE,
-        CISCO_POWER_BASE, CISCO_PSU_STATUS_BASE, CISCO_SENSOR_BASE, DISCOVERY_VERSION,
-        JNX_BGP_PEER_BASE, JNX_BGP_PREFIX_BASE, JNX_DOM_LANE_BASE, JNX_DOM_MODULE_BASE,
-        JNX_OPERATING_BASE, MT_OPTICAL_BASE, ZTE_OPTICAL_BASE,
+        zte_dom_specs, CiscoRows, DeviceRow, DiscoveryCache, GraphSpec, SeriesSpec, SwitchRows,
+        TpLinkOltRows, Vendor, CISCO_CPU_BASE, CISCO_FAN_SPEED_BASE, CISCO_FAN_TRAY_BASE,
+        CISCO_MEMPOOL_BASE, CISCO_POWER_BASE, CISCO_PSU_STATUS_BASE, CISCO_SENSOR_BASE,
+        DISCOVERY_VERSION, JNX_BGP_PEER_BASE, JNX_BGP_PREFIX_BASE, JNX_DOM_LANE_BASE,
+        JNX_DOM_MODULE_BASE, JNX_OPERATING_BASE, MT_OPTICAL_BASE, ZTE_OPTICAL_BASE,
     };
     use bidara_poller::snmp::SnmpValue;
     use std::collections::HashMap;
@@ -6827,6 +7025,8 @@ mod tests {
             has_v3_priv: false,
             metrics_url: String::new(),
             has_metrics_token: false,
+            metrics_source: "http".into(),
+            metrics_oid: String::new(),
             host_template_name: "Cegatan DNS".into(),
         };
         let samples = bidara_core::cegatan::parse_prometheus(
@@ -7104,30 +7304,64 @@ mod tests {
         let olt_names: HashMap<i64, String> =
             [(114689, "gpon 1/0/1".to_string())].into_iter().collect();
         let port_info = vec![
-            (vec![1,3,6,1,4,1,11863,6,100,1,1,2,1,3,0,1], SnmpValue::OctetString("GPON 1/0/1".into())),
-            (vec![1,3,6,1,4,1,11863,6,100,1,1,2,1,5,0,1], SnmpValue::Integer(62)),
+            (
+                vec![1, 3, 6, 1, 4, 1, 11863, 6, 100, 1, 1, 2, 1, 3, 0, 1],
+                SnmpValue::OctetString("GPON 1/0/1".into()),
+            ),
+            (
+                vec![1, 3, 6, 1, 4, 1, 11863, 6, 100, 1, 1, 2, 1, 5, 0, 1],
+                SnmpValue::Integer(62),
+            ),
         ];
         let ddm = vec![
-            (vec![1,3,6,1,4,1,11863,6,96,1,7,1,1,1,114689], SnmpValue::OctetString("GPON 1/0/1".into())),
-            (vec![1,3,6,1,4,1,11863,6,96,1,7,1,1,5,114689], SnmpValue::OctetString("7.16".into())),
-            (vec![1,3,6,1,4,1,11863,6,96,1,7,1,1,6,114689], SnmpValue::OctetString("-32.22".into())),
-            (vec![1,3,6,1,4,1,11863,6,96,1,7,1,1,6,49153], SnmpValue::OctetString("N/A".into())),
+            (
+                vec![1, 3, 6, 1, 4, 1, 11863, 6, 96, 1, 7, 1, 1, 1, 114689],
+                SnmpValue::OctetString("GPON 1/0/1".into()),
+            ),
+            (
+                vec![1, 3, 6, 1, 4, 1, 11863, 6, 96, 1, 7, 1, 1, 5, 114689],
+                SnmpValue::OctetString("7.16".into()),
+            ),
+            (
+                vec![1, 3, 6, 1, 4, 1, 11863, 6, 96, 1, 7, 1, 1, 6, 114689],
+                SnmpValue::OctetString("-32.22".into()),
+            ),
+            (
+                vec![1, 3, 6, 1, 4, 1, 11863, 6, 96, 1, 7, 1, 1, 6, 49153],
+                SnmpValue::OctetString("N/A".into()),
+            ),
         ];
         let onu_online = vec![
-            (vec![1,3,6,1,4,1,11863,6,100,1,7,2,1,11,0,1,0], SnmpValue::Integer(1)),
-            (vec![1,3,6,1,4,1,11863,6,100,1,7,2,1,11,0,1,1], SnmpValue::Integer(0)),
+            (
+                vec![1, 3, 6, 1, 4, 1, 11863, 6, 100, 1, 7, 2, 1, 11, 0, 1, 0],
+                SnmpValue::Integer(1),
+            ),
+            (
+                vec![1, 3, 6, 1, 4, 1, 11863, 6, 100, 1, 7, 2, 1, 11, 0, 1, 1],
+                SnmpValue::Integer(0),
+            ),
         ];
-        let onu_desc = vec![
-            (vec![1,3,6,1,4,1,11863,6,100,1,7,2,1,5,0,1,0], SnmpValue::OctetString("CLIENT-EXAMPLE".into())),
-        ];
-        let onu_rx = vec![
-            (vec![1,3,6,1,4,1,11863,6,100,1,7,2,1,26,0,1,0], SnmpValue::OctetString("-22.36".into())),
-        ];
-        let olt = tplink_olt_specs("OLT", &olt_names, &TpLinkOltRows {
-            health_rows: &health, fdb_rows: &fdb, port_info_rows: &port_info,
-            ddm_rows: &ddm, onu_online_rows: &onu_online,
-            onu_desc_rows: &onu_desc, onu_rx_rows: &onu_rx,
-        });
+        let onu_desc = vec![(
+            vec![1, 3, 6, 1, 4, 1, 11863, 6, 100, 1, 7, 2, 1, 5, 0, 1, 0],
+            SnmpValue::OctetString("CLIENT-EXAMPLE".into()),
+        )];
+        let onu_rx = vec![(
+            vec![1, 3, 6, 1, 4, 1, 11863, 6, 100, 1, 7, 2, 1, 26, 0, 1, 0],
+            SnmpValue::OctetString("-22.36".into()),
+        )];
+        let olt = tplink_olt_specs(
+            "OLT",
+            &olt_names,
+            &TpLinkOltRows {
+                health_rows: &health,
+                fdb_rows: &fdb,
+                port_info_rows: &port_info,
+                ddm_rows: &ddm,
+                onu_online_rows: &onu_online,
+                onu_desc_rows: &onu_desc,
+                onu_rx_rows: &onu_rx,
+            },
+        );
         let titles: Vec<&str> = olt.iter().map(|s| s.title.as_str()).collect();
         assert!(titles.contains(&"OLT - OLT CPU Utilization"));
         assert!(titles.contains(&"OLT - OLT Temperature"));
@@ -7716,6 +7950,8 @@ mod tests {
             has_v3_priv: false,
             metrics_url: String::new(),
             has_metrics_token: false,
+            metrics_source: "http".into(),
+            metrics_oid: String::new(),
             host_template_name: String::new(),
         };
         let sp = GraphSpec {

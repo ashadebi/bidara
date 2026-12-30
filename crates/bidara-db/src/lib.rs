@@ -171,6 +171,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0032_graph_manual_description",
         include_str!("../migrations/0032_graph_manual_description.sql"),
     ),
+    (
+        "0033_cegatan_snmp_extend",
+        include_str!("../migrations/0033_cegatan_snmp_extend.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -179,7 +183,8 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 32);
+        assert_eq!(MIGRATIONS.len(), 33);
+        assert!(MIGRATIONS[32].1.contains("snmp_extend"));
         assert!(MIGRATIONS[26].1.contains("Cisco Nexus"));
         assert!(MIGRATIONS[24].1.contains("Juniper Junos"));
         assert!(MIGRATIONS[24].1.contains("ZTE ZXROS"));

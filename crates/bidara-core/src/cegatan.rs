@@ -197,14 +197,7 @@ pub const CEGATAN_METRICS: &[CegatanMetric] = &[
         "Unbound up",
         "1=up",
     ),
-    m(
-        "bird_up",
-        "cegatan_bird_up",
-        "",
-        "gauge",
-        "BIRD up",
-        "1=up",
-    ),
+    m("bird_up", "cegatan_bird_up", "", "gauge", "BIRD up", "1=up"),
     m(
         "bgp_established",
         "cegatan_bgp_established",
@@ -455,5 +448,64 @@ cegatan_dns_queries_by_type_total{qtype=\"A\"} 90
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].label("server"), Some("a\"b"));
         assert_eq!(samples[0].value, 7.0);
+    }
+}
+
+/// Default net-snmp extend token for backend-only installs.
+pub const DEFAULT_EXTEND_NAME: &str = "cegatan";
+
+/// nsExtendOutputFull OID for an extend token name:
+/// .1.3.6.1.4.1.8072.1.3.2.3.1.2.<len>.<ascii...>
+#[must_use]
+pub fn extend_oid(name: &str) -> String {
+    let mut oid = String::from(".1.3.6.1.4.1.8072.1.3.2.3.1.2");
+    oid.push_str(&format!(".{}", name.len()));
+    for b in name.bytes() {
+        oid.push_str(&format!(".{b}"));
+    }
+    oid
+}
+
+/// Parse backend-only SNMP extend output: one `key=value` per line,
+/// keys are catalog keys (queries, allowed, drops, cache_hits, ...).
+/// Unknown keys and non-finite values are ignored, never fabricated.
+#[must_use]
+pub fn parse_extend_output(text: &str) -> HashMap<&'static str, f64> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let Ok(value) = value.trim().parse::<f64>() else {
+            continue;
+        };
+        if !value.is_finite() {
+            continue;
+        }
+        if let Some(metric) = metric_by_key(key.trim()) {
+            out.insert(metric.key, value);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod extend_tests {
+    use super::*;
+
+    #[test]
+    fn extend_oid_and_parse() {
+        assert_eq!(
+            extend_oid("cegatan"),
+            ".1.3.6.1.4.1.8072.1.3.2.3.1.2.7.99.101.103.97.116.97.110"
+        );
+        let values = parse_extend_output(
+            "queries=123456\nallowed=120000\ndrops=3456\ncache_hit_pct=73.5\nbogus=1\nnxdomain=NaN\n",
+        );
+        assert_eq!(values.get("queries"), Some(&123456.0));
+        assert_eq!(values.get("drops"), Some(&3456.0));
+        assert_eq!(values.get("cache_hit_pct"), Some(&73.5));
+        assert!(!values.contains_key("nxdomain"));
+        assert_eq!(values.len(), 4);
     }
 }

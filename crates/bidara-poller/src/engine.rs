@@ -128,6 +128,8 @@ struct Item {
     snmp_port: i32,
     metrics_url: String,
     metrics_token: String,
+    metrics_source: String,
+    metrics_oid: String,
     targets: Vec<SeriesTarget>,
 }
 
@@ -342,6 +344,8 @@ async fn load_items(pool: &PgPool, cfg: &EngineConfig) -> Result<Vec<Item>, sqlx
                 COALESCE(d.snmp_port,161) AS snmp_port, \
                 COALESCE(d.metrics_url,'') AS metrics_url, \
                 COALESCE(d.metrics_token_enc,'') AS metrics_token_enc, \
+                COALESCE(d.metrics_source,'http') AS metrics_source, \
+                COALESCE(d.metrics_oid,'') AS metrics_oid, \
                 s.id AS series_id, s.name AS series_name, s.ds_type, \
                 s.min_value, s.max_value, s.heartbeat_secs \
          FROM poller_items p \
@@ -392,6 +396,8 @@ async fn load_items(pool: &PgPool, cfg: &EngineConfig) -> Result<Vec<Item>, sqlx
                 snmp_port: r.get("snmp_port"),
                 metrics_url: r.get("metrics_url"),
                 metrics_token: decrypt_community(&r.get::<String, _>("metrics_token_enc")),
+                metrics_source: r.get("metrics_source"),
+                metrics_oid: r.get("metrics_oid"),
                 targets: Vec::new(),
             });
         }
@@ -852,13 +858,115 @@ async fn job_local(item: Item) -> Vec<Outcome> {
     }
 }
 
+/// Backend-only Cegatan (no dashboard): one SNMP GET of the
+/// net-snmp extend output OID per device per cycle; the extend
+/// script on the DNS host reads dnsdist web API + unbound-control
+/// locally and prints catalog key=value counters. Host CPU/RAM/
+/// disk/interface stay on normal SNMP items — same agent, no
+/// extra port, no SSH credentials in Bidara.
+async fn job_cegatan_snmp(items: Vec<Item>, cfg: Arc<EngineConfig>) -> Vec<Outcome> {
+    let first = items[0].clone();
+    let oid_str = if first.metrics_oid.trim().is_empty() {
+        bidara_core::cegatan::extend_oid(bidara_core::cegatan::DEFAULT_EXTEND_NAME)
+    } else {
+        first.metrics_oid.trim().to_string()
+    };
+    let Some(oid) = parse_oid(&oid_str) else {
+        return items
+            .iter()
+            .map(|i| Outcome::err(i, false, "cegatan extend OID invalid".to_string()))
+            .collect();
+    };
+    let mut target = match resolve_target(&first, &cfg).await {
+        Ok(t) => t,
+        Err(e) => {
+            return items
+                .iter()
+                .map(|i| Outcome::err(i, false, format!("cegatan snmp: {e}")))
+                .collect()
+        }
+    };
+    // Extend script runs dnsdist+unbound queries on the host; give
+    // it more room than a plain OID get, still bounded.
+    target.timeout = target.timeout.max(Duration::from_secs(3));
+    target.retries = target.retries.min(1);
+    let text = match target.get_many(&[oid]).await {
+        Ok(map) => match map.get(&oid_str) {
+            Some(SnmpValue::OctetString(t)) => t.clone(),
+            Some(_) => {
+                return items
+                    .iter()
+                    .map(|i| {
+                        Outcome::err(
+                            i,
+                            false,
+                            "cegatan extend OID answered non-string (extend not installed?)"
+                                .to_string(),
+                        )
+                    })
+                    .collect()
+            }
+            None => {
+                return items
+                    .iter()
+                    .map(|i| {
+                        Outcome::err(
+                            i,
+                            false,
+                            "cegatan extend OID no such instance (extend not installed?)"
+                                .to_string(),
+                        )
+                    })
+                    .collect()
+            }
+        },
+        Err(e) => {
+            return items
+                .iter()
+                .map(|i| Outcome::err(i, false, format!("cegatan snmp extend: {e}")))
+                .collect()
+        }
+    };
+    let values = bidara_core::cegatan::parse_extend_output(&text);
+    if values.is_empty() {
+        return items
+            .iter()
+            .map(|i| {
+                Outcome::err(
+                    i,
+                    false,
+                    "cegatan extend output had no catalog key=value lines".to_string(),
+                )
+            })
+            .collect();
+    }
+    items
+        .iter()
+        .map(|item| {
+            let key = item.arg1.trim().strip_prefix("cegatan:").unwrap_or("");
+            match (values.get(key).copied(), item.targets.first()) {
+                (Some(v), Some(target)) => Outcome::ok(item, vec![sample_for(target, v, 64)]),
+                (Some(_), None) => Outcome::err(item, true, "no series for poller item (orphan)"),
+                (None, _) => Outcome::err(
+                    item,
+                    false,
+                    format!("cegatan metric '{key}' absent from SNMP extend output"),
+                ),
+            }
+        })
+        .collect()
+}
+
 /// Cegatan DNS: satu scrape HTTP /metrics per device per siklus,
 /// semua item action=3 device itu dipetakan dari hasil scrape yang
 /// sama. Timeout keras 5 dtk: host DNS mati tidak menahan siklus.
 /// Counter -> QPS lewat compute_rate yang sama (wrap/reset aman:
 /// reset menghasilkan rate mustahil yang dibuang spike killer).
-async fn job_cegatan(items: Vec<Item>) -> Vec<Outcome> {
+async fn job_cegatan(items: Vec<Item>, cfg: Arc<EngineConfig>) -> Vec<Outcome> {
     let first = items[0].clone();
+    if first.metrics_source == "snmp_extend" {
+        return job_cegatan_snmp(items, cfg).await;
+    }
     let url = if first.metrics_url.trim().is_empty() {
         format!("http://{}:8080/metrics", first.hostname)
     } else {
@@ -1088,7 +1196,7 @@ pub async fn run_cycle(
             .entry(device_id)
             .or_insert_with(|| Arc::new(Semaphore::new(cfg.per_device)))
             .clone();
-        jobs.push((Some(sem), Box::pin(job_cegatan(list))));
+        jobs.push((Some(sem), Box::pin(job_cegatan(list, cfg.clone()))));
     }
 
     let mut join = tokio::task::JoinSet::new();

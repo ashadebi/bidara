@@ -399,6 +399,18 @@ services are configured by environment variables:
   and per-downstream series — are listed as unsupported in Create
   Graphs, never fabricated, and appear automatically if a future
   exporter publishes them.
+  **Backend-only install (no dashboard)?** `/metrics` is served by
+  the dashboard, and dnsdist/Unbound have no SNMP agent of their
+  own — host SNMP alone has no DNS QPS. Pick **Metrics Source:
+  Backend only — SNMP extend** on the device instead: install the
+  small net-snmp extend script from
+  [`deploy/cegatan-snmp/`](deploy/cegatan-snmp/README.md) on the
+  DNS host (reads dnsdist web API + `unbound-control` locally,
+  prints `key=value` counters), and Bidara polls that one OID with
+  the device's normal SNMP credentials — same agent as
+  CPU/RAM/disk/interface, no extra port, same QPS/cache/health
+  graphs. Step-by-step setup is in that folder's README and in the
+  device form.
 
 ## External API (`/api/v1`)
 
