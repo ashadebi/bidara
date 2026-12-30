@@ -85,6 +85,58 @@ pub fn derive_template(title: &str, meta: &TitleMeta) -> String {
     tpl
 }
 
+/// Label state BGP (BGP4-MIB bgpPeerState / jnxBgpM2PeerState).
+fn bgp_state_label(state: f64) -> String {
+    match state as i64 {
+        1 => "idle".into(),
+        2 => "connect".into(),
+        3 => "active".into(),
+        4 => "opensent".into(),
+        5 => "openconfirm".into(),
+        6 => "established".into(),
+        other => format!("state {other}"),
+    }
+}
+
+/// Baris description kecil peer BGP: "ASxxxxx · established".
+/// Description konfigurasi peer tidak terekspos SNMP (jnxBgpM2PeerTable
+/// dan BGP4-MIB tidak punya kolom description), jadi identitas yang
+/// terekspos yang ditampilkan; nama manual per graph tetap menang.
+fn bgp_description(state: f64, remote_as: Option<f64>) -> String {
+    match remote_as {
+        Some(asn) if asn > 0.0 => format!("AS{asn:.0} · {}", bgp_state_label(state)),
+        _ => bgp_state_label(state),
+    }
+}
+
+/// OID (state, remote AS) untuk spec_key graph BGP yang sudah ada:
+/// Juniper `jnx_bgp:<index suffix>` (jnxBgpM2PeerTable col 2/13) dan
+/// generik `bgp_peer:<ipv4>` (BGP4-MIB bgpPeerState/bgpPeerRemoteAs).
+fn bgp_peer_oids(spec_key: &str) -> Option<(Vec<u32>, Vec<u32>)> {
+    if let Some(suffix) = spec_key.strip_prefix("jnx_bgp:") {
+        let idx: Option<Vec<u32>> = suffix.split('.').map(|p| p.parse().ok()).collect();
+        let idx = idx.filter(|v: &Vec<u32>| !v.is_empty())?;
+        let base = [1, 3, 6, 1, 4, 1, 2636, 5, 1, 1, 2, 1, 1, 1];
+        let mut state = base.to_vec();
+        state.push(2);
+        state.extend_from_slice(&idx);
+        let mut remote_as = base.to_vec();
+        remote_as.push(13);
+        remote_as.extend_from_slice(&idx);
+        Some((state, remote_as))
+    } else if let Some(peer) = spec_key.strip_prefix("bgp_peer:") {
+        let ip: Option<Vec<u32>> = peer.split('.').map(|p| p.parse().ok()).collect();
+        let ip = ip.filter(|v: &Vec<u32>| v.len() == 4)?;
+        let mut state = vec![1, 3, 6, 1, 2, 1, 15, 3, 1, 2];
+        state.extend_from_slice(&ip);
+        let mut remote_as = vec![1, 3, 6, 1, 2, 1, 15, 3, 1, 9];
+        remote_as.extend_from_slice(&ip);
+        Some((state, remote_as))
+    } else {
+        None
+    }
+}
+
 pub struct RefreshReport {
     pub oids_requested: usize,
     pub changed: usize,
@@ -173,7 +225,24 @@ pub async fn refresh_device_metadata(db: &PgPool, device_id: i64) -> RefreshRepo
     .fetch_all(db)
     .await
     .unwrap_or_default();
-    if if_indexes.is_empty() && vlan_ids.is_empty() {
+    // Graph BGP yang sudah ada: description peer (AS + state) ikut
+    // di-refresh supaya graph lama ter-backfill tanpa rediscovery.
+    let bgp_rows = sqlx::query(
+        "SELECT DISTINCT ON (g.id) g.spec_key, ds.id AS ds_id, \
+                COALESCE(ds.port_description,'') AS alias \
+         FROM graphs g \
+         JOIN graph_items gi ON gi.graph_id=g.id \
+         JOIN series s ON s.id=gi.series_id \
+         JOIN data_sources ds ON ds.id=s.data_source_id \
+         WHERE g.device_id=$1 \
+           AND (g.spec_key LIKE 'jnx_bgp:%' OR g.spec_key LIKE 'bgp_peer:%') \
+         ORDER BY g.id, gi.id",
+    )
+    .bind(device_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    if if_indexes.is_empty() && vlan_ids.is_empty() && bgp_rows.is_empty() {
         report.titles_updated = rerender_device_titles(db, device_id).await;
         stamp_refresh(db, device_id, 0).await;
         report.note = "no dynamic graph metadata on this device".into();
@@ -242,6 +311,66 @@ pub async fn refresh_device_metadata(db: &PgPool, device_id: i64) -> RefreshRepo
             }
             Err(_) => {
                 // Nama VLAN tidak dijawab: nama lama dipertahankan.
+            }
+        }
+    }
+    // Description peer BGP: 2 OID per peer yang graph-nya ada
+    // (state + remote AS), GET batch seperti nama interface.
+    // manual_description graph tidak disentuh dan tetap menang di
+    // tampilan; yang di-update hanya port_description data source.
+    if !bgp_rows.is_empty() {
+        let mut wanted: Vec<(i64, String, Vec<u32>, Vec<u32>)> = Vec::new();
+        for r in &bgp_rows {
+            let spec_key: String = r.get::<Option<String>, _>("spec_key").unwrap_or_default();
+            if let Some((state_oid, as_oid)) = bgp_peer_oids(&spec_key) {
+                wanted.push((r.get("ds_id"), r.get("alias"), state_oid, as_oid));
+            }
+        }
+        let mut values: HashMap<String, f64> = HashMap::new();
+        let mut bgp_answered = true;
+        for chunk in wanted.chunks(25) {
+            let mut oids: Vec<Vec<u32>> = Vec::new();
+            for (_, _, state_oid, as_oid) in chunk {
+                oids.push(state_oid.clone());
+                oids.push(as_oid.clone());
+            }
+            report.oids_requested += oids.len();
+            match target.get_many(&oids).await {
+                Ok(map) => {
+                    for (oid, value) in map {
+                        if let Some(n) = value.as_f64() {
+                            values.insert(oid, n);
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Device tidak menjawab: lewati, coba interval berikut.
+                    bgp_answered = false;
+                    break;
+                }
+            }
+        }
+        if bgp_answered {
+            let oid_key = |oid: &[u32]| {
+                oid.iter()
+                    .map(|n| format!(".{n}"))
+                    .collect::<String>()
+            };
+            for (ds_id, alias, state_oid, as_oid) in &wanted {
+                let Some(state) = values.get(&oid_key(state_oid)) else {
+                    continue;
+                };
+                let desc = bgp_description(*state, values.get(&oid_key(as_oid)).copied());
+                if desc != *alias
+                    && sqlx::query("UPDATE data_sources SET port_description=$2 WHERE id=$1")
+                        .bind(ds_id)
+                        .bind(&desc)
+                        .execute(db)
+                        .await
+                        .is_ok()
+                {
+                    report.changed += 1;
+                }
             }
         }
     }
@@ -357,7 +486,10 @@ pub async fn scheduler_loop(db: PgPool) {
         let due: Vec<i64> = sqlx::query_scalar(
             "SELECT DISTINCT d.id FROM devices d \
              JOIN graphs g ON g.device_id=d.id \
-             WHERE g.title_template IS NOT NULL AND NOT d.disabled \
+             WHERE (g.title_template IS NOT NULL \
+                    OR g.spec_key LIKE 'jnx_bgp:%' \
+                    OR g.spec_key LIKE 'bgp_peer:%') \
+               AND NOT d.disabled \
                AND (d.metadata_refreshed_at IS NULL \
                     OR d.metadata_refreshed_at < now() - make_interval(mins => $1))",
         )
@@ -426,6 +558,24 @@ mod tests {
             render_title(&tpl, &m2),
             "SW1 - Traffic - sfp1.CLIENT-AB (Client AB uplink)"
         );
+    }
+
+    #[test]
+    fn bgp_peer_oids_and_description() {
+        let (state, remote_as) =
+            bgp_peer_oids("jnx_bgp:0.1.192.0.2.1.1.192.0.2.2").unwrap();
+        assert_eq!(
+            state,
+            vec![1, 3, 6, 1, 4, 1, 2636, 5, 1, 1, 2, 1, 1, 1, 2, 0, 1, 192, 0, 2, 1, 1, 192, 0, 2, 2]
+        );
+        assert_eq!(remote_as[14], 13);
+        let (state, remote_as) = bgp_peer_oids("bgp_peer:192.0.2.2").unwrap();
+        assert_eq!(state, vec![1, 3, 6, 1, 2, 1, 15, 3, 1, 2, 192, 0, 2, 2]);
+        assert_eq!(remote_as[9], 9);
+        assert!(bgp_peer_oids("traffic:1").is_none());
+        assert!(bgp_peer_oids("jnx_bgp:").is_none());
+        assert_eq!(bgp_description(6.0, Some(64513.0)), "AS64513 · established");
+        assert_eq!(bgp_description(3.0, None), "active");
     }
 
     #[test]
