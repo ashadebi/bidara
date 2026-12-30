@@ -167,6 +167,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0031_dynamic_graph_titles",
         include_str!("../migrations/0031_dynamic_graph_titles.sql"),
     ),
+    (
+        "0032_graph_manual_description",
+        include_str!("../migrations/0032_graph_manual_description.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -175,7 +179,7 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 31);
+        assert_eq!(MIGRATIONS.len(), 32);
         assert!(MIGRATIONS[26].1.contains("Cisco Nexus"));
         assert!(MIGRATIONS[24].1.contains("Juniper Junos"));
         assert!(MIGRATIONS[24].1.contains("ZTE ZXROS"));

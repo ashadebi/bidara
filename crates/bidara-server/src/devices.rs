@@ -3224,17 +3224,27 @@ fn juniper_bgp_specs(
         let local_text = local_as
             .map(|n| format!(", local AS{n:.0}"))
             .unwrap_or_default();
-        specs.push(spec(
+        // JUNIPER-BGP4V2-MIB jnxBgpM2PeerTable (14 kolom) tidak punya
+        // kolom description/group: description konfigurasi peer Junos
+        // tidak terekspos SNMP. Baris kecil di bawah judul memakai
+        // identitas yang terekspos: remote AS + state. Nama peer bisa
+        // diisi manual per graph (manual_description, tidak ditimpa).
+        let mut sp = spec(
             format!("jnx_bgp:{}", suffix_join(&suffix)),
             "Juniper — BGP Peers",
             title,
             format!(
-                "peer {peer_ip}, remote {as_text}{local_text}, established, {}",
+                "peer {peer_ip}, remote {as_text}{local_text}, established, {}. \
+                 Peer description is not exposed via SNMP (jnxBgpM2PeerTable \
+                 has no description column); set a manual description on \
+                 the graph if you want the peer name shown.",
                 counts.join("; ")
             ),
             "Routing - BGP/OSPF Peers",
             series,
-        ));
+        );
+        sp.port_description = format!("{as_text} · established");
+        specs.push(sp);
     }
     if total > 0 {
         let mut note = format!(
@@ -5453,6 +5463,20 @@ async fn discover(
         &[1, 3, 6, 1, 2, 1, 15, 3, 1, 2],
     )
     .await;
+    // bgpPeerRemoteAs (col 9) untuk baris description kecil.
+    let bgp_remote_as: HashMap<String, f64> = walk_gated(
+        &target,
+        run_generic_routing,
+        &[1, 3, 6, 1, 2, 1, 15, 3, 1, 9],
+    )
+    .await
+    .iter()
+    .filter_map(|(oid, v)| {
+        if oid.len() < 4 { return None; }
+        let peer = oid[oid.len() - 4..].iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+        v.as_f64().map(|n| (peer, n))
+    })
+    .collect();
     for (oid, v) in &bgp {
         if oid.len() < 4 {
             continue;
@@ -5463,7 +5487,7 @@ async fn discover(
             .collect::<Vec<_>>()
             .join(".");
         let state = v.as_f64().unwrap_or(0.0);
-        specs.push(spec(
+        let mut sp = spec(
             format!("bgp_peer:{peer}"),
             "Routing — BGP / OSPF Peers",
             format!("{desc} - BGP Peer {peer} - State"),
@@ -5476,10 +5500,28 @@ async fn discover(
                 None,
                 "BGP State",
             )],
-        ));
+        );
+        // BGP4-MIB tidak punya kolom description/comment peer:
+        // baris kecil = remote AS + state; nama manual per graph.
+        sp.port_description = match bgp_remote_as.get(&peer) {
+            Some(asn) => format!("AS{asn:.0} · {}", bgp_state_label(state)),
+            None => bgp_state_label(state).to_string(),
+        };
+        specs.push(sp);
     }
     if run_generic_routing && bgp.is_empty() {
-        notes.push("BGP peers: BGP4-MIB bgpPeerTable did not answer.".into());
+        if vendor == Some(Vendor::Mikrotik) {
+            notes.push(
+                "BGP peers: RouterOS SNMP has no BGP peer table \
+                 (MIKROTIK-MIB has no mtxrBgpPeerTable and BGP4-MIB \
+                 bgpPeerTable did not answer), so peer name/comment \
+                 and prefix counts are not available via SNMP; they \
+                 exist only in the RouterOS CLI/REST API."
+                    .into(),
+            );
+        } else {
+            notes.push("BGP peers: BGP4-MIB bgpPeerTable did not answer.".into());
+        }
     }
 
     // OSPF neighbor state (OSPF-MIB ospfNbrState: 8=full) per neighbor.
@@ -5604,7 +5646,7 @@ impl DiscoveryCache {
 /// Nexus SFP DOM/health + QFX health) supaya cache
 /// lama terinvalidasi dan Create Graphs menawarkan item baru tanpa
 /// user harus Refresh manual.
-const DISCOVERY_VERSION: &str = "5";
+const DISCOVERY_VERSION: &str = "6";
 
 fn fingerprint_from_parts(parts: &[String]) -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -7544,6 +7586,7 @@ mod tests {
             "{}",
             specs[0].detail
         );
+        assert_eq!(specs[0].port_description, "AS64513 · established");
         assert_eq!(specs[1].title, "MX - BGP Prefixes - 2001:db8::1");
         assert_eq!(notes.len(), 1);
         assert!(

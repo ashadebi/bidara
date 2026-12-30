@@ -1601,11 +1601,12 @@ fn graph_desc_html(title: &str, desc: Option<&str>) -> String {
 
 /// Subquery description port graph: data source pertama (via
 /// graph_items -> series) yang port_description-nya terisi.
-const PORT_DESC_SQL: &str = "(SELECT ds.port_description FROM graph_items gi \
+const PORT_DESC_SQL: &str = "COALESCE(NULLIF(g.manual_description,''), \
+     (SELECT ds.port_description FROM graph_items gi \
      JOIN series s ON s.id=gi.series_id \
      JOIN data_sources ds ON ds.id=s.data_source_id \
      WHERE gi.graph_id=g.id AND COALESCE(ds.port_description,'')<>'' \
-     ORDER BY gi.sequence, gi.id LIMIT 1)";
+     ORDER BY gi.sequence, gi.id LIMIT 1))";
 
 /// Nomor halaman dari query `page` (1-based, minimal 1).
 fn page_param(params: &HashMap<String, String>) -> i64 {
@@ -3115,7 +3116,7 @@ async fn graph_title_page(
     }
     let row = sqlx::query(
         "SELECT title, COALESCE(title_template,'') AS tpl, title_manual, \
-                COALESCE(spec_key,'') AS spec_key FROM graphs WHERE id=$1",
+                COALESCE(spec_key,'') AS spec_key, COALESCE(manual_description,'') AS manual_desc FROM graphs WHERE id=$1",
     ).bind(id).fetch_optional(db).await.ok().flatten();
     let Some(r) = row else {
         return (StatusCode::NOT_FOUND, "graph not found").into_response();
@@ -3123,6 +3124,7 @@ async fn graph_title_page(
     let title: String = r.get("title");
     let tpl: String = r.get("tpl");
     let manual: bool = r.get("title_manual");
+    let manual_desc: String = r.get("manual_desc");
     let can = user.as_ref().is_some_and(|u| u.can("graph_management.edit"));
     let mode = if manual {
         "Manual title — metadata refresh will not overwrite it."
@@ -3136,6 +3138,9 @@ async fn graph_title_page(
          <form method=\"post\" action=\"/admin/graphs/{id}/title\">\
          <div class=\"row\"><label>Graph title</label>\
          <input name=\"title\" size=\"70\" value=\"{}\"{}></div>\
+         <div class=\"row\"><label>Description under title (manual)</label>\
+         <input name=\"manual_description\" size=\"70\" value=\"{}\"{} \
+         placeholder=\"e.g. peer name — empty uses discovered description\"></div>\
          <div class=\"row\"><label>Title pattern</label>\
          <input size=\"70\" value=\"{}\" disabled></div>\
          <div class=\"row\"><label></label>\
@@ -3145,6 +3150,7 @@ async fn graph_title_page(
          <p>Placeholders: {{device}} {{ifName}} {{ifAlias}} {{vlan_id}} {{vlan_name}}. \
          Saving a manual title stops automatic updates; Reset to dynamic resumes them.</p>",
         esc(&title), if can { "" } else { " disabled" },
+        esc(&manual_desc), if can { "" } else { " disabled" },
         esc(&tpl),
         if can { "" } else { " disabled" }, if can { "" } else { " disabled" },
     );
@@ -3168,6 +3174,10 @@ async fn graph_title_submit(
         return (StatusCode::FORBIDDEN, "graph out of scope").into_response();
     }
     let action = form.get("action").cloned().unwrap_or_default();
+    if let Some(md) = form.get("manual_description") {
+        let _ = sqlx::query("UPDATE graphs SET manual_description=NULLIF($2,'') WHERE id=$1")
+            .bind(id).bind(md.trim()).execute(db).await;
+    }
     let device_id: Option<i64> = sqlx::query_scalar("SELECT device_id FROM graphs WHERE id=$1")
         .bind(id).fetch_optional(db).await.ok().flatten().flatten();
     if action.starts_with("Reset") {
@@ -5980,7 +5990,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 31);
+        assert_eq!(h.migrations, 32);
     }
 
     #[test]
