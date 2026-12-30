@@ -1192,13 +1192,18 @@ fn compute_rate(sample: &SampleOut, prev: Option<(i64, f64)>, cycle_ts: i64) -> 
     if !value.is_finite() {
         return None;
     }
+    // Batas 0 = tidak diset (konvensi impor Cacti): series gauge
+    // negatif lama (sinyal dBm, suhu) dengan min_value 0/NULL tidak
+    // boleh tiba-tiba dibuang. Batas bukan-nol ditegakkan apa adanya,
+    // termasuk min negatif eksplisit (SFP DOM -60..15 dBm: lantai
+    // no-signal -40 tetap lolos, sentinel di bawah -60 dibuang).
     if let Some(max) = sample.max_value {
-        if max > 0.0 && value > max {
+        if max != 0.0 && value > max {
             return None;
         }
     }
     if let Some(min) = sample.min_value {
-        if min > 0.0 && value < min {
+        if min != 0.0 && value < min {
             return None;
         }
     }
@@ -1321,6 +1326,31 @@ mod tests {
             }
         };
         assert_eq!(compute_rate(&gauge, None, 60), None);
+        // Gauge negatif (SFP DOM dBm) dengan min/max eksplisit -60..15
+        // (satuan raw series; builder DOM menyimpan batas raw-scaled
+        // untuk centi/milli-dBm): nilai normal + lantai no-signal -40
+        // lolos, sentinel di luar rentang dibuang.
+        let dom = |raw: f64| SampleOut {
+            series_id: 2,
+            raw,
+            wrap_bits: 64,
+            ds_type: "gauge".into(),
+            min_value: Some(-60.0),
+            max_value: Some(15.0),
+            heartbeat_secs: 120,
+        };
+        assert_eq!(compute_rate(&dom(-11.06), None, 60), Some(-11.06));
+        assert_eq!(compute_rate(&dom(-40.0), None, 60), Some(-40.0));
+        assert_eq!(compute_rate(&dom(-999.0), None, 60), None);
+        assert_eq!(compute_rate(&dom(99.0), None, 60), None);
+        // Regresi legacy: min_value 0 (impor Cacti) tidak membuang
+        // gauge negatif yang sah.
+        let legacy = SampleOut {
+            min_value: Some(0.0),
+            max_value: Some(0.0),
+            ..dom(-70.0)
+        };
+        assert_eq!(compute_rate(&legacy, None, 60), Some(-70.0));
     }
 
     #[test]

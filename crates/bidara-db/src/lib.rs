@@ -139,6 +139,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0024_graph_swap_in_out",
         include_str!("../migrations/0024_graph_swap_in_out.sql"),
     ),
+    (
+        "0025_juniper_zte_sfp_templates",
+        include_str!("../migrations/0025_juniper_zte_sfp_templates.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -147,7 +151,9 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 24);
+        assert_eq!(MIGRATIONS.len(), 25);
+        assert!(MIGRATIONS[24].1.contains("Juniper Junos"));
+        assert!(MIGRATIONS[24].1.contains("ZTE ZXROS"));
         assert!(MIGRATIONS[0].1.contains("CREATE TABLE devices"));
         assert!(MIGRATIONS[1].1.contains("create_hypertable"));
         assert!(MIGRATIONS[2].1.contains("CREATE TABLE plugins"));

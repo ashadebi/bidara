@@ -5215,7 +5215,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 24);
+        assert_eq!(h.migrations, 25);
     }
 
     #[test]
