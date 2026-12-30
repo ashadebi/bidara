@@ -376,6 +376,29 @@ services are configured by environment variables:
 - **Client/support access**: User Management → role + permission
   matrix; assign devices/trees to clients so they only see their own
   traffic.
+- **Monitor a Cegatan DNS host** (host template **Cegatan DNS**):
+  add the device with that template, set **Metrics URL** to the
+  Cegatan dashboard Prometheus endpoint
+  (`http://<dns-host>:8080/metrics`; empty = that default from the
+  hostname) and the optional metrics Bearer token (stored
+  encrypted). The Cegatan host must allow the Bidara host in its
+  `[metrics]` allowlist, or use the token. **Test Cegatan Metrics**
+  scrapes twice and shows live QPS before saving. Create Graphs
+  then offers, QPS first and pre-checked: DNS QPS
+  (queries/allowed/drops/SERVFAIL per second), cache
+  hits/misses/recursed, health (dnsdist/Unbound/BIRD up, BGP, RTBH
+  routes, CDB entries, sync age) and host load/RAM/disk from
+  `/metrics`, plus the usual SNMP CPU/RAM/storage/interface items
+  when SNMP is enabled (SNMP may stay "Not in use" for a
+  metrics-only device). Collection is a native Rust poller item
+  (action 3, one bounded 5 s scrape per device per 60 s cycle,
+  counter→rate with wrap/reset protection). Items the exporter
+  does not provide — CDB blocked QPS/% (dnstap-only today;
+  `/metrics` `blocked_total` is dnsdist drops and is graphed as
+  Drops), NXDOMAIN/REFUSED/timeouts, latency avg/p95, per-qtype
+  and per-downstream series — are listed as unsupported in Create
+  Graphs, never fabricated, and appear automatically if a future
+  exporter publishes them.
 
 ## External API (`/api/v1`)
 

@@ -285,6 +285,7 @@ pub const MENU: &[MenuItem] = &[
     },
 ];
 
+pub mod cegatan;
 pub mod plugin;
 
 #[cfg(test)]

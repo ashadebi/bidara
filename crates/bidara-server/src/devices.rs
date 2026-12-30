@@ -77,6 +77,9 @@ struct DeviceRow {
     v3_context_name: String,
     has_v3_auth: bool,
     has_v3_priv: bool,
+    metrics_url: String,
+    has_metrics_token: bool,
+    host_template_name: String,
 }
 
 async fn load_device(db: &PgPool, id: i64) -> Option<DeviceRow> {
@@ -88,7 +91,11 @@ async fn load_device(db: &PgPool, id: i64) -> Option<DeviceRow> {
                 (COALESCE(snmp_community,'')<>'' OR COALESCE(snmp_community_enc,'')<>'') AS has_community, \
                 snmp_v3_username, snmp_v3_auth_protocol, snmp_v3_priv_protocol, snmp_v3_context_name, \
                 COALESCE(snmp_v3_auth_password_enc,'')<>'' AS has_v3_auth, \
-                COALESCE(snmp_v3_priv_password_enc,'')<>'' AS has_v3_priv \
+                COALESCE(snmp_v3_priv_password_enc,'')<>'' AS has_v3_priv, \
+                COALESCE(metrics_url,'') AS metrics_url, \
+                COALESCE(metrics_token_enc,'')<>'' AS has_metrics_token, \
+                COALESCE((SELECT name FROM host_templates t \
+                          WHERE t.id=devices.host_template_id),'') AS host_template_name \
          FROM devices WHERE id=$1",
     )
     .bind(id)
@@ -120,6 +127,9 @@ async fn load_device(db: &PgPool, id: i64) -> Option<DeviceRow> {
         v3_context_name: r.get("snmp_v3_context_name"),
         has_v3_auth: r.get("has_v3_auth"),
         has_v3_priv: r.get("has_v3_priv"),
+        metrics_url: r.get("metrics_url"),
+        has_metrics_token: r.get("has_metrics_token"),
+        host_template_name: r.get("host_template_name"),
     })
 }
 
@@ -384,6 +394,23 @@ fn device_form_html(
         <button type=\"button\" id=\"snmp-query-run\">Run query</button></div>\
         <div id=\"snmp-query-result\" class=\"snmp-result\" hidden></div>\
         </section>\
+        <h2>Cegatan DNS Metrics</h2>\
+        <p>For the <b>Cegatan DNS</b> host template: Bidara scrapes the \
+        Cegatan dashboard Prometheus <span class=\"mono\">/metrics</span> \
+        endpoint every poller cycle (QPS first, plus cache, response codes, \
+        health, CPU/RAM/disk). Leave the URL empty to use \
+        <span class=\"mono\">http://&lt;hostname&gt;:8080/metrics</span>. \
+        The Cegatan host must allow this Bidara host in its metrics \
+        allowlist, or set a metrics Bearer token there and paste it here.</p>\
+        <div class=\"row\"><label>Metrics URL</label>\
+        <input name=\"metrics_url\" size=\"50\" value=\"{metrics_url}\" \
+        placeholder=\"http://dns-host:8080/metrics\"></div>\
+        <div class=\"row\"><label>Metrics Token</label>\
+        <input name=\"metrics_token\" type=\"password\" size=\"40\" autocomplete=\"new-password\"> \
+        ({metrics_token_note}; stored encrypted, never shown again)</div>\
+        <div class=\"row\"><label></label>\
+        <button type=\"button\" id=\"test-cegatan\">Test Cegatan Metrics</button> \
+        <span id=\"test-cegatan-result\"></span></div>\
         {backup_section}\
         <div id=\"save-loading\" class=\"save-loading\" hidden role=\"status\">\
         <span class=\"spinner\" aria-hidden=\"true\"></span>\
@@ -439,6 +466,12 @@ fn device_form_html(
             "not set"
         },
         v3_priv_note = if d.has_v3_priv {
+            "saved (encrypted) — leave blank to keep"
+        } else {
+            "not set"
+        },
+        metrics_url = esc(&d.metrics_url),
+        metrics_token_note = if d.has_metrics_token {
             "saved (encrypted) — leave blank to keep"
         } else {
             "not set"
@@ -526,6 +559,14 @@ const TEST_JS: &str = r#"
   document.addEventListener('click',function(e){
     var a=e.target.closest?e.target.closest('a.btn-create-graphs'):null;
     if(a){a.classList.add('is-loading');a.textContent='Loading Create Graphs…';}
+  });
+  var cb=document.getElementById('test-cegatan');
+  if(cb) cb.addEventListener('click',async function(){
+    var out=document.getElementById('test-cegatan-result'); out.textContent='Testing…';
+    try{
+      var j=await post('/admin/devices/test-cegatan');
+      out.textContent=(j.ok?'OK — ':'Failed — ')+(j.detail||'');
+    }catch(e){out.textContent='Failed — '+e.message;}
   });
   var pb=document.getElementById('test-ping');
   if(pb) pb.addEventListener('click',async function(){
@@ -643,6 +684,14 @@ async fn save_device(
     let community_enc = enc("snmp_community")?;
     let v3_auth_enc = enc("snmp_v3_auth_password")?;
     let v3_priv_enc = enc("snmp_v3_priv_password")?;
+    let metrics_token_enc = enc("metrics_token")?;
+    let metrics_url = f(form, "metrics_url");
+    if !metrics_url.is_empty()
+        && !metrics_url.starts_with("http://")
+        && !metrics_url.starts_with("https://")
+    {
+        return Err("Metrics URL must start with http:// or https://".into());
+    }
     let tpl: Option<i64> = f(form, "host_template_id").parse().ok();
     let ping_port: Option<i64> = f(form, "ping_port").parse().ok();
     let args = (
@@ -674,8 +723,9 @@ async fn save_device(
                  availability_method, ping_method, ping_port, ping_timeout_ms, \
                  ping_retries, notes, disabled, snmp_v3_username, \
                  snmp_v3_auth_protocol, snmp_v3_priv_protocol, snmp_v3_context_name, \
-                 snmp_community_enc, snmp_v3_auth_password_enc, snmp_v3_priv_password_enc) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) \
+                 snmp_community_enc, snmp_v3_auth_password_enc, snmp_v3_priv_password_enc, \
+                 metrics_url, metrics_token_enc) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) \
                  RETURNING id",
             )
             .bind(&args.0)
@@ -700,6 +750,8 @@ async fn save_device(
             .bind(&community_enc)
             .bind(&v3_auth_enc)
             .bind(&v3_priv_enc)
+            .bind(&metrics_url)
+            .bind(&metrics_token_enc)
             .fetch_one(db)
             .await
             .map_err(|e| e.to_string())?
@@ -716,6 +768,8 @@ async fn save_device(
                  snmp_community=CASE WHEN $21 IS NULL THEN snmp_community ELSE NULL END, \
                  snmp_v3_auth_password_enc=COALESCE($22, snmp_v3_auth_password_enc), \
                  snmp_v3_priv_password_enc=COALESCE($23, snmp_v3_priv_password_enc), \
+                 metrics_url=$24, \
+                 metrics_token_enc=COALESCE($25, metrics_token_enc), \
                  updated_at=now() WHERE id=$1",
             )
             .bind(id)
@@ -741,6 +795,8 @@ async fn save_device(
             .bind(&community_enc)
             .bind(&v3_auth_enc)
             .bind(&v3_priv_enc)
+            .bind(&metrics_url)
+            .bind(&metrics_token_enc)
             .execute(db)
             .await
             .map_err(|e| e.to_string())?;
@@ -851,12 +907,14 @@ pub async fn device_duplicate(
          snmp_community, snmp_community_enc, snmp_port, snmp_timeout_ms, snmp_retries, \
          snmp_max_oid, availability_method, ping_method, ping_port, ping_timeout_ms, \
          ping_retries, notes, disabled, snmp_v3_username, snmp_v3_auth_protocol, \
-         snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc, snmp_v3_context_name) \
+         snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc, snmp_v3_context_name, \
+         metrics_url, metrics_token_enc) \
          SELECT host_template_id, description || ' (copy)', hostname, snmp_version, \
          snmp_community, snmp_community_enc, snmp_port, snmp_timeout_ms, snmp_retries, \
          snmp_max_oid, availability_method, ping_method, ping_port, ping_timeout_ms, \
          ping_retries, notes, TRUE, snmp_v3_username, snmp_v3_auth_protocol, \
-         snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc, snmp_v3_context_name \
+         snmp_v3_auth_password_enc, snmp_v3_priv_protocol, snmp_v3_priv_password_enc, snmp_v3_context_name, \
+         metrics_url, metrics_token_enc \
          FROM devices WHERE id=$1 RETURNING id",
     )
     .bind(id)
@@ -1461,6 +1519,12 @@ struct SeriesSpec {
     /// Pengali formula graph (CDEF): bytes->bits 8, KB->bytes 1024, dll.
     multiplier: Option<f64>,
     label: String,
+    #[serde(default)]
+    color: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -1471,6 +1535,8 @@ struct GraphSpec {
     detail: String,
     graph_template: String,
     series: Vec<SeriesSpec>,
+    #[serde(default = "default_true")]
+    default_checked: bool,
 }
 
 fn spec(
@@ -1488,6 +1554,7 @@ fn spec(
         detail,
         graph_template: graph_template.to_string(),
         series,
+        default_checked: true,
     }
 }
 
@@ -1498,6 +1565,7 @@ fn ss(name: &str, ds_type: &str, oid: String, multiplier: Option<f64>, label: &s
         oid,
         multiplier,
         label: label.to_string(),
+        color: None,
     }
 }
 
@@ -1538,14 +1606,413 @@ fn text_map(rows: &[(Vec<u32>, SnmpValue)]) -> HashMap<i64, String> {
         .collect()
 }
 
+// ---------- Cegatan DNS template: /metrics discovery + test ----------
+
+fn cegatan_url(dev: &DeviceRow) -> String {
+    if dev.metrics_url.trim().is_empty() {
+        format!("http://{}:8080/metrics", dev.hostname)
+    } else {
+        dev.metrics_url.trim().to_string()
+    }
+}
+
+async fn cegatan_token(db: &PgPool, id: i64) -> String {
+    let enc: Option<String> =
+        sqlx::query_scalar("SELECT COALESCE(metrics_token_enc,'') FROM devices WHERE id=$1")
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    match enc {
+        Some(e) if !e.is_empty() => secrets::decrypt(&e).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Scrape Cegatan /metrics (timeout keras 5 dtk). Error tidak pernah
+/// memuat URL/token.
+async fn fetch_cegatan_metrics(
+    url: &str,
+    token: &str,
+) -> Result<Vec<bidara_core::cegatan::PromSample>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let mut req = client.get(url);
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            "Cegatan metrics timeout after 5 s".to_string()
+        } else if e.is_connect() {
+            "Cegatan metrics connect failed (host/port/allowlist?)".to_string()
+        } else {
+            "Cegatan metrics request failed".to_string()
+        }
+    })?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Cegatan metrics HTTP {} (allowlist/token?)",
+            resp.status()
+        ));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|_| "Cegatan metrics body read failed".to_string())?;
+    let samples = bidara_core::cegatan::parse_prometheus(&body);
+    if samples.is_empty() {
+        return Err("Cegatan metrics endpoint answered but no Prometheus samples parsed".into());
+    }
+    Ok(samples)
+}
+
+fn cegatan_series(
+    values: &std::collections::HashMap<&'static str, f64>,
+    keys: &[(&str, &str)],
+) -> Vec<SeriesSpec> {
+    keys.iter()
+        .filter_map(|(key, color)| {
+            let metric = bidara_core::cegatan::metric_by_key(key)?;
+            values.get(key)?;
+            let mut s = ss(
+                key,
+                metric.ds_type,
+                format!("cegatan:{key}"),
+                None,
+                metric.label_text,
+            );
+            s.color = Some((*color).to_string());
+            Some(s)
+        })
+        .collect()
+}
+
+/// GraphSpec Cegatan dari satu scrape. Hanya metric yang benar-benar
+/// ada yang ditawarkan; sisanya jadi catatan unsupported jujur.
+fn cegatan_specs(
+    dev: &DeviceRow,
+    samples: &[bidara_core::cegatan::PromSample],
+) -> (Vec<GraphSpec>, Vec<String>) {
+    let values = bidara_core::cegatan::catalog_values(samples);
+    let desc = &dev.description;
+    let section = "Cegatan DNS — QPS / Cache / Health (metrics)";
+    let mut specs = Vec::new();
+    let mut notes = Vec::new();
+    let add = |key: &str,
+               title: String,
+               detail: &str,
+               tpl: &str,
+               series: Vec<SeriesSpec>,
+               checked: bool,
+               specs: &mut Vec<GraphSpec>| {
+        if !series.is_empty() {
+            let mut sp = spec(key.into(), section, title, detail.into(), tpl, series);
+            sp.default_checked = checked;
+            specs.push(sp);
+        }
+    };
+    // QPS first, default checked: the key graph.
+    add(
+        "cegatan:qps",
+        format!("{desc} - Cegatan DNS - QPS"),
+        "queries/allowed/drops/SERVFAIL per second (counter rate from /metrics)",
+        "Cegatan DNS - QPS",
+        cegatan_series(
+            &values,
+            &[
+                ("queries", "00CF00"),
+                ("allowed", "002A97"),
+                ("responses", "FF8000"),
+                ("drops", "F51D30"),
+                ("servfail", "7C3AED"),
+            ],
+        ),
+        true,
+        &mut specs,
+    );
+    add(
+        "cegatan:blocked",
+        format!("{desc} - Cegatan DNS - Blocked (CDB)"),
+        "CDB spoof-blocked qps + blocked % (only when exporter provides it)",
+        "Cegatan DNS - Blocked",
+        cegatan_series(
+            &values,
+            &[("blocked_cdb", "F51D30"), ("blocked_pct", "FF8000")],
+        ),
+        false,
+        &mut specs,
+    );
+    if !values.contains_key("blocked_cdb") {
+        notes.push(
+            "Cegatan DNS - Blocked (CDB) qps/%: not in /metrics today \
+             (CDB blocked lives in dnstap aggregates; /metrics blocked_total \
+             is dnsdist drops, graphed as Drops in the QPS graph)."
+                .into(),
+        );
+    }
+    add(
+        "cegatan:cache",
+        format!("{desc} - Cegatan DNS - Cache"),
+        "Unbound cache hits / misses / recursed qps + hit % when exported",
+        "Cegatan DNS - Cache",
+        cegatan_series(
+            &values,
+            &[
+                ("cache_hits", "00CF00"),
+                ("cache_misses", "F51D30"),
+                ("recursed", "002A97"),
+                ("cache_hit_pct", "FF8000"),
+            ],
+        ),
+        true,
+        &mut specs,
+    );
+    add(
+        "cegatan:rcodes",
+        format!("{desc} - Cegatan DNS - Response Codes"),
+        "SERVFAIL/NXDOMAIN/REFUSED/timeouts qps when exported",
+        "Cegatan DNS - Response Codes",
+        cegatan_series(
+            &values,
+            &[
+                ("servfail", "F51D30"),
+                ("nxdomain", "FF8000"),
+                ("refused", "7C3AED"),
+                ("timeouts", "002A97"),
+            ],
+        ),
+        false,
+        &mut specs,
+    );
+    for (key, name) in [
+        ("nxdomain", "NXDOMAIN"),
+        ("refused", "REFUSED"),
+        ("timeouts", "timeouts/no-answer"),
+        ("latency_avg_ms", "latency avg"),
+        ("latency_p95_ms", "latency p95"),
+    ] {
+        if !values.contains_key(key) {
+            notes.push(format!(
+                "Cegatan DNS - {name}: not exported by /metrics on this host."
+            ));
+        }
+    }
+    add(
+        "cegatan:latency",
+        format!("{desc} - Cegatan DNS - Latency"),
+        "average / p95 latency ms when exported",
+        "Cegatan DNS - Latency",
+        cegatan_series(
+            &values,
+            &[("latency_avg_ms", "002A97"), ("latency_p95_ms", "F51D30")],
+        ),
+        false,
+        &mut specs,
+    );
+    // Query types (dynamic labels, only when exported).
+    let qtypes =
+        bidara_core::cegatan::labeled_values(samples, "cegatan_dns_queries_by_type_total", "qtype");
+    if qtypes.is_empty() {
+        notes.push(
+            "Cegatan DNS - Query Types (A/AAAA/HTTPS/...): not exported by /metrics on this host."
+                .into(),
+        );
+    } else {
+        let palette = ["00CF00", "002A97", "FF8000", "F51D30", "7C3AED", "0E7490"];
+        let series = qtypes
+            .iter()
+            .enumerate()
+            .map(|(i, (qtype, _))| {
+                let mut s = ss(
+                    &format!("qtype_{}", qtype.to_lowercase()),
+                    "counter",
+                    format!("cegatan:qtype:{qtype}"),
+                    None,
+                    qtype,
+                );
+                s.color = Some(palette[i % palette.len()].to_string());
+                s
+            })
+            .collect();
+        add(
+            "cegatan:qtypes",
+            format!("{desc} - Cegatan DNS - Query Types"),
+            "queries per second by qtype",
+            "Cegatan DNS - Query Types",
+            series,
+            false,
+            &mut specs,
+        );
+    }
+    let downstream = bidara_core::cegatan::labeled_values(
+        samples,
+        "cegatan_dns_downstream_queries_total",
+        "server",
+    );
+    if downstream.is_empty() {
+        notes.push("Cegatan DNS - Downstream backends: per-backend queries not exported by /metrics on this host.".into());
+    } else {
+        let palette = ["00CF00", "002A97", "FF8000", "F51D30"];
+        let series = downstream
+            .iter()
+            .enumerate()
+            .map(|(i, (server, _))| {
+                let safe: String = server
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let mut s = ss(
+                    &format!("downstream_{safe}"),
+                    "counter",
+                    format!("cegatan:downstream:{server}"),
+                    None,
+                    server,
+                );
+                s.color = Some(palette[i % palette.len()].to_string());
+                s
+            })
+            .collect();
+        add(
+            "cegatan:downstream",
+            format!("{desc} - Cegatan DNS - Downstream"),
+            "queries per second per downstream backend",
+            "Cegatan DNS - Downstream",
+            series,
+            false,
+            &mut specs,
+        );
+    }
+    add(
+        "cegatan:health",
+        format!("{desc} - Cegatan DNS - Health"),
+        "dnsdist/Unbound/BIRD up, BGP, RTBH routes, CDB entries, sync age",
+        "Cegatan DNS - Health",
+        cegatan_series(
+            &values,
+            &[
+                ("dnsdist_up", "00CF00"),
+                ("unbound_up", "002A97"),
+                ("bird_up", "FF8000"),
+                ("bgp_established", "7C3AED"),
+                ("rtbh_routes", "0E7490"),
+                ("cdb_entries", "F51D30"),
+                ("sync_age", "64748B"),
+            ],
+        ),
+        true,
+        &mut specs,
+    );
+    add(
+        "cegatan:host",
+        format!("{desc} - Cegatan DNS - Host Load/RAM/Disk"),
+        "load1, RAM used %, disk used % from /metrics (CPU/interface via SNMP below)",
+        "Cegatan DNS - Host",
+        cegatan_series(
+            &values,
+            &[
+                ("load1", "002A97"),
+                ("mem_used_pct", "F51D30"),
+                ("disk_used_pct", "FF8000"),
+            ],
+        ),
+        true,
+        &mut specs,
+    );
+    (specs, notes)
+}
+
+fn is_cegatan_device(dev: &DeviceRow) -> bool {
+    dev.host_template_name == "Cegatan DNS" || !dev.metrics_url.trim().is_empty()
+}
+
+/// Test button: scrape twice ~2 s apart so live QPS is shown
+/// before Save. Token from form, else stored token.
+pub async fn test_cegatan(
+    State(state): State<AppState>,
+    Json(form): Json<HashMap<String, String>>,
+) -> Response {
+    let hostname = f(&form, "hostname");
+    let mut url = f(&form, "metrics_url");
+    if url.is_empty() {
+        if hostname.is_empty() {
+            return Json(serde_json::json!({"ok": false,
+                "detail": "Hostname/IP is empty and no Metrics URL set"}))
+            .into_response();
+        }
+        url = format!("http://{hostname}:8080/metrics");
+    }
+    let mut token = f(&form, "metrics_token");
+    let device_id = f(&form, "device_id").parse::<i64>().ok().filter(|i| *i > 0);
+    if token.is_empty() {
+        if let (Some(db), Some(id)) = (&state.db, device_id) {
+            token = cegatan_token(db, id).await;
+        }
+    }
+    let first = match fetch_cegatan_metrics(&url, &token).await {
+        Ok(s) => s,
+        Err(e) => {
+            return Json(serde_json::json!({"ok": false, "detail": e})).into_response();
+        }
+    };
+    let v1 = bidara_core::cegatan::catalog_values(&first);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let qps = match fetch_cegatan_metrics(&url, &token).await {
+        Ok(second) => {
+            let v2 = bidara_core::cegatan::catalog_values(&second);
+            match (v1.get("queries"), v2.get("queries")) {
+                (Some(a), Some(b)) if b >= a => Some((b - a) / 2.0),
+                _ => None,
+            }
+        }
+        Err(_) => None,
+    };
+    let items = v1.len();
+    let detail = match qps {
+        Some(q) => format!(
+            "live QPS {q:.1}, {items} catalog metrics present, \
+             dnsdist_up={} unbound_up={}",
+            v1.get("dnsdist_up").copied().unwrap_or(-1.0),
+            v1.get("unbound_up").copied().unwrap_or(-1.0)
+        ),
+        None => format!("{items} catalog metrics present (QPS needs the queries counter)"),
+    };
+    Json(serde_json::json!({"ok": true, "detail": detail, "qps": qps})).into_response()
+}
+
 /// Discovery nyata: hanya item yang dijawab device yang ditawarkan.
 async fn discover(
     db: &PgPool,
     id: i64,
 ) -> Result<(DeviceRow, Vec<GraphSpec>, Vec<String>), String> {
-    let (dev, target) = device_target(db, id).await?;
+    // Cegatan DNS first: QPS specs lead Create Graphs. SNMP items
+    // (CPU/RAM/storage/interfaces) follow when SNMP is enabled.
+    let dev0 = load_device(db, id).await.ok_or("device not found")?;
     let mut specs: Vec<GraphSpec> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
+    if is_cegatan_device(&dev0) {
+        let token = cegatan_token(db, id).await;
+        match fetch_cegatan_metrics(&cegatan_url(&dev0), &token).await {
+            Ok(samples) => {
+                let (cs, cn) = cegatan_specs(&dev0, &samples);
+                specs.extend(cs);
+                notes.extend(cn);
+            }
+            Err(e) => notes.push(format!("Cegatan DNS metrics: {e}")),
+        }
+    }
+    if dev0.snmp_version == 0 {
+        if specs.is_empty() {
+            return Err("SNMP is disabled and no Cegatan metrics items were discovered".into());
+        }
+        notes.push("SNMP is set to Not in use: host CPU/interface items need SNMP.".into());
+        return Ok((dev0, specs, notes));
+    }
+    let (dev, target) = device_target(db, id).await?;
     let desc = dev.description.clone();
 
     // --- Interface (IF-MIB ifTable + ifXTable) ---
@@ -2530,7 +2997,9 @@ async fn device_fingerprint(db: &PgPool, id: i64) -> Option<String> {
                 COALESCE(snmp_v3_auth_password_enc,'') AS v3_auth_enc, \
                 snmp_v3_priv_protocol, \
                 COALESCE(snmp_v3_priv_password_enc,'') AS v3_priv_enc, \
-                snmp_v3_context_name FROM devices WHERE id=$1",
+                snmp_v3_context_name, COALESCE(metrics_url,'') AS metrics_url, \
+                COALESCE(metrics_token_enc,'') AS metrics_token_enc \
+         FROM devices WHERE id=$1",
     )
     .bind(id)
     .fetch_optional(db)
@@ -2551,6 +3020,8 @@ async fn device_fingerprint(db: &PgPool, id: i64) -> Option<String> {
         r.get("snmp_v3_priv_protocol"),
         r.get("v3_priv_enc"),
         r.get("snmp_v3_context_name"),
+        r.get("metrics_url"),
+        r.get("metrics_token_enc"),
     ];
     Some(fingerprint_from_parts(&parts))
 }
@@ -2639,13 +3110,35 @@ async fn probe_and_discover(db: &PgPool, id: i64) -> DiscoveryCache {
         cache.error = "device not found".into();
         return cache;
     };
-    if dev.snmp_version == 0 {
+    if dev.snmp_version == 0 && !is_cegatan_device(&dev) {
         cache.status = "skipped".into();
         cache.error = "SNMP is set to Not in use on this device".into();
         cache.specs.clear();
         cache.notes.clear();
         store_discovery_cache(db, id, &cache).await;
         return cache;
+    }
+    if dev.snmp_version == 0 {
+        // Cegatan DNS over HTTP only: discovery = /metrics scrape.
+        match tokio::time::timeout(Duration::from_secs(30), discover(db, id)).await {
+            Ok(Ok((_d, specs, notes))) => {
+                cache.specs = specs;
+                cache.notes = notes;
+                cache.sys_name = "Cegatan DNS".into();
+                cache.status = "ok".into();
+                cache.error = String::new();
+            }
+            Ok(Err(e)) => {
+                cache.status = "error".into();
+                cache.error = e;
+            }
+            Err(_) => {
+                cache.status = "error".into();
+                cache.error = "Cegatan metrics discovery timed out".into();
+            }
+        }
+        store_discovery_cache(db, id, &cache).await;
+        return load_discovery_cache(db, id).await.unwrap_or(cache);
     }
     // Probe dulu: sysDescr/sysName/uptime/ifNumber.
     let probe = async {
@@ -2664,6 +3157,21 @@ async fn probe_and_discover(db: &PgPool, id: i64) -> DiscoveryCache {
     let probe_map = match tokio::time::timeout(Duration::from_secs(20), probe).await {
         Ok(Ok(map)) => map,
         Ok(Err(e)) => {
+            // Cegatan metrics may still work when SNMP does not.
+            if is_cegatan_device(&dev) {
+                if let Ok(Ok((_d, specs, notes))) =
+                    tokio::time::timeout(Duration::from_secs(30), discover(db, id)).await
+                {
+                    if !specs.is_empty() {
+                        cache.specs = specs;
+                        cache.notes = notes;
+                        cache.status = "partial".into();
+                        cache.error = format!("SNMP probe failed ({e}); Cegatan metrics OK");
+                        store_discovery_cache(db, id, &cache).await;
+                        return load_discovery_cache(db, id).await.unwrap_or(cache);
+                    }
+                }
+            }
             cache.status = "error".into();
             cache.error = e;
             store_discovery_cache(db, id, &cache).await;
@@ -3044,7 +3552,7 @@ async fn render_create_graphs(
              <td class=\"cg-detail\">{}</td>\
              <td class=\"cg-status-col\"><span class=\"cg-badge {}\">{}</span></td></tr>",
             esc(&sp.key),
-            if exists { "" } else { " checked" },
+            if exists || !sp.default_checked { "" } else { " checked" },
             esc(&sp.title),
             esc(&sp.title),
             esc(&sp.detail),
@@ -3143,13 +3651,19 @@ async fn create_one_graph(
             .await
             .ok()
             .flatten();
-    let input_method_id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM data_input_methods WHERE name='Get SNMP Data' ORDER BY id LIMIT 1",
-    )
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
+    let is_cegatan = sp.series.iter().all(|s| s.oid.starts_with("cegatan:"));
+    let input_method_name = if is_cegatan {
+        "Get Cegatan DNS Metrics (HTTP)"
+    } else {
+        "Get SNMP Data"
+    };
+    let input_method_id: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM data_input_methods WHERE name=$1 ORDER BY id LIMIT 1")
+            .bind(input_method_name)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
 
     // Data source per graph (name_cache = judul).
     let ds_id: i64 = match sqlx::query_scalar::<_, i64>(
@@ -3201,13 +3715,14 @@ async fn create_one_graph(
             .await
             .map_err(|e| e.to_string())?,
         };
-        // Poller item SNMP action 0, idempoten per (ds, series name).
+        // Poller item: SNMP action 0, Cegatan metrics action 3.
+        // Idempoten per (ds, series name, action).
         // legacy_data_source_id DS lokal = -ds_id: ruang legacy_id impor
         // Cacti tumpang tindih dengan id DS lokal, memakai +ds_id membuat
         // item ini menimpa poller item impor (bug graph tanpa data).
         sqlx::query(
             "INSERT INTO poller_items (legacy_data_source_id, data_source_id, device_id, \
-             action, hostname, rrd_name, rrd_step, arg1) VALUES (-$1,$1,$2,0,$3,$4,60,$5) \
+             action, hostname, rrd_name, rrd_step, arg1) VALUES (-$1,$1,$2,$6,$3,$4,60,$5) \
              ON CONFLICT (legacy_data_source_id, rrd_name, action) \
              DO UPDATE SET arg1=EXCLUDED.arg1, hostname=EXCLUDED.hostname, \
              device_id=EXCLUDED.device_id, data_source_id=EXCLUDED.data_source_id",
@@ -3217,6 +3732,11 @@ async fn create_one_graph(
         .bind(&dev.hostname)
         .bind(&s.name)
         .bind(&s.oid)
+        .bind(if s.oid.starts_with("cegatan:") {
+            3i16
+        } else {
+            0i16
+        })
         .execute(db)
         .await
         .map_err(|e| e.to_string())?;
@@ -3258,7 +3778,11 @@ async fn create_one_graph(
         .bind(sid)
         .bind(cdef_id)
         .bind(item_type)
-        .bind(colors[i % colors.len()])
+        .bind(
+            s.color
+                .clone()
+                .unwrap_or_else(|| colors[i % colors.len()].to_string()),
+        )
         .bind(&s.label)
         .bind(seq)
         .execute(db)
@@ -3430,11 +3954,60 @@ pub fn acl_allows(user: &Option<CurrentUser>, device_id: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_graphs_bar, device_form_html, fingerprint_from_parts, fmt_wib, format_uptime,
-        group_specs, probe_alert_html, snmp_value_display, spec, ss, validate_query_oid,
-        create_one_graph, DiscoveryCache, DeviceRow, GraphSpec, SeriesSpec,
+        cegatan_specs, create_graphs_bar, create_one_graph, device_form_html,
+        fingerprint_from_parts, fmt_wib, format_uptime, group_specs, probe_alert_html,
+        snmp_value_display, spec, ss, validate_query_oid, DeviceRow, DiscoveryCache, GraphSpec,
+        SeriesSpec,
     };
     use bidara_poller::snmp::SnmpValue;
+
+    #[test]
+    fn cegatan_specs_qps_first_and_honest_notes() {
+        let dev = DeviceRow {
+            id: 1,
+            description: "NS-TEST".into(),
+            hostname: "dns.example".into(),
+            host_template_id: None,
+            snmp_version: 0,
+            snmp_port: 161,
+            snmp_timeout_ms: 1000,
+            snmp_retries: 1,
+            snmp_max_oid: 10,
+            availability_method: 0,
+            ping_method: None,
+            ping_port: None,
+            ping_timeout_ms: 1000,
+            ping_retries: 1,
+            notes: String::new(),
+            disabled: false,
+            has_community: false,
+            v3_username: String::new(),
+            v3_auth_protocol: String::new(),
+            v3_priv_protocol: String::new(),
+            v3_context_name: String::new(),
+            has_v3_auth: false,
+            has_v3_priv: false,
+            metrics_url: String::new(),
+            has_metrics_token: false,
+            host_template_name: "Cegatan DNS".into(),
+        };
+        let samples = bidara_core::cegatan::parse_prometheus(
+            "cegatan_dns_queries_total{component=\"dnsdist\"} 1000\n\
+             cegatan_dns_allowed_total{component=\"dnsdist\"} 900\n\
+             cegatan_dns_blocked_total{component=\"dnsdist\"} 3\n\
+             cegatan_dns_cache_hits_total{component=\"unbound\"} 700\n\
+             cegatan_dnsdist_up 1\ncegatan_unbound_up 1\n\
+             cegatan_system_load1 0.5\ncegatan_system_mem_used_pct 40\n",
+        );
+        let (specs, notes) = cegatan_specs(&dev, &samples);
+        assert_eq!(specs[0].key, "cegatan:qps");
+        assert!(specs[0].default_checked);
+        assert_eq!(specs[0].series[0].oid, "cegatan:queries");
+        assert!(specs.iter().all(|s| !s.title.contains("Blocked (CDB)")));
+        assert!(notes.iter().any(|n| n.contains("Blocked (CDB)")));
+        assert!(notes.iter().any(|n| n.contains("NXDOMAIN")));
+        assert!(notes.iter().any(|n| n.contains("Query Types")));
+    }
 
     #[test]
     fn create_graphs_disabled_before_save() {
@@ -3661,64 +4234,133 @@ mod tests {
         let tag = format!("legacy-collision-{}", std::process::id());
         let dev_id: i64 = sqlx::query_scalar(
             "INSERT INTO devices (description, hostname) VALUES ($1,'10.0.0.99') RETURNING id",
-        ).bind(&tag).fetch_one(&db).await.unwrap();
+        )
+        .bind(&tag)
+        .fetch_one(&db)
+        .await
+        .unwrap();
         let title = format!("{tag} - Traffic - ether9");
         // DS lokal yang akan dipakai ulang create_one_graph.
         let local_ds: i64 = sqlx::query_scalar(
             "INSERT INTO data_sources (device_id, name, name_cache) VALUES ($1,$2,$2) RETURNING id",
-        ).bind(dev_id).bind(&title).fetch_one(&db).await.unwrap();
+        )
+        .bind(dev_id)
+        .bind(&title)
+        .fetch_one(&db)
+        .await
+        .unwrap();
         // DS impor dengan legacy_id == id DS lokal + poller item-nya.
         let imported_ds: i64 = sqlx::query_scalar(
             "INSERT INTO data_sources (legacy_id, device_id, name, name_cache) \
              VALUES ($1,$2,$3,$3) RETURNING id",
-        ).bind(local_ds).bind(dev_id).bind(&tag).fetch_one(&db).await.unwrap();
+        )
+        .bind(local_ds)
+        .bind(dev_id)
+        .bind(&tag)
+        .fetch_one(&db)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO poller_items (legacy_data_source_id, data_source_id, device_id, \
              action, hostname, rrd_name, arg1) VALUES ($1,$2,$3,0,'10.0.0.1','traffic_in','.1.2.3.4')",
         ).bind(local_ds).bind(imported_ds).bind(dev_id).execute(&db).await.unwrap();
 
         let dev = DeviceRow {
-            id: dev_id, description: tag.clone(), hostname: "10.0.0.99".into(),
-            host_template_id: None, snmp_version: 2, snmp_port: 161,
-            snmp_timeout_ms: 1000, snmp_retries: 1, snmp_max_oid: 10,
-            availability_method: 0, ping_method: None, ping_port: None,
-            ping_timeout_ms: 1000, ping_retries: 1, notes: String::new(),
-            disabled: false, has_community: false, v3_username: String::new(),
-            v3_auth_protocol: String::new(), v3_priv_protocol: String::new(),
-            v3_context_name: String::new(), has_v3_auth: false, has_v3_priv: false,
+            id: dev_id,
+            description: tag.clone(),
+            hostname: "10.0.0.99".into(),
+            host_template_id: None,
+            snmp_version: 2,
+            snmp_port: 161,
+            snmp_timeout_ms: 1000,
+            snmp_retries: 1,
+            snmp_max_oid: 10,
+            availability_method: 0,
+            ping_method: None,
+            ping_port: None,
+            ping_timeout_ms: 1000,
+            ping_retries: 1,
+            notes: String::new(),
+            disabled: false,
+            has_community: false,
+            v3_username: String::new(),
+            v3_auth_protocol: String::new(),
+            v3_priv_protocol: String::new(),
+            v3_context_name: String::new(),
+            has_v3_auth: false,
+            has_v3_priv: false,
+            metrics_url: String::new(),
+            has_metrics_token: false,
+            host_template_name: String::new(),
         };
         let sp = GraphSpec {
-            key: tag.clone(), section: "Interfaces Traffic".into(), title: title.clone(),
-            detail: String::new(), graph_template: "Interface - Traffic (bits/sec)".into(),
+            key: tag.clone(),
+            section: "Interfaces Traffic".into(),
+            title: title.clone(),
+            detail: String::new(),
+            graph_template: "Interface - Traffic (bits/sec)".into(),
             series: vec![SeriesSpec {
-                name: "traffic_in".into(), ds_type: "counter".into(),
-                oid: ".1.3.6.1.2.1.31.1.1.1.6.9".into(), multiplier: Some(8.0),
+                name: "traffic_in".into(),
+                ds_type: "counter".into(),
+                oid: ".1.3.6.1.2.1.31.1.1.1.6.9".into(),
+                multiplier: Some(8.0),
                 label: "Inbound".into(),
+                color: None,
             }],
+            default_checked: true,
         };
         let (gid, created) = create_one_graph(&db, &dev, &sp, None).await.unwrap();
         assert!(created);
         let new_item: (i64, String) = sqlx::query_as(
             "SELECT legacy_data_source_id, hostname FROM poller_items \
              WHERE data_source_id=$1 AND rrd_name='traffic_in'",
-        ).bind(local_ds).fetch_one(&db).await.unwrap();
+        )
+        .bind(local_ds)
+        .fetch_one(&db)
+        .await
+        .unwrap();
         assert_eq!(new_item, (-local_ds, "10.0.0.99".to_string()));
         let imported_item: (i64, String, String) = sqlx::query_as(
             "SELECT legacy_data_source_id, hostname, arg1 FROM poller_items \
              WHERE data_source_id=$1 AND rrd_name='traffic_in'",
-        ).bind(imported_ds).fetch_one(&db).await.unwrap();
-        assert_eq!(imported_item, (local_ds, "10.0.0.1".to_string(), ".1.2.3.4".to_string()));
+        )
+        .bind(imported_ds)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            imported_item,
+            (local_ds, "10.0.0.1".to_string(), ".1.2.3.4".to_string())
+        );
 
         for q in [
             "DELETE FROM graph_items WHERE graph_id=$1",
             "DELETE FROM graphs WHERE id=$1",
-        ] { sqlx::query(q).bind(gid).execute(&db).await.unwrap(); }
+        ] {
+            sqlx::query(q).bind(gid).execute(&db).await.unwrap();
+        }
         sqlx::query("DELETE FROM poller_items WHERE data_source_id IN ($1,$2)")
-            .bind(local_ds).bind(imported_ds).execute(&db).await.unwrap();
+            .bind(local_ds)
+            .bind(imported_ds)
+            .execute(&db)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM series WHERE data_source_id IN ($1,$2)")
-            .bind(local_ds).bind(imported_ds).execute(&db).await.unwrap();
+            .bind(local_ds)
+            .bind(imported_ds)
+            .execute(&db)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM data_sources WHERE id IN ($1,$2)")
-            .bind(local_ds).bind(imported_ds).execute(&db).await.unwrap();
-        sqlx::query("DELETE FROM devices WHERE id=$1").bind(dev_id).execute(&db).await.unwrap();
+            .bind(local_ds)
+            .bind(imported_ds)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM devices WHERE id=$1")
+            .bind(dev_id)
+            .execute(&db)
+            .await
+            .unwrap();
     }
 }

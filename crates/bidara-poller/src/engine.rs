@@ -126,6 +126,8 @@ struct Item {
     community: String,
     v3: Option<V3Config>,
     snmp_port: i32,
+    metrics_url: String,
+    metrics_token: String,
     targets: Vec<SeriesTarget>,
 }
 
@@ -140,6 +142,7 @@ impl Item {
 pub fn classify(action: i16, arg1: &str) -> &'static str {
     match action {
         0 => "snmp",
+        3 => "cegatan_dns",
         2 if arg1.contains("ss_host_cpu") => "ss_host_cpu",
         2 if arg1.contains("ss_host_disk") => "ss_host_disk",
         2 if arg1.contains("ss_fping") => "ss_fping",
@@ -337,6 +340,8 @@ async fn load_items(pool: &PgPool, cfg: &EngineConfig) -> Result<Vec<Item>, sqlx
                 COALESCE(d.snmp_v3_priv_password_enc,'') AS v3_priv_enc, \
                 COALESCE(d.snmp_v3_context_name,'') AS v3_context, \
                 COALESCE(d.snmp_port,161) AS snmp_port, \
+                COALESCE(d.metrics_url,'') AS metrics_url, \
+                COALESCE(d.metrics_token_enc,'') AS metrics_token_enc, \
                 s.id AS series_id, s.name AS series_name, s.ds_type, \
                 s.min_value, s.max_value, s.heartbeat_secs \
          FROM poller_items p \
@@ -385,6 +390,8 @@ async fn load_items(pool: &PgPool, cfg: &EngineConfig) -> Result<Vec<Item>, sqlx
                     None
                 },
                 snmp_port: r.get("snmp_port"),
+                metrics_url: r.get("metrics_url"),
+                metrics_token: decrypt_community(&r.get::<String, _>("metrics_token_enc")),
                 targets: Vec::new(),
             });
         }
@@ -845,6 +852,113 @@ async fn job_local(item: Item) -> Vec<Outcome> {
     }
 }
 
+/// Cegatan DNS: satu scrape HTTP /metrics per device per siklus,
+/// semua item action=3 device itu dipetakan dari hasil scrape yang
+/// sama. Timeout keras 5 dtk: host DNS mati tidak menahan siklus.
+/// Counter -> QPS lewat compute_rate yang sama (wrap/reset aman:
+/// reset menghasilkan rate mustahil yang dibuang spike killer).
+async fn job_cegatan(items: Vec<Item>) -> Vec<Outcome> {
+    let first = items[0].clone();
+    let url = if first.metrics_url.trim().is_empty() {
+        format!("http://{}:8080/metrics", first.hostname)
+    } else {
+        first.metrics_url.trim().to_string()
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(3))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return items
+                .iter()
+                .map(|i| Outcome::err(i, false, format!("cegatan http client: {e}")))
+                .collect()
+        }
+    };
+    let mut req = client.get(&url);
+    if !first.metrics_token.is_empty() {
+        req = req.bearer_auth(&first.metrics_token);
+    }
+    let body = match req.send().await {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                return items
+                    .iter()
+                    .map(|i| Outcome::err(i, false, format!("cegatan metrics body: {e}")))
+                    .collect()
+            }
+        },
+        Ok(resp) => {
+            let status = resp.status();
+            return items
+                .iter()
+                .map(|i| {
+                    Outcome::err(
+                        i,
+                        false,
+                        format!("cegatan metrics HTTP {status} (allowlist/token?)"),
+                    )
+                })
+                .collect();
+        }
+        Err(e) => {
+            // Jangan cetak URL/token; reqwest error bisa memuat URL.
+            let msg = if e.is_timeout() {
+                "cegatan metrics timeout after 5 s".to_string()
+            } else if e.is_connect() {
+                "cegatan metrics connect failed".to_string()
+            } else {
+                "cegatan metrics request failed".to_string()
+            };
+            return items
+                .iter()
+                .map(|i| Outcome::err(i, false, msg.clone()))
+                .collect();
+        }
+    };
+    let samples = bidara_core::cegatan::parse_prometheus(&body);
+    let values = bidara_core::cegatan::catalog_values(&samples);
+    items
+        .iter()
+        .map(|item| {
+            let key = item.arg1.trim().strip_prefix("cegatan:").unwrap_or("");
+            let value = if let Some(qtype) = key.strip_prefix("qtype:") {
+                bidara_core::cegatan::labeled_values(
+                    &samples,
+                    "cegatan_dns_queries_by_type_total",
+                    "qtype",
+                )
+                .into_iter()
+                .find(|(k, _)| k == qtype)
+                .map(|(_, v)| v)
+            } else if let Some(server) = key.strip_prefix("downstream:") {
+                bidara_core::cegatan::labeled_values(
+                    &samples,
+                    "cegatan_dns_downstream_queries_total",
+                    "server",
+                )
+                .into_iter()
+                .find(|(k, _)| k == server)
+                .map(|(_, v)| v)
+            } else {
+                values.get(key).copied()
+            };
+            match (value, item.targets.first()) {
+                (Some(v), Some(target)) => Outcome::ok(item, vec![sample_for(target, v, 64)]),
+                (Some(_), None) => Outcome::err(item, true, "no series for poller item (orphan)"),
+                (None, _) => Outcome::err(
+                    item,
+                    false,
+                    format!("cegatan metric '{key}' absent from /metrics scrape"),
+                ),
+            }
+        })
+        .collect()
+}
+
 type JobFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Outcome>> + Send>>;
 
 /// Satu siklus polling penuh. Mengembalikan statistik siklus.
@@ -875,6 +989,7 @@ pub async fn run_cycle(
     let mut snmp_by_device: HashMap<i64, Vec<(Item, Oid)>> = HashMap::new();
     let mut cpu_by_device: HashMap<i64, Vec<Item>> = HashMap::new();
     let mut disk_by_device: HashMap<i64, Vec<Item>> = HashMap::new();
+    let mut cegatan_by_device: HashMap<i64, Vec<Item>> = HashMap::new();
     let mut outcomes: Vec<Outcome> = Vec::new();
 
     for item in items {
@@ -932,6 +1047,10 @@ pub async fn run_cycle(
                 let c = cfg.clone();
                 jobs.push((sem, Box::pin(job_walk_count(item, c))));
             }
+            "cegatan_dns" => match item.device_id {
+                Some(d) => cegatan_by_device.entry(d).or_default().push(item),
+                None => outcomes.push(Outcome::err(&item, true, "no device (orphan)")),
+            },
             "ss_fping" => jobs.push((None, Box::pin(job_fping(item)))),
             _ => jobs.push((None, Box::pin(job_local(item)))),
         }
@@ -962,6 +1081,14 @@ pub async fn run_cycle(
             .clone();
         let c = cfg.clone();
         jobs.push((Some(sem), Box::pin(job_disk(list, c))));
+    }
+
+    for (device_id, list) in cegatan_by_device {
+        let sem = device_sems
+            .entry(device_id)
+            .or_insert_with(|| Arc::new(Semaphore::new(cfg.per_device)))
+            .clone();
+        jobs.push((Some(sem), Box::pin(job_cegatan(list))));
     }
 
     let mut join = tokio::task::JoinSet::new();
@@ -1047,8 +1174,16 @@ pub async fn run_cycle(
         st_error.push(error_text);
         st_value.push(outcome.first_value);
         for sample in &outcome.samples {
-            let computed = compute_rate_cfg(sample, prev.get(&sample.series_id).copied(), cycle_ts, &spike_cfg);
-            if computed.is_none() && sample.ds_type != "gauge" && prev.contains_key(&sample.series_id) {
+            let computed = compute_rate_cfg(
+                sample,
+                prev.get(&sample.series_id).copied(),
+                cycle_ts,
+                &spike_cfg,
+            );
+            if computed.is_none()
+                && sample.ds_type != "gauge"
+                && prev.contains_key(&sample.series_id)
+            {
                 // Kandidat spike/min-max/heartbeat; hitung kasar untuk log.
                 spikes_dropped += 1;
             }
@@ -1125,18 +1260,48 @@ pub async fn run_cycle(
 }
 
 #[derive(Debug, Clone)]
-pub struct SpikeCfg { pub enabled: bool, pub max_bps: f64, pub speed_multiplier: f64 }
-impl Default for SpikeCfg { fn default() -> Self { Self { enabled: true, max_bps: 400e9, speed_multiplier: 1.5 } } }
+pub struct SpikeCfg {
+    pub enabled: bool,
+    pub max_bps: f64,
+    pub speed_multiplier: f64,
+}
+impl Default for SpikeCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_bps: 400e9,
+            speed_multiplier: 1.5,
+        }
+    }
+}
 
 async fn load_spike_cfg(pool: &PgPool) -> SpikeCfg {
     let mut cfg = SpikeCfg::default();
-    if let Ok(rows) = sqlx::query("SELECT name, value FROM settings WHERE name LIKE 'spike_killer_%'").fetch_all(pool).await {
+    if let Ok(rows) =
+        sqlx::query("SELECT name, value FROM settings WHERE name LIKE 'spike_killer_%'")
+            .fetch_all(pool)
+            .await
+    {
         for r in rows {
             let (n, v): (String, String) = (r.get("name"), r.get("value"));
             match n.as_str() {
-                "spike_killer_enabled" => cfg.enabled = v != "0" && !v.eq_ignore_ascii_case("false"),
-                "spike_killer_max_bps" => if let Ok(x) = v.parse::<f64>() { if x > 0.0 { cfg.max_bps = x; } },
-                "spike_killer_speed_multiplier" => if let Ok(x) = v.parse::<f64>() { if x > 0.0 { cfg.speed_multiplier = x; } },
+                "spike_killer_enabled" => {
+                    cfg.enabled = v != "0" && !v.eq_ignore_ascii_case("false")
+                }
+                "spike_killer_max_bps" => {
+                    if let Ok(x) = v.parse::<f64>() {
+                        if x > 0.0 {
+                            cfg.max_bps = x;
+                        }
+                    }
+                }
+                "spike_killer_speed_multiplier" => {
+                    if let Ok(x) = v.parse::<f64>() {
+                        if x > 0.0 {
+                            cfg.speed_multiplier = x;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1148,16 +1313,35 @@ async fn load_spike_cfg(pool: &PgPool) -> SpikeCfg {
 /// Batas: max_bps absolut (rate byte/s * 8) dan, bila max_value series
 /// diketahui (kecepatan interface), speed_multiplier x max_value.
 fn spike_kill(sample: &SampleOut, value: f64, cfg: &SpikeCfg) -> bool {
-    if !cfg.enabled || sample.ds_type == "gauge" { return false; }
-    if value < 0.0 { return true; }
-    if value * 8.0 > cfg.max_bps { return true; }
-    if let Some(max) = sample.max_value { if max > 0.0 && value > max * cfg.speed_multiplier { return true; } }
+    if !cfg.enabled || sample.ds_type == "gauge" {
+        return false;
+    }
+    if value < 0.0 {
+        return true;
+    }
+    if value * 8.0 > cfg.max_bps {
+        return true;
+    }
+    if let Some(max) = sample.max_value {
+        if max > 0.0 && value > max * cfg.speed_multiplier {
+            return true;
+        }
+    }
     false
 }
 
-fn compute_rate_cfg(sample: &SampleOut, prev: Option<(i64, f64)>, cycle_ts: i64, cfg: &SpikeCfg) -> Option<f64> {
+fn compute_rate_cfg(
+    sample: &SampleOut,
+    prev: Option<(i64, f64)>,
+    cycle_ts: i64,
+    cfg: &SpikeCfg,
+) -> Option<f64> {
     let v = compute_rate(sample, prev, cycle_ts)?;
-    if spike_kill(sample, v, cfg) { None } else { Some(v) }
+    if spike_kill(sample, v, cfg) {
+        None
+    } else {
+        Some(v)
+    }
 }
 
 fn compute_rate(sample: &SampleOut, prev: Option<(i64, f64)>, cycle_ts: i64) -> Option<f64> {
@@ -1251,6 +1435,7 @@ mod tests {
             "mikrotik_temperature"
         );
         assert_eq!(classify(1, "/usr/bin/snmpwalk x"), "snmpwalk_count");
+        assert_eq!(classify(3, "cegatan:queries"), "cegatan_dns");
         assert_eq!(classify(9, ""), "unknown");
     }
 
@@ -1326,17 +1511,37 @@ mod tests {
     #[test]
     fn spike_killer_cases() {
         let cfg = SpikeCfg::default();
-        let mk = |raw: f64, max: Option<f64>| SampleOut { series_id: 1, raw, wrap_bits: 64, ds_type: "counter".into(), min_value: Some(0.0), max_value: max, heartbeat_secs: 120 };
+        let mk = |raw: f64, max: Option<f64>| SampleOut {
+            series_id: 1,
+            raw,
+            wrap_bits: 64,
+            ds_type: "counter".into(),
+            min_value: Some(0.0),
+            max_value: max,
+            heartbeat_secs: 120,
+        };
         // Normal 10 Gbps = 1.25 GB/s selama 60 dtk lolos.
         assert!(compute_rate_cfg(&mk(75e9, None), Some((0, 0.0)), 60, &cfg).is_some());
         // Spike mustahil >400 Gbps dibuang.
-        assert_eq!(compute_rate_cfg(&mk(1e16, None), Some((0, 0.0)), 60, &cfg), None);
+        assert_eq!(
+            compute_rate_cfg(&mk(1e16, None), Some((0, 0.0)), 60, &cfg),
+            None
+        );
         // Reboot: counter turun, wrap 64-bit menghasilkan rate raksasa -> dibuang.
-        assert_eq!(compute_rate_cfg(&mk(1000.0, None), Some((0, 5e12)), 60, &cfg), None);
+        assert_eq!(
+            compute_rate_cfg(&mk(1000.0, None), Some((0, 5e12)), 60, &cfg),
+            None
+        );
         // Di atas kecepatan interface (max 125 MB/s = 1 Gbps, x1.5) dibuang.
-        assert_eq!(compute_rate_cfg(&mk(60e9, Some(125e6)), Some((0, 0.0)), 60, &cfg), None);
+        assert_eq!(
+            compute_rate_cfg(&mk(60e9, Some(125e6)), Some((0, 0.0)), 60, &cfg),
+            None
+        );
         // Disabled: lolos.
-        let off = SpikeCfg { enabled: false, ..SpikeCfg::default() };
+        let off = SpikeCfg {
+            enabled: false,
+            ..SpikeCfg::default()
+        };
         assert!(compute_rate_cfg(&mk(1e16, None), Some((0, 0.0)), 60, &off).is_some());
     }
 }

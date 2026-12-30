@@ -4814,6 +4814,10 @@ pub fn router_with_state(state: AppState) -> Router {
             axum::routing::post(devices::test_ping),
         )
         .route(
+            "/admin/devices/test-cegatan",
+            axum::routing::post(devices::test_cegatan),
+        )
+        .route(
             "/admin/devices/bulk",
             axum::routing::post(devices::devices_bulk),
         )
@@ -5215,7 +5219,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 24);
+        assert_eq!(h.migrations, 25);
     }
 
     #[test]
