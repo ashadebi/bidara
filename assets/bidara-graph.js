@@ -356,6 +356,19 @@
           var titleLink = titleEl.querySelector("a");
           if (titleLink) titleLink.textContent = data.title;
           else titleEl.textContent = data.title;
+          var descEl = titleEl.querySelector(".bg-desc");
+          var pdesc = (data.port_description || "").trim();
+          if (pdesc && pdesc !== data.title) {
+            if (!descEl) {
+              descEl = document.createElement("div");
+              descEl.className = "bg-desc";
+              titleEl.appendChild(descEl);
+            }
+            descEl.textContent = pdesc;
+            descEl.title = pdesc;
+          } else if (descEl) {
+            descEl.remove();
+          }
         }
         renderLegend(data);
         if (hintEl) {

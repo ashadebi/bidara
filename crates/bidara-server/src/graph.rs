@@ -78,6 +78,10 @@ pub struct GraphResponse {
     pub series: Vec<SeriesOut>,
     /// True bila Download/Upload ditukar (perspektif switch -> user).
     pub swap_in_out: bool,
+    /// Description port/interface (ifAlias) untuk baris kecil di
+    /// bawah judul graph; None bila kosong.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port_description: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +197,7 @@ pub fn build_response_at(
         timestamps,
         series: series_out,
         swap_in_out: false,
+        port_description: None,
     }
 }
 
@@ -614,6 +619,7 @@ mod tests {
             // switch view: upload (outbound) 1G, download (inbound) 350M
             series: vec![mk("Inbound", "#16a34a", 350e6), mk("Outbound", "#2563eb", 1e9)],
             swap_in_out: false,
+            port_description: None,
         };
         apply_swap_in_out(&mut resp);
         assert!(resp.swap_in_out);

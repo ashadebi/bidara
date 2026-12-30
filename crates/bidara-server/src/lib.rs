@@ -1573,6 +1573,77 @@ async fn graph_page(
     page(&title, "graphs", user_of(&user), &body).into_response()
 }
 
+/// Baris description port kecil di bawah judul graph; kosong bila
+/// description kosong atau sama persis dengan judul.
+fn graph_desc_html(title: &str, desc: Option<&str>) -> String {
+    let Some(d) = desc.map(str::trim).filter(|d| !d.is_empty() && *d != title) else {
+        return String::new();
+    };
+    format!(
+        "<div class=\"graph-desc\" title=\"{}\">{}</div>",
+        esc(d),
+        esc(d)
+    )
+}
+
+/// Subquery description port graph: data source pertama (via
+/// graph_items -> series) yang port_description-nya terisi.
+const PORT_DESC_SQL: &str = "(SELECT ds.port_description FROM graph_items gi \
+     JOIN series s ON s.id=gi.series_id \
+     JOIN data_sources ds ON ds.id=s.data_source_id \
+     WHERE gi.graph_id=g.id AND COALESCE(ds.port_description,'')<>'' \
+     ORDER BY gi.sequence, gi.id LIMIT 1)";
+
+/// Nomor halaman dari query `page` (1-based, minimal 1).
+fn page_param(params: &HashMap<String, String>) -> i64 {
+    params
+        .get("page")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|p| *p >= 1)
+        .unwrap_or(1)
+}
+
+/// Navigasi pagination: Prev/Next + "Page X of Y — showing A-B of N".
+/// `keep` = pasangan query yang dipertahankan di link (q/device_id/dll).
+fn pagination_html(
+    base: &str,
+    keep: &[(&str, String)],
+    page: i64,
+    per_page: i64,
+    total: i64,
+) -> String {
+    let pages = if total <= 0 {
+        1
+    } else {
+        (total + per_page - 1) / per_page
+    };
+    let page = page.min(pages).max(1);
+    let from = if total == 0 { 0 } else { (page - 1) * per_page + 1 };
+    let to = (page * per_page).min(total);
+    let link = |p: i64, label: &str| -> String {
+        let mut qs: Vec<String> = keep
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| format!("{k}={}", urlencode(v)))
+            .collect();
+        qs.push(format!("page={p}"));
+        format!("<a href=\"{base}?{}\"> {label}</a>", qs.join("&amp;")).replace("> ", ">")
+    };
+    let prev = if page > 1 {
+        link(page - 1, "&laquo; Prev")
+    } else {
+        "<span>&laquo; Prev</span>".to_owned()
+    };
+    let next = if page < pages {
+        link(page + 1, "Next &raquo;")
+    } else {
+        "<span>Next &raquo;</span>".to_owned()
+    };
+    format!(
+        "<div class=\"pagination\">{prev} Page {page} of {pages} — showing {from}-{to} of {total} {next}</div>"
+    )
+}
+
 async fn graphs_page(
     State(state): State<AppState>,
     Extension(user): Extension<Option<CurrentUser>>,
@@ -1581,6 +1652,7 @@ async fn graphs_page(
     let q = params.get("q").cloned().unwrap_or_default();
     let device_id: Option<i64> = params.get("device_id").and_then(|v| v.parse().ok());
     let tree_id: Option<i64> = params.get("tree_id").and_then(|v| v.parse().ok());
+    let page_no = page_param(&params);
     // Item tree terpilih: untuk panel kiri + filter graph kanan.
     let mut tree_graph_ids: Option<Vec<i64>> = None;
     let mut tree_device_ids: Vec<i64> = Vec::new();
@@ -1683,9 +1755,18 @@ async fn graphs_page(
         }
     }
     body.push_str("</ul></div><div style=\"flex:1;min-width:0\">");
+    let hidden_ctx = format!(
+        "{}{}",
+        device_id
+            .map(|d| format!("<input type=\"hidden\" name=\"device_id\" value=\"{d}\">"))
+            .unwrap_or_default(),
+        tree_id
+            .map(|t| format!("<input type=\"hidden\" name=\"tree_id\" value=\"{t}\">"))
+            .unwrap_or_default()
+    );
     let _ = write!(
         body,
-        "<form method=\"get\" class=\"filterbar\">\
+        "<form method=\"get\" class=\"filterbar\">{hidden_ctx}\
          <label>Search <input name=\"q\" value=\"{}\"></label>\
          <label>Graph <select><option>Preview</option></select></label>\
          <label>Columns <select><option>2</option></select></label>\
@@ -1710,22 +1791,53 @@ async fn graphs_page(
             let tree_filter = tree_graph_ids
                 .as_ref()
                 .map(|gids| (gids.clone(), tree_device_ids.clone()));
-            let recs = if device_ok {
-                sqlx::query(
-                    "SELECT g.id, g.title, COALESCE(d.description,'') AS dev \
-                     FROM graphs g LEFT JOIN devices d ON d.id=g.device_id \
+            // Pagination beneran: tanpa ini graph ber-ID besar
+            // (mis. MX204 mulai ID 256) tidak pernah tampil di
+            // daftar umum/tree karena LIMIT 60 pertama saja.
+            const PER_PAGE: i64 = 60;
+            let total: i64 = if device_ok {
+                sqlx::query_scalar(
+                    "SELECT count(*) FROM graphs g \
                      WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
                        AND ($2::bigint IS NULL OR g.device_id=$2) \
                        AND g.title ILIKE $3 \
                        AND ($4::bigint[] IS NULL OR g.id=ANY($4) \
-                            OR g.device_id=ANY($5)) \
-                     ORDER BY g.id LIMIT 60",
+                            OR g.device_id=ANY($5))",
                 )
                 .bind(&acl)
                 .bind(device_id)
                 .bind(&pattern)
                 .bind(tree_filter.as_ref().map(|(g, _)| g.clone()))
                 .bind(tree_filter.as_ref().map(|(_, d)| d.clone()))
+                .fetch_one(db)
+                .await
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            let pages = ((total + PER_PAGE - 1) / PER_PAGE).max(1);
+            let page_no = page_no.min(pages);
+            let recs = if device_ok {
+                sqlx::query(sqlx::AssertSqlSafe(
+                    format!(
+                        "SELECT g.id, g.title, COALESCE(d.description,'') AS dev, \
+                         {PORT_DESC_SQL} AS pdesc \
+                     FROM graphs g LEFT JOIN devices d ON d.id=g.device_id \
+                     WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+                       AND ($2::bigint IS NULL OR g.device_id=$2) \
+                       AND g.title ILIKE $3 \
+                       AND ($4::bigint[] IS NULL OR g.id=ANY($4) \
+                            OR g.device_id=ANY($5)) \
+                     ORDER BY g.id LIMIT $6 OFFSET $7"
+                    )),
+                )
+                .bind(&acl)
+                .bind(device_id)
+                .bind(&pattern)
+                .bind(tree_filter.as_ref().map(|(g, _)| g.clone()))
+                .bind(tree_filter.as_ref().map(|(_, d)| d.clone()))
+                .bind(PER_PAGE)
+                .bind((page_no - 1) * PER_PAGE)
                 .fetch_all(db)
                 .await
                 .unwrap_or_default()
@@ -1758,19 +1870,36 @@ async fn graphs_page(
             );
             for r in &recs {
                 let gid: i64 = r.get("id");
+                let title = r.get::<String, _>("title");
+                let desc = graph_desc_html(
+                    &title,
+                    r.get::<Option<String>, _>("pdesc").as_deref(),
+                );
                 let _ = write!(
                     body,
-                    "<tr><td>{gid}</td><td><a href=\"/graphs/{gid}\">{}</a></td><td>{}</td>\
+                    "<tr><td>{gid}</td><td><a href=\"/graphs/{gid}\">{}</a>{desc}</td><td>{}</td>\
                      <td><input type=\"checkbox\" name=\"graph\" value=\"{gid}\"></td></tr>",
-                    esc(&r.get::<String, _>("title")),
+                    esc(&title),
                     esc(&r.get::<String, _>("dev"))
                 );
             }
             body.push_str("</table>");
-            let _ = write!(
-                body,
-                "<div class=\"pagination\">{} graphs shown (thumbnails for the first 12, list capped at 60)</div>",
-                recs.len()
+            body.push_str(&pagination_html(
+                "/graphs",
+                &[
+                    ("q", q.clone()),
+                    (
+                        "device_id",
+                        device_id.map(|d| d.to_string()).unwrap_or_default(),
+                    ),
+                    ("tree_id", tree_id.map(|t| t.to_string()).unwrap_or_default()),
+                ],
+                page_no,
+                PER_PAGE,
+                total,
+            ));
+            body.push_str(
+                "<div class=\"pagination\">thumbnails for the first 12 graphs on this page</div>",
             );
         }
     }
@@ -1821,14 +1950,17 @@ pub(crate) async fn fetch_graph_response_at(
     if !graph_visible(db, user, id).await {
         return Err((StatusCode::FORBIDDEN, "graph out of scope").into_response());
     }
-    let (title, swap_in_out): (String, bool) =
-        sqlx::query_as("SELECT title, swap_in_out FROM graphs WHERE id=$1")
-            .bind(id)
-            .fetch_optional(db)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| (format!("Graph #{id}"), false));
+    let (title, swap_in_out, port_description): (String, bool, Option<String>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT g.title, g.swap_in_out, {PORT_DESC_SQL} AS pdesc \
+             FROM graphs g WHERE g.id=$1"
+        )))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| (format!("Graph #{id}"), false, None));
     let item_rows = sqlx::query(
         "SELECT gi.series_id, gi.item_type, gi.color_hex, gi.text_format, \
                 s.name AS series_name, c.items AS cdef_items \
@@ -1864,7 +1996,9 @@ pub(crate) async fn fetch_graph_response_at(
         }
     }
     if items.is_empty() {
-        return Ok(empty(title));
+        let mut resp = empty(title);
+        resp.port_description = port_description;
+        return Ok(resp);
     }
     let mut series_ids: Vec<i64> = Vec::new();
     for item in &items {
@@ -1927,6 +2061,7 @@ pub(crate) async fn fetch_graph_response_at(
         }
     }
     let mut resp = graph::build_response(id, title, spec, now, &items, &values);
+    resp.port_description = port_description;
     if swap_in_out {
         graph::apply_swap_in_out(&mut resp);
     }
@@ -2314,6 +2449,8 @@ async fn graph_management_page(
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
     let q = params.get("q").map_or("", String::as_str).trim().to_owned();
+    let device_id: Option<i64> = params.get("device_id").and_then(|v| v.parse().ok());
+    let page_no = page_param(&params);
     let can_delete = user
         .as_ref()
         .is_some_and(|u| u.can("graph_management.delete"));
@@ -2321,12 +2458,16 @@ async fn graph_management_page(
         .as_ref()
         .is_some_and(|u| u.can("graph_management.edit"));
     let mut body = format!(
-        "<form method=\"get\" action=\"/admin/graphs\" class=\"filterbar\"><label>Search \
+        "<form method=\"get\" action=\"/admin/graphs\" class=\"filterbar\">{}\
+         <label>Search \
          <input name=\"q\" value=\"{}\"></label><input type=\"submit\" value=\"Go\"> \
          <a class=\"btn-clear\" href=\"/admin/graphs\">Clear</a></form>\
          <p>Graphs stored in PostgreSQL, rendered with uPlot from TimescaleDB \
          (no RRD). <a href=\"/admin/aggregate\">Aggregate graphs</a> are native; \
          the aggregate builder comes in stage 4.</p>",
+        device_id
+            .map(|d| format!("<input type=\"hidden\" name=\"device_id\" value=\"{d}\">"))
+            .unwrap_or_default(),
         esc(&q)
     );
     if let Some(msg) = params.get("msg") {
@@ -2335,19 +2476,52 @@ async fn graph_management_page(
     match &state.db {
         None => body.push_str("<p><b>Database not connected.</b></p>"),
         Some(db) => {
-            let sql = "SELECT g.title, g.id, g.swap_in_out, COALESCE(gt.name,'') AS tpl, \
-                       COALESCE(d.description,'') AS dev \
-                       FROM graphs g LEFT JOIN graph_templates gt ON gt.id=g.graph_template_id \
-                       LEFT JOIN devices d ON d.id=g.device_id \
-                       WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
-                       ORDER BY g.id LIMIT 200";
+            // Pagination beneran (dulu LIMIT 200 pertama saja,
+            // graph ID >200 tidak pernah tampil tanpa search).
+            const PER_PAGE: i64 = 200;
             let acl = acl_of(&user);
-            let recs = sqlx::query(sqlx::AssertSqlSafe(table_search_sql(sql, true, &q)))
-                .bind(&acl)
-                .bind(search_pattern(&q))
-                .fetch_all(db)
-                .await
-                .unwrap_or_default();
+            let pattern = search_pattern(&q);
+            let total: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM graphs g \
+                 LEFT JOIN graph_templates gt ON gt.id=g.graph_template_id \
+                 LEFT JOIN devices d ON d.id=g.device_id \
+                 WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+                   AND ($2::bigint IS NULL OR g.device_id=$2) \
+                   AND ($3::text='%%' OR g.title ILIKE $3 ESCAPE '\\' \
+                        OR COALESCE(gt.name,'') ILIKE $3 ESCAPE '\\' \
+                        OR COALESCE(d.description,'') ILIKE $3 ESCAPE '\\' \
+                        OR g.id::text ILIKE $3 ESCAPE '\\')",
+            )
+            .bind(&acl)
+            .bind(device_id)
+            .bind(&pattern)
+            .fetch_one(db)
+            .await
+            .unwrap_or(0);
+            let pages = ((total + PER_PAGE - 1) / PER_PAGE).max(1);
+            let page_no = page_no.min(pages);
+            let recs = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT g.title, g.id, g.swap_in_out, COALESCE(gt.name,'') AS tpl, \
+                 {PORT_DESC_SQL} AS pdesc, \
+                 COALESCE(d.description,'') AS dev \
+                 FROM graphs g LEFT JOIN graph_templates gt ON gt.id=g.graph_template_id \
+                 LEFT JOIN devices d ON d.id=g.device_id \
+                 WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
+                   AND ($2::bigint IS NULL OR g.device_id=$2) \
+                   AND ($3::text='%%' OR g.title ILIKE $3 ESCAPE '\\' \
+                        OR COALESCE(gt.name,'') ILIKE $3 ESCAPE '\\' \
+                        OR COALESCE(d.description,'') ILIKE $3 ESCAPE '\\' \
+                        OR g.id::text ILIKE $3 ESCAPE '\\') \
+                 ORDER BY g.id LIMIT $4 OFFSET $5"
+            )))
+            .bind(&acl)
+            .bind(device_id)
+            .bind(&pattern)
+            .bind(PER_PAGE)
+            .bind((page_no - 1) * PER_PAGE)
+            .fetch_all(db)
+            .await
+            .unwrap_or_default();
             body.push_str("<form method=\"post\" action=\"/admin/graphs/bulk\">");
             let _ = write!(body, "<input type=\"hidden\" name=\"q\" value=\"{}\">", esc(&q));
             body.push_str(
@@ -2358,12 +2532,20 @@ async fn graph_management_page(
             for r in &recs {
                 let id: i64 = r.try_get("id").unwrap_or_default();
                 let swapped: bool = r.try_get("swap_in_out").unwrap_or(false);
+                let title = r.try_get::<String, _>("title").unwrap_or_default();
+                let desc = graph_desc_html(
+                    &title,
+                    r.try_get::<Option<String>, _>("pdesc")
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                );
                 let _ = write!(
                     body,
-                    "<tr><td>{}</td><td>{id}</td><td>{}</td><td>{}</td>\
+                    "<tr><td>{}{desc}</td><td>{id}</td><td>{}</td><td>{}</td>\
                      <td><button type=\"submit\" form=\"swap-{id}\"{}>{}</button></td>\
                      <td><input type=\"checkbox\" name=\"graph\" value=\"{id}\"{}></td></tr>",
-                    esc(&r.try_get::<String, _>("title").unwrap_or_default()),
+                    esc(&title),
                     esc(&r.try_get::<String, _>("tpl").unwrap_or_default()),
                     esc(&r.try_get::<String, _>("dev").unwrap_or_default()),
                     if can_edit { "" } else { " disabled" },
@@ -2384,9 +2566,22 @@ async fn graph_management_page(
                     )
                 })
                 .collect();
+            body.push_str(&pagination_html(
+                "/admin/graphs",
+                &[
+                    ("q", q.clone()),
+                    (
+                        "device_id",
+                        device_id.map(|d| d.to_string()).unwrap_or_default(),
+                    ),
+                ],
+                page_no,
+                PER_PAGE,
+                total,
+            ));
             let _ = write!(
                 body,
-                "<div class=\"pagination\">{} rows{}</div>\
+                "<div class=\"pagination\">{} rows on this page{}</div>\
                  <div class=\"bulkbar\">Choose an action: \
                  <select name=\"action\"><option value=\"delete\">Delete</option></select> \
                  <input type=\"submit\" value=\"Go\"{}> \
@@ -5006,6 +5201,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pagination_links_keep_filters_and_clamp_page() {
+        // 119 graph MX204, 60/halaman: halaman 2 harus ada link Next/Prev.
+        let html = pagination_html(
+            "/graphs",
+            &[("q", String::new()), ("device_id", "40".to_owned())],
+            2,
+            60,
+            119,
+        );
+        assert!(html.contains("Page 2 of 2 — showing 61-119 of 119"), "{html}");
+        assert!(html.contains("/graphs?device_id=40&amp;page=1"), "{html}");
+        assert!(!html.contains("page=3"), "{html}");
+        // Page di luar rentang di-clamp ke halaman terakhir.
+        let html = pagination_html("/admin/graphs", &[], 99, 200, 475);
+        assert!(html.contains("Page 3 of 3 — showing 401-475 of 475"), "{html}");
+        let mut p = HashMap::new();
+        assert_eq!(page_param(&p), 1);
+        p.insert("page".to_owned(), "0".to_owned());
+        assert_eq!(page_param(&p), 1);
+        p.insert("page".to_owned(), "3".to_owned());
+        assert_eq!(page_param(&p), 3);
+    }
+
+    #[test]
+    fn graph_desc_hidden_when_empty_or_same_as_title() {
+        assert_eq!(graph_desc_html("MX204 - Traffic - xe-0/0/1", None), "");
+        assert_eq!(graph_desc_html("T", Some("  ")), "");
+        assert_eq!(graph_desc_html("T", Some("T")), "");
+        let html = graph_desc_html("T", Some("Uplink <core>"));
+        assert!(html.contains("graph-desc"), "{html}");
+        assert!(html.contains("Uplink &lt;core&gt;"), "{html}");
+    }
+
+    #[test]
     fn table_search_pattern_escapes_wildcards() {
         assert_eq!(search_pattern("JAENURI"), "%JAENURI%");
         assert_eq!(search_pattern(""), "%%");
@@ -5219,7 +5448,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 27);
+        assert_eq!(h.migrations, 28);
     }
 
     #[test]

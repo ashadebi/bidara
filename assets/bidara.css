@@ -225,6 +225,7 @@ a.gtree-node:hover{background:var(--row-hover);text-decoration:none}
 .bg-title{font-size:17px;font-weight:700;color:var(--ink);line-height:1.25}
 .bg-card.compact .bg-title{font-size:13px}
 .bg-title a{color:var(--ink)}
+.bg-desc,.graph-desc{font-size:11.5px;font-weight:400;color:var(--ink-3);line-height:1.3;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:520px}
 .bg-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .bg-range{display:inline-flex;border:1px solid var(--line);border-radius:999px;overflow:hidden;background:var(--card)}
 .bg-range button{border:0;background:transparent;color:var(--ink-3);font-size:12px;

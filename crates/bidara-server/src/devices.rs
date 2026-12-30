@@ -1547,6 +1547,13 @@ struct GraphSpec {
     series: Vec<SeriesSpec>,
     #[serde(default = "default_true")]
     default_checked: bool,
+    /// Description port/interface (SNMP ifAlias) untuk baris kecil
+    /// di bawah judul graph; disimpan ke data_sources.port_description.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    port_description: String,
+    /// ifIndex interface asal spec (untuk snmp_index data source).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    if_index: Option<i64>,
 }
 
 fn spec(
@@ -1565,7 +1572,17 @@ fn spec(
         graph_template: graph_template.to_string(),
         series,
         default_checked: true,
+        port_description: String::new(),
+        if_index: None,
     }
+}
+
+/// Tandai spec sebagai graph interface: description port (ifAlias)
+/// + ifIndex ikut tersimpan ke data source saat graph dibuat.
+fn with_port(mut sp: GraphSpec, alias: &str, idx: i64) -> GraphSpec {
+    sp.port_description = alias.trim().to_string();
+    sp.if_index = Some(idx);
+    sp
 }
 
 fn ss(name: &str, ds_type: &str, oid: String, multiplier: Option<f64>, label: &str) -> SeriesSpec {
@@ -3700,7 +3717,7 @@ async fn discover(
             .filter(|s| *s > 0.0)
             .map(|s| format!(", {s:.0} Mbps"))
             .unwrap_or_default();
-        specs.push(spec(
+        specs.push(with_port(spec(
             format!("iface:{idx}"),
             "Interfaces — Traffic (SNMP - Interface Statistics)",
             format!("{desc} - Traffic - {label}"),
@@ -3722,8 +3739,8 @@ async fn discover(
                     "Outbound",
                 ),
             ],
-        ));
-        specs.push(spec(
+        ), &alias, idx));
+        specs.push(with_port(spec(
             format!("iface_err:{idx}"),
             "Interfaces — Errors/Discards",
             format!("{desc} - Errors - {label}"),
@@ -3759,12 +3776,27 @@ async fn discover(
                     "Discards Out",
                 ),
             ],
-        ));
+        ), &alias, idx));
+    }
+
+    // Backfill/refresh description port data source yang sudah ada
+    // (graph lama & graph yang dibuat ulang): ifAlias per ifIndex.
+    for (&idx, alias) in &alias_map {
+        let _ = sqlx::query(
+            "UPDATE data_sources SET port_description=NULLIF($3,'') \
+             WHERE device_id=$1 AND snmp_index=$2",
+        )
+        .bind(id)
+        .bind(idx.to_string())
+        .bind(alias.trim())
+        .execute(db)
+        .await;
     }
 
     for idx in &idxs {
         let name = if_names.get(idx).cloned().unwrap_or_default();
-        specs.push(spec(
+        let alias = alias_map.get(idx).cloned().unwrap_or_default();
+        specs.push(with_port(spec(
             format!("iface_status:{idx}"),
             "Interfaces — Status / Speed",
             format!("{desc} - Status - {name}"),
@@ -3786,7 +3818,7 @@ async fn discover(
                     "Speed Mbps",
                 ),
             ],
-        ));
+        ), &alias, *idx));
     }
 
     // --- CPU: HOST-RESOURCES hrProcessorLoad per CPU ---
@@ -5480,15 +5512,32 @@ async fn create_one_graph(
         Some(id) => id,
         None => sqlx::query_scalar(
             "INSERT INTO data_sources (device_id, data_input_method_id, name, name_cache, \
-             active, step_secs) VALUES ($1,$2,$3,$3,true,60) RETURNING id",
+             active, step_secs, port_description, snmp_index) \
+             VALUES ($1,$2,$3,$3,true,60,NULLIF($4,''),$5) RETURNING id",
         )
         .bind(dev.id)
         .bind(input_method_id)
         .bind(&sp.title)
+        .bind(sp.port_description.trim())
+        .bind(sp.if_index.map(|i| i.to_string()))
         .fetch_one(db)
         .await
         .map_err(|e| e.to_string())?,
     };
+    // Graph dibuat ulang / repair: description port spec terbaru
+    // menimpa yang lama di data source (refresh ifAlias).
+    if !sp.port_description.trim().is_empty() || sp.if_index.is_some() {
+        let _ = sqlx::query(
+            "UPDATE data_sources SET \
+             port_description=COALESCE(NULLIF($2,''),port_description), \
+             snmp_index=COALESCE($3,snmp_index) WHERE id=$1",
+        )
+        .bind(ds_id)
+        .bind(sp.port_description.trim())
+        .bind(sp.if_index.map(|i| i.to_string()))
+        .execute(db)
+        .await;
+    }
 
     let mut series_ids: Vec<(i64, &SeriesSpec)> = Vec::new();
     for s in &sp.series {
@@ -6638,6 +6687,8 @@ mod tests {
                 max: None,
             }],
             default_checked: true,
+            port_description: String::new(),
+            if_index: None,
         };
         let (gid, created) = create_one_graph(&db, &dev, &sp, None).await.unwrap();
         assert!(created);

@@ -151,6 +151,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0027_cisco_nexus_template",
         include_str!("../migrations/0027_cisco_nexus_template.sql"),
     ),
+    (
+        "0028_port_description",
+        include_str!("../migrations/0028_port_description.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -159,7 +163,7 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 27);
+        assert_eq!(MIGRATIONS.len(), 28);
         assert!(MIGRATIONS[26].1.contains("Cisco Nexus"));
         assert!(MIGRATIONS[24].1.contains("Juniper Junos"));
         assert!(MIGRATIONS[24].1.contains("ZTE ZXROS"));

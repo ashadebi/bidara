@@ -961,6 +961,7 @@ mod tests {
             bucket_secs: 900,
             timestamps,
             swap_in_out: false,
+            port_description: None,
             series: vec![
                 SeriesOut {
                     name: "Inbound".to_string(),
@@ -1029,6 +1030,7 @@ mod tests {
             bucket_secs: 900,
             timestamps: Vec::new(),
             swap_in_out: false,
+            port_description: None,
             series: Vec::new(),
         };
         let bytes = render_graph_png(&resp, " bps", "Last 24 hours", "2026-12-18 16:00")
