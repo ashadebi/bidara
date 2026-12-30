@@ -245,11 +245,12 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
         "/admin/data-inputs" => "data_input_methods.view",
         "/admin/data-inputs/bulk" => "data_input_methods.edit",
         "/admin/data-sources/bulk" => "data_sources.edit",
-        "/admin/graph-templates/bulk" | "/admin/host-templates/bulk"
+        "/admin/graph-templates/bulk"
+        | "/admin/host-templates/bulk"
         | "/admin/data-templates/bulk" => "templates.edit",
-        "/admin/graph-templates"
-        | "/admin/host-templates"
-        | "/admin/data-templates" => "templates.view",
+        "/admin/graph-templates" | "/admin/host-templates" | "/admin/data-templates" => {
+            "templates.view"
+        }
         "/admin/settings" | "/admin/settings/alarm" => {
             if post {
                 "settings.edit"
@@ -296,7 +297,16 @@ pub fn required_permission(method: &str, path: &str) -> Option<&'static str> {
             }
         }
         "/admin/backups" => "router_backups.view",
-        p if p.starts_with("/admin/backups/") && p.ends_with("/run") => "router_backups.run",
+        p if p.starts_with("/admin/backups/")
+            && (p.ends_with("/run") || p.ends_with("/run-all") || p.ends_with("/test")) =>
+        {
+            "router_backups.run"
+        }
+        p if p.starts_with("/admin/backups/")
+            && (p.ends_with("/detect") || p.ends_with("/detect-all")) =>
+        {
+            "router_backups.edit"
+        }
         p if p.starts_with("/admin/backups/") && p.contains("/download") => {
             "router_backups.download"
         }

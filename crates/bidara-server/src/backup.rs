@@ -7,6 +7,7 @@
 //! (export/collect). Restore bukan v1. Kredensial terenkripsi
 //! at-rest (secrets.rs), tidak pernah dilog/ditampilkan.
 
+use bidara_poller::snmp::{parse_oid, SnmpTarget, SnmpValue};
 use sqlx::postgres::PgPool;
 use sqlx::Row;
 use std::path::{Path, PathBuf};
@@ -60,21 +61,198 @@ pub async fn load_config(db: &PgPool, device_id: i64) -> Option<BackupConfig> {
     })
 }
 
-/// Auto-detect tipe dari host template / sysDescr (best effort).
+/// Hasil deteksi vendor satu device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detection {
+    /// mikrotik|juniper|cisco-nexus|zte|huawei|bsdrp|linux|freebsd|unknown
+    pub vendor: String,
+    pub model: String,
+    /// template|sysObjectID|sysDescr|none
+    pub source: String,
+}
+
+#[must_use]
+pub fn vendor_label(vendor: &str) -> &'static str {
+    match vendor {
+        "mikrotik" => "MikroTik RouterOS",
+        "juniper" => "Juniper Junos",
+        "cisco-nexus" => "Cisco Nexus NX-OS",
+        "zte" => "ZTE ZXROS",
+        "huawei" => "Huawei VRP",
+        "tp-link" => "TP-Link OLT",
+        "bsdrp" => "BSDRP",
+        "linux" => "Linux",
+        "freebsd" => "FreeBSD",
+        _ => "Unknown",
+    }
+}
+
+fn vendor_from_text(hay: &str) -> Option<&'static str> {
+    let hay = hay.to_lowercase();
+    if hay.contains("mikrotik") || hay.contains("routeros") {
+        Some("mikrotik")
+    } else if hay.contains("juniper") || hay.contains("junos") {
+        Some("juniper")
+    } else if hay.contains("nexus") || hay.contains("nx-os") || hay.contains("nxos") {
+        Some("cisco-nexus")
+    } else if hay.contains("zte") || hay.contains("zxros") || hay.contains("zxctn") {
+        Some("zte")
+    } else if hay.contains("tp-link") || hay.contains("deltastream") || hay.contains("ds-p7") {
+        Some("tp-link")
+    } else if hay.contains("huawei") || hay.contains("vrp") {
+        Some("huawei")
+    } else if hay.contains("bsdrp") {
+        Some("bsdrp")
+    } else if hay.contains("freebsd") {
+        Some("freebsd")
+    } else if hay.contains("linux") || hay.contains("debian") || hay.contains("ubuntu") {
+        Some("linux")
+    } else {
+        None
+    }
+}
+
+/// Nomor enterprise (PEN) dari sysObjectID 1.3.6.1.4.1.<pen>.*
+fn enterprise_number(sys_object_id: &str) -> Option<u32> {
+    let oid = sys_object_id.trim().trim_start_matches('.');
+    let rest = oid.strip_prefix("1.3.6.1.4.1.")?;
+    rest.split('.').next()?.parse().ok()
+}
+
+fn vendor_from_enterprise(pen: u32) -> Option<&'static str> {
+    match pen {
+        14988 => Some("mikrotik"),
+        2636 => Some("juniper"),
+        9 => Some("cisco-nexus"),
+        3902 => Some("zte"),
+        2011 => Some("huawei"),
+        11863 => Some("tp-link"),
+        _ => None,
+    }
+}
+
+/// Model/OS ringkas dari sysDescr (tanpa mengarang: hanya potongan
+/// teks yang device sendiri laporkan).
+fn model_from_sys_descr(vendor: &str, sys_descr: &str) -> String {
+    let descr = sys_descr.trim().trim_matches('"');
+    if descr.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = descr.strip_prefix("RouterOS ") {
+        return rest.split_whitespace().next().unwrap_or("").to_owned();
+    }
+    if vendor == "juniper" {
+        if let Some(start) = descr.find('[') {
+            if let Some(end) = descr[start..].find(']') {
+                return descr[start + 1..start + end].to_owned();
+            }
+        }
+        for tok in descr.split(|c: char| c.is_whitespace() || c == ',') {
+            let low = tok.to_lowercase();
+            if low.starts_with("qfx")
+                || low.starts_with("mx")
+                || low.starts_with("ex")
+                || low.starts_with("srx")
+                || low.starts_with("acx")
+            {
+                return tok.to_owned();
+            }
+        }
+    }
+    let first = descr.lines().next().unwrap_or("").trim();
+    let first = first.split(',').next().unwrap_or(first).trim();
+    first.chars().take(80).collect()
+}
+
+/// Deteksi vendor berurutan: host template spesifik (bukan
+/// Generic) -> sysObjectID enterprise -> kata kunci sysDescr ->
+/// unknown jujur. Template Generic tidak pernah menang atas SNMP.
+#[must_use]
+pub fn detect_vendor(template: &str, sys_object_id: &str, sys_descr: &str) -> Detection {
+    let tpl = template.trim();
+    if !tpl.is_empty() && !tpl.to_lowercase().contains("generic") {
+        if let Some(v) = vendor_from_text(tpl) {
+            return Detection {
+                vendor: v.to_owned(),
+                model: model_from_sys_descr(v, sys_descr),
+                source: "template".to_owned(),
+            };
+        }
+    }
+    if let Some(pen) = enterprise_number(sys_object_id) {
+        if let Some(v) = vendor_from_enterprise(pen) {
+            return Detection {
+                vendor: v.to_owned(),
+                model: model_from_sys_descr(v, sys_descr),
+                source: "sysObjectID".to_owned(),
+            };
+        }
+    }
+    if let Some(v) = vendor_from_text(sys_descr) {
+        return Detection {
+            vendor: v.to_owned(),
+            model: model_from_sys_descr(v, sys_descr),
+            source: "sysDescr".to_owned(),
+        };
+    }
+    Detection {
+        vendor: "unknown".to_owned(),
+        model: String::new(),
+        source: "none".to_owned(),
+    }
+}
+
+/// Kompatibilitas pemanggil lama.
 #[must_use]
 pub fn detect_type(template: &str, sys_descr: &str) -> &'static str {
-    let hay = format!("{} {}", template.to_lowercase(), sys_descr.to_lowercase());
-    if hay.contains("mikrotik") || hay.contains("routeros") {
-        "mikrotik"
-    } else if hay.contains("bsdrp") || hay.contains("bird") {
-        "bsdrp"
-    } else if hay.contains("freebsd") {
-        "freebsd"
-    } else if hay.contains("linux") || hay.contains("debian") || hay.contains("ubuntu") {
-        "linux"
-    } else {
-        "auto"
+    match detect_vendor(template, "", sys_descr).vendor.as_str() {
+        "mikrotik" => "mikrotik",
+        "juniper" => "juniper",
+        "cisco-nexus" => "cisco-nexus",
+        "zte" => "zte",
+        "huawei" => "huawei",
+        "tp-link" => "tp-link",
+        "bsdrp" => "bsdrp",
+        "linux" => "linux",
+        "freebsd" => "freebsd",
+        _ => "auto",
     }
+}
+
+/// Perintah backup config read-only per vendor + ekstensi file.
+#[must_use]
+pub fn backup_command(vendor: &str) -> Option<(&'static str, &'static str)> {
+    match vendor {
+        "mikrotik" => Some(("/export", "rsc")),
+        "juniper" => Some(("show configuration | display set", "set.txt")),
+        "cisco-nexus" => Some(("terminal length 0 ; show running-config", "cfg")),
+        "zte" => Some(("terminal length 0 ; show running-config", "cfg")),
+        "huawei" => Some((
+            "screen-length 0 temporary ; display current-configuration",
+            "cfg",
+        )),
+        _ => None,
+    }
+}
+
+/// Perintah uji koneksi read-only per vendor.
+#[must_use]
+pub fn test_command(vendor: &str) -> &'static str {
+    match vendor {
+        "mikrotik" => "/system identity print",
+        "juniper" => "show version | match Model",
+        "cisco-nexus" => "show version | include NXOS",
+        "zte" => "show version",
+        "huawei" => "display version",
+        "bsdrp" | "freebsd" => "hostname; uname -a",
+        _ => "hostname; uname -a",
+    }
+}
+
+/// Kredensial backup lengkap? (username + secret tersimpan)
+#[must_use]
+pub fn credentials_ready(cfg: &BackupConfig) -> bool {
+    !cfg.username.trim().is_empty() && cfg.secret_encrypted.is_some()
 }
 
 struct SshTarget {
@@ -106,6 +284,10 @@ async fn ssh_run(target: &SshTarget, remote_cmd: &str) -> Result<Vec<u8>, String
         "ConnectTimeout=10",
         "-o",
         "BatchMode=no",
+        "-o",
+        "HostKeyAlgorithms=+ssh-rsa",
+        "-o",
+        "PubkeyAcceptedAlgorithms=+ssh-rsa",
         "-p",
         &target.port.to_string(),
     ]);
@@ -185,6 +367,8 @@ fn now_unix() -> i64 {
 pub async fn run_backup(db: &PgPool, device_id: i64, trigger: &str) -> Result<i64, String> {
     let dev = sqlx::query(
         "SELECT d.description, d.hostname, COALESCE(d.snmp_sys_descr,'') AS descr, \
+                COALESCE(d.detected_vendor,'') AS detected, \
+                COALESCE(d.sys_object_id,'') AS sys_oid, \
                 COALESCE(t.name,'') AS tpl \
          FROM devices d LEFT JOIN host_templates t ON t.id=d.host_template_id \
          WHERE d.id=$1",
@@ -200,7 +384,17 @@ pub async fn run_backup(db: &PgPool, device_id: i64, trigger: &str) -> Result<i6
         .await
         .ok_or_else(|| "no backup config created for this device yet".to_owned())?;
     let device_type = if cfg.device_type == "auto" {
-        detect_type(&dev.get::<String, _>("tpl"), &dev.get::<String, _>("descr")).to_owned()
+        let detected: String = dev.get("detected");
+        if !detected.is_empty() && detected != "unknown" {
+            detected
+        } else {
+            detect_vendor(
+                &dev.get::<String, _>("tpl"),
+                &dev.get::<String, _>("sys_oid"),
+                &dev.get::<String, _>("descr"),
+            )
+            .vendor
+        }
     } else {
         cfg.device_type.clone()
     };
@@ -252,7 +446,10 @@ async fn collect(
     description: &str,
 ) -> Result<(String, i64, String), String> {
     if cfg.method == "api" {
-        return Err("API method (RouterOS API) not implemented yet; use SSH".to_owned());
+        return Err(
+            "API method is not available for this vendor yet; use SSH (MikroTik SSH export is supported)"
+                .to_owned(),
+        );
     }
     if cfg.username.is_empty() {
         return Err("backup username is empty".to_owned());
@@ -284,23 +481,53 @@ async fn collect(
     tokio::fs::create_dir_all(&base)
         .await
         .map_err(|e| format!("failed to create backup directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+        if let Some(parent) = base.parent() {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
 
     match device_type {
-        "mikrotik" => {
-            let out = ssh_run(&target, "/export").await?;
-            if out.is_empty() {
-                return Err("MikroTik export is empty".to_owned());
+        "mikrotik" | "juniper" | "cisco-nexus" | "zte" | "huawei" => {
+            let (cmd, ext) = backup_command(device_type)
+                .ok_or_else(|| format!("no backup command for vendor '{device_type}'"))?;
+            let out = ssh_run(&target, cmd).await?;
+            let text = String::from_utf8_lossy(&out);
+            if out.len() < 32 || text.trim().is_empty() {
+                return Err(format!(
+                    "{} backup output is empty/too short ({} bytes)",
+                    vendor_label(device_type),
+                    out.len()
+                ));
             }
-            let file = format!("{safe_name}-{stamp}.rsc");
-            tokio::fs::write(base.join(&file), &out)
-                .await
-                .map_err(|e| e.to_string())?;
+            let lower = text.to_lowercase();
+            if lower.contains("invalid input")
+                || lower.contains("syntax error")
+                || lower.contains("% unknown command")
+                || lower.contains("unknown command")
+            {
+                return Err(format!(
+                    "{} rejected the backup command; first line: {}",
+                    vendor_label(device_type),
+                    text.lines().next().unwrap_or("").chars().take(160).collect::<String>()
+                ));
+            }
+            let file = format!("{safe_name}-{stamp}.{ext}");
+            write_private(&base.join(&file), &out).await?;
             Ok((
                 format!("{}/{file}", cfg.device_id),
                 out.len() as i64,
                 secrets::sha256_hex(&out),
             ))
         }
+        "tp-link" => Err(
+            "TP-Link OLT backup method is not verified yet for this firmware; \
+             device is detected and waiting for a verified CLI backup method"
+                .to_owned(),
+        ),
         "bsdrp" => {
             let dir_name = format!("{safe_name}-{stamp}");
             let dir = base.join(&dir_name);
@@ -414,18 +641,17 @@ async fn collect(
                 return Err(format!("all SSH sections failed: {last_err}"));
             }
             let file = format!("{safe_name}-{stamp}.txt");
-            tokio::fs::write(base.join(&file), body.as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
+            write_private(&base.join(&file), body.as_bytes()).await?;
             Ok((
                 format!("{}/{file}", cfg.device_id),
                 body.len() as i64,
                 secrets::sha256_hex(body.as_bytes()),
             ))
         }
-        _ => Err(format!(
-            "unknown device type '{device_type}'; choose mikrotik/bsdrp/linux/freebsd in the backup form"
-        )),
+        _ => Err(
+            "vendor not detected for this device; run Detect vendor in Router Backups or choose the type manually (MikroTik/Juniper/Cisco Nexus/ZTE/Huawei/BSDRP/Linux/FreeBSD)"
+                .to_owned(),
+        ),
     }
 }
 
@@ -436,9 +662,20 @@ async fn write_rel(dir: &Path, rel: &str, data: &[u8]) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
     }
+    write_private(&path, data).await
+}
+
+/// Tulis file backup dengan permission 600 (config berisi secret).
+async fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     tokio::fs::write(path, data)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// Baca isi backup sebagai teks untuk diff/download (direktori BSDRP
@@ -594,6 +831,182 @@ pub fn retention_keep(
     keep
 }
 
+/// Pastikan semua device punya baris backup config (nonaktif,
+/// menunggu kredensial) supaya tampil di menu Router Backups.
+pub async fn ensure_backup_configs(db: &PgPool) {
+    let _ = sqlx::query(
+        "INSERT INTO backup_configs (device_id) SELECT id FROM devices \
+         ON CONFLICT (device_id) DO NOTHING",
+    )
+    .execute(db)
+    .await;
+}
+
+/// Deteksi vendor satu device: SNMP GET sysObjectID.0 + sysDescr.0
+/// memakai kredensial tersimpan (read-only), simpan hasilnya ke
+/// devices.detected_*. SNMP tidak menjawab -> klasifikasi dari
+/// template saja, atau unknown jujur; tidak pernah mengarang.
+pub async fn detect_device(db: &PgPool, device_id: i64) -> Result<Detection, String> {
+    let dev = sqlx::query(
+        "SELECT d.hostname, d.snmp_version, d.snmp_port, d.snmp_timeout_ms, \
+                COALESCE(d.snmp_sys_descr,'') AS descr, COALESCE(t.name,'') AS tpl \
+         FROM devices d LEFT JOIN host_templates t ON t.id=d.host_template_id \
+         WHERE d.id=$1",
+    )
+    .bind(device_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "device not found".to_owned())?;
+    let hostname: String = dev.get("hostname");
+    let template: String = dev.get("tpl");
+    let mut sys_descr: String = dev.get("descr");
+    let mut sys_oid = String::new();
+    let version: i16 = dev.get("snmp_version");
+    if version > 0 {
+        let port = u16::try_from(dev.get::<i32, _>("snmp_port")).unwrap_or(161);
+        let addr = match hostname.parse::<std::net::IpAddr>() {
+            Ok(ip) => Some(std::net::SocketAddr::new(ip, port)),
+            Err(_) => tokio::net::lookup_host((hostname.as_str(), port))
+                .await
+                .ok()
+                .and_then(|mut it| it.next()),
+        };
+        if let Some(addr) = addr {
+            let timeout_ms = dev.get::<i32, _>("snmp_timeout_ms").clamp(500, 3000) as u64;
+            let target = SnmpTarget {
+                addr,
+                version: version as u8,
+                community: crate::devices::device_community(db, device_id).await,
+                v3: if version == 3 {
+                    crate::devices::device_v3_config(db, device_id).await
+                } else {
+                    None
+                },
+                timeout: Duration::from_millis(timeout_ms),
+                retries: 1,
+            };
+            let oids: Vec<Vec<u32>> = [".1.3.6.1.2.1.1.2.0", ".1.3.6.1.2.1.1.1.0"]
+                .iter()
+                .filter_map(|o| parse_oid(o))
+                .collect();
+            if let Ok(map) = target.get_many(&oids).await {
+                if let Some(SnmpValue::Oid(oid)) = map.get(".1.3.6.1.2.1.1.2.0") {
+                    sys_oid = format!(
+                        ".{}",
+                        oid.iter().map(u32::to_string).collect::<Vec<_>>().join(".")
+                    );
+                }
+                if let Some(SnmpValue::OctetString(d)) = map.get(".1.3.6.1.2.1.1.1.0") {
+                    if !d.trim().is_empty() {
+                        sys_descr = d.trim().to_owned();
+                    }
+                }
+            }
+        }
+    }
+    let det = detect_vendor(&template, &sys_oid, &sys_descr);
+    let _ = sqlx::query(
+        "UPDATE devices SET detected_vendor=$2, detected_model=$3, \
+                detection_source=$4, sys_object_id=$5, detected_at=now(), \
+                snmp_sys_descr=CASE WHEN $6<>'' THEN $6 ELSE snmp_sys_descr END \
+         WHERE id=$1",
+    )
+    .bind(device_id)
+    .bind(&det.vendor)
+    .bind(&det.model)
+    .bind(&det.source)
+    .bind(&sys_oid)
+    .bind(&sys_descr)
+    .execute(db)
+    .await;
+    Ok(det)
+}
+
+/// Deteksi semua device (berurutan; device mati kena timeout SNMP
+/// singkat). Return ringkasan vendor -> jumlah.
+pub async fn detect_all(db: &PgPool) -> Vec<(String, i64)> {
+    ensure_backup_configs(db).await;
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM devices ORDER BY id")
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+    for id in ids {
+        let _ = detect_device(db, id).await;
+    }
+    sqlx::query(
+        "SELECT COALESCE(NULLIF(detected_vendor,''),'unknown') AS v, count(*) AS c \
+         FROM devices GROUP BY v ORDER BY c DESC",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
+    .iter()
+    .map(|r| (r.get::<String, _>("v"), r.get::<i64, _>("c")))
+    .collect()
+}
+
+/// Uji koneksi backup (SSH perintah read-only per vendor).
+/// Return baris pertama output; error jelas bila kredensial salah.
+pub async fn test_connection(db: &PgPool, device_id: i64) -> Result<String, String> {
+    let dev = sqlx::query(
+        "SELECT d.hostname, COALESCE(d.detected_vendor,'') AS detected, \
+                COALESCE(d.snmp_sys_descr,'') AS descr, \
+                COALESCE(d.sys_object_id,'') AS sys_oid, COALESCE(t.name,'') AS tpl \
+         FROM devices d LEFT JOIN host_templates t ON t.id=d.host_template_id \
+         WHERE d.id=$1",
+    )
+    .bind(device_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "device not found".to_owned())?;
+    let cfg = load_config(db, device_id)
+        .await
+        .ok_or_else(|| "no backup config yet; save credentials first".to_owned())?;
+    if !credentials_ready(&cfg) {
+        return Err("waiting for credentials: fill SSH username + password/key first".to_owned());
+    }
+    let vendor = if cfg.device_type == "auto" {
+        let detected: String = dev.get("detected");
+        if !detected.is_empty() && detected != "unknown" {
+            detected
+        } else {
+            detect_vendor(
+                &dev.get::<String, _>("tpl"),
+                &dev.get::<String, _>("sys_oid"),
+                &dev.get::<String, _>("descr"),
+            )
+            .vendor
+        }
+    } else {
+        cfg.device_type.clone()
+    };
+    if vendor == "unknown" {
+        return Err(
+            "vendor not detected; run Detect vendor or choose the type manually".to_owned(),
+        );
+    }
+    let secret = secrets::decrypt(cfg.secret_encrypted.as_deref().unwrap_or_default())?;
+    let target = SshTarget {
+        host: dev.get("hostname"),
+        port: cfg.port,
+        username: cfg.username.clone(),
+        secret,
+        secret_kind: cfg.secret_kind.clone(),
+    };
+    let out = ssh_run(&target, test_command(&vendor)).await?;
+    let first = String::from_utf8_lossy(&out)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("connected")
+        .chars()
+        .take(160)
+        .collect::<String>();
+    Ok(format!("{} OK: {first}", vendor_label(&vendor)))
+}
+
 /// Scheduler: tiap menit cek jadwal WIB config enabled; jalankan
 /// yang jatuh tempo dan belum ada run pada jam itu hari ini.
 pub async fn scheduler_loop(db: PgPool) {
@@ -645,6 +1058,42 @@ mod tests {
         assert_eq!(detect_type("", "FreeBSD 13"), "freebsd");
         assert_eq!(detect_type("", "Linux Debian"), "linux");
         assert_eq!(detect_type("", ""), "auto");
+    }
+
+    #[test]
+    fn detect_vendors() {
+        // Template spesifik menang.
+        assert_eq!(detect_vendor("Juniper Junos", "", "").vendor, "juniper");
+        assert_eq!(detect_vendor("Cisco Nexus", "", "").vendor, "cisco-nexus");
+        // Template Generic kalah dari sysObjectID (kasus STH).
+        let d = detect_vendor(
+            "Generic SNMP-enabled Host",
+            ".1.3.6.1.4.1.14988.1",
+            "RouterOS CCR1009-7G-1C-1S+",
+        );
+        assert_eq!(d.vendor, "mikrotik");
+        assert_eq!(d.model, "CCR1009-7G-1C-1S+");
+        assert_eq!(d.source, "sysObjectID");
+        let d = detect_vendor("", ".1.3.6.1.4.1.2636.1.1.1.2.144", "Juniper [MX204] JUNOS");
+        assert_eq!((d.vendor.as_str(), d.model.as_str()), ("juniper", "MX204"));
+        assert_eq!(
+            detect_vendor("", ".1.3.6.1.4.1.3902.3.100", "ZXCTN 6120H-S").vendor,
+            "zte"
+        );
+        assert_eq!(
+            detect_vendor("", ".1.3.6.1.4.1.9.12.3", "NX-OS").vendor,
+            "cisco-nexus"
+        );
+        assert_eq!(
+            detect_vendor("", ".1.3.6.1.4.1.2011.2", "").vendor,
+            "huawei"
+        );
+        assert_eq!(
+            detect_vendor("Generic SNMP-enabled Host", "", "").vendor,
+            "unknown"
+        );
+        assert!(backup_command("juniper").is_some());
+        assert!(backup_command("unknown").is_none());
     }
 
     #[test]

@@ -264,9 +264,15 @@ fn device_form_html(
          <div class=\"row\"><label>Enable backup</label>\
          <input type=\"checkbox\" name=\"backup_enabled\" value=\"1\"></div>\
          <div class=\"row\"><label>Type</label><select name=\"backup_type\">\
-         <option value=\"auto\">auto-detect</option><option value=\"mikrotik\">mikrotik</option>\
-         <option value=\"bsdrp\">bsdrp</option><option value=\"linux\">linux</option>\
-         <option value=\"freebsd\">freebsd</option></select></div>\
+         <option value=\"auto\">auto-detect (follow detected vendor)</option>\
+         <option value=\"mikrotik\">MikroTik RouterOS</option>\
+         <option value=\"juniper\">Juniper Junos</option>\
+         <option value=\"cisco-nexus\">Cisco Nexus NX-OS</option>\
+         <option value=\"zte\">ZTE ZXROS</option>\
+         <option value=\"huawei\">Huawei VRP</option>\
+         <option value=\"tp-link\">TP-Link OLT</option>\
+         <option value=\"bsdrp\">BSDRP</option><option value=\"linux\">Linux</option>\
+         <option value=\"freebsd\">FreeBSD</option></select></div>\
          <div class=\"row\"><label>Method</label><select name=\"backup_method\">\
          <option value=\"ssh\">SSH</option><option value=\"api\">API</option></select></div>\
          <div class=\"row\"><label>Port</label><input name=\"backup_port\" value=\"22\" size=\"6\"></div>\
@@ -1613,11 +1619,11 @@ fn attach_port_descriptions(
         for (idx, name, alias) in &ports {
             let title = &sp.title;
             let matched = title.match_indices(name.as_str()).any(|(pos, _)| {
-                let before_ok = pos == 0
-                    || title[..pos].ends_with(|c: char| c.is_whitespace() || c == '-');
+                let before_ok =
+                    pos == 0 || title[..pos].ends_with(|c: char| c.is_whitespace() || c == '-');
                 let after = &title[pos + name.len()..];
-                let after_ok = after.is_empty()
-                    || after.starts_with(|c: char| c.is_whitespace() || c == '(');
+                let after_ok =
+                    after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || c == '(');
                 before_ok && after_ok
             });
             if matched {
@@ -1691,6 +1697,7 @@ enum Vendor {
     Zte,
     Mikrotik,
     Cisco,
+    TpLink,
     Other,
 }
 
@@ -1702,6 +1709,7 @@ fn vendor_from_sys_oid(oid: &[u32]) -> Vendor {
             3902 => Vendor::Zte,
             14988 => Vendor::Mikrotik,
             9 => Vendor::Cisco,
+            11863 => Vendor::TpLink,
             _ => Vendor::Other,
         };
     }
@@ -3651,6 +3659,364 @@ pub async fn test_cegatan(
     Json(serde_json::json!({"ok": true, "detail": detail, "qps": qps})).into_response()
 }
 
+// ---------- MikroTik Switch + TP-Link OLT (walk nyata 2026-12-30) ----------
+// CRS328-4C-20S-4S+ RouterOS 6.47.10: dot1d FDB 2358 MAC, Q-BRIDGE
+// FDB per VLAN, PVID per port, dot1dStp port state/transitions.
+// POWER-ETHERNET-MIB + LAG MIB tidak dijawab model ini; PoE/bonding
+// hanya ditawarkan bila tabel/interface-nya benar-benar ada.
+// DS-P7001-04 DeltaStream: IF-MIB + FDB 666 MAC + health privat
+// 11863.6.4 (CPU/mem/temp); tabel ONU/PON DOM tidak diekspos SNMP.
+
+fn stp_state_label(v: f64) -> &'static str {
+    match v as i64 {
+        1 => "disabled",
+        2 => "blocking",
+        3 => "listening",
+        4 => "learning",
+        5 => "forwarding",
+        6 => "broken",
+        _ => "unknown",
+    }
+}
+
+struct SwitchRows<'a> {
+    fdb_rows: &'a WalkRows,
+    qfdb_rows: &'a WalkRows,
+    pvid: &'a HashMap<i64, SnmpValue>,
+    stp_state: &'a HashMap<i64, SnmpValue>,
+    stp_transitions: &'a HashMap<i64, SnmpValue>,
+    base_port_ifindex: &'a HashMap<i64, SnmpValue>,
+    poe_rows: &'a WalkRows,
+}
+
+fn mikrotik_switch_specs(
+    desc: &str,
+    if_names: &HashMap<i64, String>,
+    rows: &SwitchRows,
+) -> Vec<GraphSpec> {
+    let mut specs = Vec::new();
+    let section = "Switch — Bridge / VLAN / STP / PoE / Bonding";
+    if !rows.fdb_rows.is_empty() {
+        let mut vlans: Vec<(u32, usize)> = Vec::new();
+        for (oid, _) in rows.qfdb_rows {
+            if let Some(vlan) = oid.get(13) {
+                match vlans.iter_mut().find(|(v, _)| v == vlan) {
+                    Some((_, c)) => *c += 1,
+                    None => vlans.push((*vlan, 1)),
+                }
+            }
+        }
+        vlans.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+        let vlan_detail = vlans
+            .iter()
+            .take(12)
+            .map(|(v, c)| format!("VLAN {v}: {c} MAC"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut pvid_list: Vec<String> = rows
+            .pvid
+            .iter()
+            .filter_map(|(port, v)| v.as_f64().map(|p| format!("port {port} PVID {p:.0}")))
+            .collect();
+        pvid_list.sort();
+        specs.push(spec(
+            "switch_mac_total".into(),
+            section,
+            format!("{desc} - Switch - Bridge MAC Count"),
+            format!(
+                "dot1dTpFdb learned MACs now {}; {vlan_detail}. {}",
+                rows.fdb_rows.len(),
+                pvid_list.join(", ")
+            ),
+            "MikroTik - Switch",
+            vec![ss(
+                "mac_count",
+                "gauge",
+                "walkcount:.1.3.6.1.2.1.17.4.3.1.1".into(),
+                None,
+                "MAC Count",
+            )],
+        ));
+        for (vlan, count) in vlans.iter().take(12) {
+            specs.push(spec(
+                format!("switch_mac_vlan:{vlan}"),
+                section,
+                format!("{desc} - Switch - MAC Count VLAN {vlan}"),
+                format!("Q-BRIDGE FDB learned MACs in VLAN {vlan}, now {count}"),
+                "MikroTik - Switch",
+                vec![ss(
+                    "mac_count",
+                    "gauge",
+                    format!("walkcount:.1.3.6.1.2.1.17.7.1.2.2.1.1.{vlan}"),
+                    None,
+                    "MAC Count",
+                )],
+            ));
+        }
+    }
+    let mut ports: Vec<i64> = rows.stp_state.keys().copied().collect();
+    ports.sort_unstable();
+    for port in ports {
+        let state = rows
+            .stp_state
+            .get(&port)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let ifindex = rows
+            .base_port_ifindex
+            .get(&port)
+            .and_then(|v| v.as_f64())
+            .map(|v| v as i64);
+        let name = ifindex
+            .and_then(|i| if_names.get(&i).cloned())
+            .unwrap_or_else(|| format!("bridge port {port}"));
+        let mut series = vec![ss(
+            "stp_state",
+            "gauge",
+            format!(".1.3.6.1.2.1.17.2.15.1.3.{port}"),
+            None,
+            "STP State",
+        )];
+        if rows.stp_transitions.contains_key(&port) {
+            series.push(ss(
+                "stp_transitions",
+                "counter",
+                format!(".1.3.6.1.2.1.17.2.15.1.10.{port}"),
+                None,
+                "Forward Transitions",
+            ));
+        }
+        let sp = spec(
+            format!("switch_stp:{port}"),
+            section,
+            format!("{desc} - Switch - STP {name}"),
+            format!(
+                "dot1dStpPortState now {state:.0} ({}) + forward transitions; 5=forwarding, 2=blocking",
+                stp_state_label(state)
+            ),
+            "MikroTik - Switch",
+            series,
+        );
+        specs.push(match ifindex {
+            Some(idx) => with_port(sp, "", idx),
+            None => sp,
+        });
+    }
+    // PoE-out standar (POWER-ETHERNET-MIB pethPsePortTable): hanya
+    // bila device menjawab; CRS328 tidak mengeksposnya.
+    let poe = table_cells(rows.poe_rows, &[1, 3, 6, 1, 2, 1, 105, 1, 1, 1]);
+    for suffix in table_suffixes(&poe) {
+        if suffix.len() != 2 {
+            continue;
+        }
+        let (group, port) = (suffix[0], suffix[1]);
+        let power_mw = cell_num(&poe, 11, &suffix);
+        let mut series = vec![ss(
+            "poe_status",
+            "gauge",
+            format!(".1.3.6.1.2.1.105.1.1.1.6.{group}.{port}"),
+            None,
+            "PoE Status",
+        )];
+        if power_mw.is_some() {
+            series.push(ss(
+                "poe_power",
+                "gauge",
+                format!(".1.3.6.1.2.1.105.1.1.1.11.{group}.{port}"),
+                Some(0.001),
+                "PoE Power W",
+            ));
+        }
+        specs.push(spec(
+            format!("switch_poe:{group}.{port}"),
+            section,
+            format!("{desc} - Switch - PoE Out {group}/{port}"),
+            "POWER-ETHERNET-MIB detection status + power".into(),
+            "MikroTik - Switch",
+            series,
+        ));
+    }
+    // Bonding/LACP: interface bond yang benar-benar ada.
+    let mut bonds: Vec<(&i64, &String)> = if_names
+        .iter()
+        .filter(|(_, n)| n.to_lowercase().contains("bond"))
+        .collect();
+    bonds.sort();
+    for (idx, name) in bonds {
+        specs.push(with_port(
+            spec(
+                format!("switch_bond:{idx}"),
+                section,
+                format!("{desc} - Switch - Bonding {name}"),
+                format!("bond interface ifIndex {idx}: traffic + oper status"),
+                "MikroTik - Switch",
+                vec![
+                    ss(
+                        "traffic_in",
+                        "counter",
+                        format!(".1.3.6.1.2.1.31.1.1.1.6.{idx}"),
+                        Some(8.0),
+                        "Inbound",
+                    ),
+                    ss(
+                        "traffic_out",
+                        "counter",
+                        format!(".1.3.6.1.2.1.31.1.1.1.10.{idx}"),
+                        Some(8.0),
+                        "Outbound",
+                    ),
+                    ss(
+                        "oper_status",
+                        "gauge",
+                        format!(".1.3.6.1.2.1.2.2.1.8.{idx}"),
+                        None,
+                        "Oper Status",
+                    ),
+                ],
+            ),
+            "",
+            *idx,
+        ));
+    }
+    specs
+}
+
+fn tplink_olt_specs(
+    desc: &str,
+    if_names: &HashMap<i64, String>,
+    health_rows: &WalkRows,
+    fdb_rows: &WalkRows,
+) -> Vec<GraphSpec> {
+    let mut specs = Vec::new();
+    let health: HashMap<String, f64> = health_rows
+        .iter()
+        .filter_map(|(oid, v)| {
+            v.as_f64()
+                .map(|n| (oid_join("", 0, oid).trim_start_matches(".0").to_string(), n))
+        })
+        .collect();
+    let get = |suffix: &str| {
+        health
+            .get(&format!(".1.3.6.1.4.1.11863.6.4.{suffix}"))
+            .copied()
+    };
+    let mut cpu = Vec::new();
+    for (col, label) in [(2, "CPU % A"), (3, "CPU % B"), (4, "CPU % C")] {
+        if get(&format!("1.1.1.1.{col}.1")).is_some() {
+            cpu.push(ss(
+                &format!("cpu_{col}"),
+                "gauge",
+                format!(".1.3.6.1.4.1.11863.6.4.1.1.1.1.{col}.1"),
+                None,
+                label,
+            ));
+        }
+    }
+    if !cpu.is_empty() {
+        specs.push(spec(
+            "olt_cpu".into(),
+            "OLT — Health / PON / ONU",
+            format!("{desc} - OLT CPU Utilization"),
+            "TP-Link private health 11863.6.4.1.1 (percent)".into(),
+            "TP-Link OLT - Health",
+            cpu,
+        ));
+    }
+    if get("1.2.1.1.2.1").is_some() {
+        specs.push(spec(
+            "olt_memory".into(),
+            "OLT — Health / PON / ONU",
+            format!("{desc} - OLT Memory Utilization"),
+            "TP-Link private health 11863.6.4.1.2 (percent)".into(),
+            "TP-Link OLT - Health",
+            vec![ss(
+                "memory",
+                "gauge",
+                ".1.3.6.1.4.1.11863.6.4.1.2.1.1.2.1".into(),
+                None,
+                "Memory %",
+            )],
+        ));
+    }
+    if get("1.3.1.1.2.1").is_some() {
+        specs.push(spec(
+            "olt_temperature".into(),
+            "OLT — Health / PON / ONU",
+            format!("{desc} - OLT Temperature"),
+            "TP-Link private health 11863.6.4.1.3 (degrees C)".into(),
+            "TP-Link OLT - Health",
+            vec![ss(
+                "temperature",
+                "gauge",
+                ".1.3.6.1.4.1.11863.6.4.1.3.1.1.2.1".into(),
+                None,
+                "Temperature C",
+            )],
+        ));
+    }
+    if !fdb_rows.is_empty() {
+        specs.push(spec(
+            "olt_mac_count".into(),
+            "OLT — Health / PON / ONU",
+            format!("{desc} - OLT Learned MAC Count"),
+            format!(
+                "dot1dTpFdb learned MACs now {} (ONU count itself is not exposed over SNMP on this firmware)",
+                fdb_rows.len()
+            ),
+            "TP-Link OLT - Health",
+            vec![ss(
+                "mac_count",
+                "gauge",
+                "walkcount:.1.3.6.1.2.1.17.4.3.1.1".into(),
+                None,
+                "MAC Count",
+            )],
+        ));
+    }
+    let mut pons: Vec<(&i64, &String)> = if_names
+        .iter()
+        .filter(|(_, n)| n.to_lowercase().starts_with("gpon"))
+        .collect();
+    pons.sort();
+    for (idx, name) in pons {
+        specs.push(with_port(
+            spec(
+                format!("olt_pon:{idx}"),
+                "OLT — Health / PON / ONU",
+                format!("{desc} - PON {name} - Traffic/Status"),
+                format!("GPON port ifIndex {idx}: traffic + oper status (per-ONU/DOM not exposed over SNMP)"),
+                "TP-Link OLT - PON",
+                vec![
+                    ss(
+                        "traffic_in",
+                        "counter",
+                        format!(".1.3.6.1.2.1.31.1.1.1.6.{idx}"),
+                        Some(8.0),
+                        "Inbound",
+                    ),
+                    ss(
+                        "traffic_out",
+                        "counter",
+                        format!(".1.3.6.1.2.1.31.1.1.1.10.{idx}"),
+                        Some(8.0),
+                        "Outbound",
+                    ),
+                    ss(
+                        "oper_status",
+                        "gauge",
+                        format!(".1.3.6.1.2.1.2.2.1.8.{idx}"),
+                        None,
+                        "Oper Status",
+                    ),
+                ],
+            ),
+            "",
+            *idx,
+        ));
+    }
+    specs
+}
+
 /// Walk yang hanya jalan bila gate vendor cocok (device lain tidak
 /// diperlambat walk yang pasti kosong).
 async fn walk_gated(target: &SnmpTarget, run: bool, base: &[u32]) -> Vec<(Vec<u32>, SnmpValue)> {
@@ -3763,66 +4129,74 @@ async fn discover(
             .filter(|s| *s > 0.0)
             .map(|s| format!(", {s:.0} Mbps"))
             .unwrap_or_default();
-        specs.push(with_port(spec(
-            format!("iface:{idx}"),
-            "Interfaces — Traffic (SNMP - Interface Statistics)",
-            format!("{desc} - Traffic - {label}"),
-            format!("ifIndex {idx}, oper {oper_s}{speed}, ifHCInOctets/ifHCOutOctets"),
-            "Interface - Traffic (bits/sec)",
-            vec![
-                ss(
-                    "traffic_in",
-                    "counter",
-                    format!(".1.3.6.1.2.1.31.1.1.1.6.{idx}"),
-                    Some(8.0),
-                    "Inbound",
-                ),
-                ss(
-                    "traffic_out",
-                    "counter",
-                    format!(".1.3.6.1.2.1.31.1.1.1.10.{idx}"),
-                    Some(8.0),
-                    "Outbound",
-                ),
-            ],
-        ), &alias, idx));
-        specs.push(with_port(spec(
-            format!("iface_err:{idx}"),
-            "Interfaces — Errors/Discards",
-            format!("{desc} - Errors - {label}"),
-            format!("ifIndex {idx}, ifInErrors/ifOutErrors/ifInDiscards/ifOutDiscards"),
-            "Interface - Traffic (bits/sec)",
-            vec![
-                ss(
-                    "errors_in",
-                    "counter",
-                    format!(".1.3.6.1.2.1.2.2.1.14.{idx}"),
-                    None,
-                    "Errors In",
-                ),
-                ss(
-                    "errors_out",
-                    "counter",
-                    format!(".1.3.6.1.2.1.2.2.1.20.{idx}"),
-                    None,
-                    "Errors Out",
-                ),
-                ss(
-                    "discards_in",
-                    "counter",
-                    format!(".1.3.6.1.2.1.2.2.1.13.{idx}"),
-                    None,
-                    "Discards In",
-                ),
-                ss(
-                    "discards_out",
-                    "counter",
-                    format!(".1.3.6.1.2.1.2.2.1.19.{idx}"),
-                    None,
-                    "Discards Out",
-                ),
-            ],
-        ), &alias, idx));
+        specs.push(with_port(
+            spec(
+                format!("iface:{idx}"),
+                "Interfaces — Traffic (SNMP - Interface Statistics)",
+                format!("{desc} - Traffic - {label}"),
+                format!("ifIndex {idx}, oper {oper_s}{speed}, ifHCInOctets/ifHCOutOctets"),
+                "Interface - Traffic (bits/sec)",
+                vec![
+                    ss(
+                        "traffic_in",
+                        "counter",
+                        format!(".1.3.6.1.2.1.31.1.1.1.6.{idx}"),
+                        Some(8.0),
+                        "Inbound",
+                    ),
+                    ss(
+                        "traffic_out",
+                        "counter",
+                        format!(".1.3.6.1.2.1.31.1.1.1.10.{idx}"),
+                        Some(8.0),
+                        "Outbound",
+                    ),
+                ],
+            ),
+            &alias,
+            idx,
+        ));
+        specs.push(with_port(
+            spec(
+                format!("iface_err:{idx}"),
+                "Interfaces — Errors/Discards",
+                format!("{desc} - Errors - {label}"),
+                format!("ifIndex {idx}, ifInErrors/ifOutErrors/ifInDiscards/ifOutDiscards"),
+                "Interface - Traffic (bits/sec)",
+                vec![
+                    ss(
+                        "errors_in",
+                        "counter",
+                        format!(".1.3.6.1.2.1.2.2.1.14.{idx}"),
+                        None,
+                        "Errors In",
+                    ),
+                    ss(
+                        "errors_out",
+                        "counter",
+                        format!(".1.3.6.1.2.1.2.2.1.20.{idx}"),
+                        None,
+                        "Errors Out",
+                    ),
+                    ss(
+                        "discards_in",
+                        "counter",
+                        format!(".1.3.6.1.2.1.2.2.1.13.{idx}"),
+                        None,
+                        "Discards In",
+                    ),
+                    ss(
+                        "discards_out",
+                        "counter",
+                        format!(".1.3.6.1.2.1.2.2.1.19.{idx}"),
+                        None,
+                        "Discards Out",
+                    ),
+                ],
+            ),
+            &alias,
+            idx,
+        ));
     }
 
     // Backfill/refresh description port data source yang sudah ada
@@ -3842,29 +4216,33 @@ async fn discover(
     for idx in &idxs {
         let name = if_names.get(idx).cloned().unwrap_or_default();
         let alias = alias_map.get(idx).cloned().unwrap_or_default();
-        specs.push(with_port(spec(
-            format!("iface_status:{idx}"),
-            "Interfaces — Status / Speed",
-            format!("{desc} - Status - {name}"),
-            format!("ifIndex {idx}, ifOperStatus (1=up) + ifHighSpeed (Mbps)"),
-            "Interface - Status/Speed",
-            vec![
-                ss(
-                    "oper_status",
-                    "gauge",
-                    format!(".1.3.6.1.2.1.2.2.1.8.{idx}"),
-                    None,
-                    "Oper Status",
-                ),
-                ss(
-                    "high_speed",
-                    "gauge",
-                    format!(".1.3.6.1.2.1.31.1.1.1.15.{idx}"),
-                    None,
-                    "Speed Mbps",
-                ),
-            ],
-        ), &alias, *idx));
+        specs.push(with_port(
+            spec(
+                format!("iface_status:{idx}"),
+                "Interfaces — Status / Speed",
+                format!("{desc} - Status - {name}"),
+                format!("ifIndex {idx}, ifOperStatus (1=up) + ifHighSpeed (Mbps)"),
+                "Interface - Status/Speed",
+                vec![
+                    ss(
+                        "oper_status",
+                        "gauge",
+                        format!(".1.3.6.1.2.1.2.2.1.8.{idx}"),
+                        None,
+                        "Oper Status",
+                    ),
+                    ss(
+                        "high_speed",
+                        "gauge",
+                        format!(".1.3.6.1.2.1.31.1.1.1.15.{idx}"),
+                        None,
+                        "Speed Mbps",
+                    ),
+                ],
+            ),
+            &alias,
+            *idx,
+        ));
     }
 
     // --- CPU: HOST-RESOURCES hrProcessorLoad per CPU ---
@@ -4632,10 +5010,96 @@ async fn discover(
                 );
             }
             specs.extend(mt_specs);
+            let fdb_rows = target
+                .walk(&[1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 1])
+                .await
+                .unwrap_or_default();
+            let qfdb_rows = target
+                .walk(&[1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 1])
+                .await
+                .unwrap_or_default();
+            let pvid = walk_map(
+                &target
+                    .walk(&[1, 3, 6, 1, 2, 1, 17, 7, 1, 4, 5, 1, 1])
+                    .await
+                    .unwrap_or_default(),
+            );
+            let stp_state = walk_map(
+                &target
+                    .walk(&[1, 3, 6, 1, 2, 1, 17, 2, 15, 1, 3])
+                    .await
+                    .unwrap_or_default(),
+            );
+            let stp_transitions = walk_map(
+                &target
+                    .walk(&[1, 3, 6, 1, 2, 1, 17, 2, 15, 1, 10])
+                    .await
+                    .unwrap_or_default(),
+            );
+            let base_port_ifindex = walk_map(
+                &target
+                    .walk(&[1, 3, 6, 1, 2, 1, 17, 1, 4, 1, 2])
+                    .await
+                    .unwrap_or_default(),
+            );
+            let poe_rows = target
+                .walk(&[1, 3, 6, 1, 2, 1, 105, 1, 1, 1])
+                .await
+                .unwrap_or_default();
+            let switch_specs = mikrotik_switch_specs(
+                &desc,
+                &if_names,
+                &SwitchRows {
+                    fdb_rows: &fdb_rows,
+                    qfdb_rows: &qfdb_rows,
+                    pvid: &pvid,
+                    stp_state: &stp_state,
+                    stp_transitions: &stp_transitions,
+                    base_port_ifindex: &base_port_ifindex,
+                    poe_rows: &poe_rows,
+                },
+            );
+            if switch_specs.is_empty() {
+                notes.push(
+                    "Switch category: bridge/STP MIB did not answer on this \
+                     MikroTik, so no Switch items are offered."
+                        .into(),
+                );
+            } else if poe_rows.is_empty() {
+                notes.push(
+                    "Switch category: bridge MAC count (total + per VLAN), \
+                     VLAN PVID list and STP port state/transitions are offered. \
+                     PoE-out (POWER-ETHERNET-MIB) and bonding/LACP did not \
+                     answer on this device, so they are not offered here; \
+                     switch-chip temperature is not labelled separately by \
+                     RouterOS SNMP (board/CPU temperature is in MikroTik Health)."
+                        .into(),
+                );
+            }
+            specs.extend(switch_specs);
             notes.push(
-                "MikroTik RouterOS template: health/sessions/wireless/queues and \
-                 SFP DOM are discovered by sysObjectID, whatever host template \
-                 is selected."
+                "MikroTik RouterOS template: health/sessions/wireless/queues, \
+                 SFP DOM and the Switch category are discovered by sysObjectID, \
+                 whatever host template is selected."
+                    .into(),
+            );
+        }
+        Some(Vendor::TpLink) => {
+            let health_rows = target
+                .walk(&[1, 3, 6, 1, 4, 1, 11863, 6, 4])
+                .await
+                .unwrap_or_default();
+            let fdb_rows = target
+                .walk(&[1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 1])
+                .await
+                .unwrap_or_default();
+            specs.extend(tplink_olt_specs(&desc, &if_names, &health_rows, &fdb_rows));
+            notes.push(
+                "TP-Link OLT template (verified on DeltaStream DS-P7001-04, \
+                 firmware 1.1.0): interface/PON traffic, CPU/memory/temperature \
+                 and learned MAC count are discovered by sysObjectID. Per-ONU \
+                 status/count and PON optical DOM are not exposed over SNMP \
+                 on this firmware, so they are not offered."
                     .into(),
             );
         }
@@ -4798,7 +5262,8 @@ async fn discover(
                 if (n.contains("Juniper") && vendor != Some(Vendor::Juniper))
                     || (n.contains("ZTE") && vendor != Some(Vendor::Zte))
                     || (n.contains("MikroTik") && vendor != Some(Vendor::Mikrotik))
-                    || (n.contains("Cisco Nexus") && vendor != Some(Vendor::Cisco)) =>
+                    || (n.contains("Cisco Nexus") && vendor != Some(Vendor::Cisco))
+                    || (n.contains("TP-Link") && vendor != Some(Vendor::TpLink)) =>
             {
                 notes.push(format!(
                     "Host template is '{n}' but sysObjectID did not identify this \
@@ -4855,7 +5320,7 @@ impl DiscoveryCache {
 /// Nexus SFP DOM/health + QFX health) supaya cache
 /// lama terinvalidasi dan Create Graphs menawarkan item baru tanpa
 /// user harus Refresh manual.
-const DISCOVERY_VERSION: &str = "3";
+const DISCOVERY_VERSION: &str = "4";
 
 fn fingerprint_from_parts(parts: &[String]) -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -5645,9 +6110,14 @@ async fn create_one_graph(
         .bind(dev.id)
         .bind(&dev.hostname)
         .bind(&s.name)
-        .bind(&s.oid)
+        .bind(match s.oid.strip_prefix("walkcount:") {
+            Some(oid) => format!("snmpwalk {oid}"),
+            None => s.oid.clone(),
+        })
         .bind(if s.oid.starts_with("cegatan:") {
             3i16
+        } else if s.oid.starts_with("walkcount:") {
+            1i16
         } else {
             0i16
         })
@@ -5868,15 +6338,16 @@ pub fn acl_allows(user: &Option<CurrentUser>, device_id: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        attach_port_descriptions, bgp_state_label, cegatan_specs, cisco_nexus_specs, create_graphs_bar, create_one_graph,
-        device_form_html, fingerprint_from_parts, fmt_wib, format_uptime, group_specs,
-        juniper_bgp_specs, juniper_dom_specs, juniper_health_specs, mikrotik_dom_specs,
-        probe_alert_html, route_count_spec, snmp_value_display, spec, ss, validate_query_oid,
-        vendor_from_sys_oid, zte_dom_specs, CiscoRows, DeviceRow, DiscoveryCache, GraphSpec,
-        SeriesSpec, Vendor, CISCO_CPU_BASE, CISCO_FAN_SPEED_BASE, CISCO_FAN_TRAY_BASE,
-        CISCO_MEMPOOL_BASE, CISCO_POWER_BASE, CISCO_PSU_STATUS_BASE, CISCO_SENSOR_BASE,
-        DISCOVERY_VERSION, JNX_BGP_PEER_BASE, JNX_BGP_PREFIX_BASE, JNX_DOM_LANE_BASE,
-        JNX_DOM_MODULE_BASE, JNX_OPERATING_BASE, MT_OPTICAL_BASE, ZTE_OPTICAL_BASE,
+        attach_port_descriptions, bgp_state_label, cegatan_specs, cisco_nexus_specs,
+        create_graphs_bar, create_one_graph, device_form_html, fingerprint_from_parts, fmt_wib,
+        format_uptime, group_specs, juniper_bgp_specs, juniper_dom_specs, juniper_health_specs,
+        mikrotik_dom_specs, mikrotik_switch_specs, probe_alert_html, route_count_spec,
+        snmp_value_display, spec, ss, tplink_olt_specs, validate_query_oid, vendor_from_sys_oid,
+        zte_dom_specs, CiscoRows, DeviceRow, DiscoveryCache, GraphSpec, SeriesSpec, SwitchRows,
+        Vendor, CISCO_CPU_BASE, CISCO_FAN_SPEED_BASE, CISCO_FAN_TRAY_BASE, CISCO_MEMPOOL_BASE,
+        CISCO_POWER_BASE, CISCO_PSU_STATUS_BASE, CISCO_SENSOR_BASE, DISCOVERY_VERSION,
+        JNX_BGP_PEER_BASE, JNX_BGP_PREFIX_BASE, JNX_DOM_LANE_BASE, JNX_DOM_MODULE_BASE,
+        JNX_OPERATING_BASE, MT_OPTICAL_BASE, ZTE_OPTICAL_BASE,
     };
     use bidara_poller::snmp::SnmpValue;
     use std::collections::HashMap;
@@ -6192,6 +6663,66 @@ mod tests {
     }
 
     #[test]
+    fn switch_and_olt_specs_from_answered_rows_only() {
+        use bidara_poller::snmp::SnmpValue;
+        use std::collections::HashMap;
+        let fdb = vec![(
+            vec![1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 1, 0, 1, 2, 3, 4, 5, 6],
+            SnmpValue::OctetString("x".into()),
+        )];
+        let qfdb = vec![(
+            vec![
+                1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 1, 244, 0, 1, 2, 3, 4, 5, 6,
+            ],
+            SnmpValue::OctetString("x".into()),
+        )];
+        let pvid: HashMap<i64, SnmpValue> = [(1, SnmpValue::Integer(244))].into_iter().collect();
+        let stp: HashMap<i64, SnmpValue> = [(1, SnmpValue::Integer(5))].into_iter().collect();
+        let trans: HashMap<i64, SnmpValue> = [(1, SnmpValue::Counter32(10))].into_iter().collect();
+        let base: HashMap<i64, SnmpValue> = [(1, SnmpValue::Integer(22))].into_iter().collect();
+        let if_names: HashMap<i64, String> =
+            [(22, "sfp-sfpplus1".to_string())].into_iter().collect();
+        let specs = mikrotik_switch_specs(
+            "SW",
+            &if_names,
+            &SwitchRows {
+                fdb_rows: &fdb,
+                qfdb_rows: &qfdb,
+                pvid: &pvid,
+                stp_state: &stp,
+                stp_transitions: &trans,
+                base_port_ifindex: &base,
+                poe_rows: &[],
+            },
+        );
+        let titles: Vec<&str> = specs.iter().map(|s| s.title.as_str()).collect();
+        assert!(titles.contains(&"SW - Switch - Bridge MAC Count"));
+        assert!(titles.contains(&"SW - Switch - MAC Count VLAN 244"));
+        assert!(titles.contains(&"SW - Switch - STP sfp-sfpplus1"));
+        assert!(!titles.iter().any(|t| t.contains("PoE")));
+        assert!(specs[0].series[0].oid.starts_with("walkcount:"));
+
+        let health = vec![
+            (
+                vec![1, 3, 6, 1, 4, 1, 11863, 6, 4, 1, 1, 1, 1, 2, 1],
+                SnmpValue::Integer(13),
+            ),
+            (
+                vec![1, 3, 6, 1, 4, 1, 11863, 6, 4, 1, 3, 1, 1, 2, 1],
+                SnmpValue::OctetString(" 58.1\n".into()),
+            ),
+        ];
+        let olt_names: HashMap<i64, String> =
+            [(114689, "gpon 1/0/1".to_string())].into_iter().collect();
+        let olt = tplink_olt_specs("OLT", &olt_names, &health, &fdb);
+        let titles: Vec<&str> = olt.iter().map(|s| s.title.as_str()).collect();
+        assert!(titles.contains(&"OLT - OLT CPU Utilization"));
+        assert!(titles.contains(&"OLT - OLT Temperature"));
+        assert!(titles.contains(&"OLT - PON gpon 1/0/1 - Traffic/Status"));
+        assert!(!titles.iter().any(|t| t.contains("Memory")));
+    }
+
+    #[test]
     fn device_form_has_snmp_query_test() {
         let html = device_form_html(None, &[], "", false, true);
         assert!(html.contains("SNMP Query Test"));
@@ -6219,6 +6750,10 @@ mod tests {
         assert_eq!(
             vendor_from_sys_oid(&[1, 3, 6, 1, 4, 1, 9, 12, 3, 1, 3, 1697]),
             Vendor::Cisco
+        );
+        assert_eq!(
+            vendor_from_sys_oid(&[1, 3, 6, 1, 4, 1, 11863, 5, 1048576]),
+            Vendor::TpLink
         );
         assert_eq!(vendor_from_sys_oid(&[1, 3, 6, 1, 2, 1]), Vendor::Other);
         // Versi discovery ikut fingerprint: cache lama terinvalidasi.

@@ -864,7 +864,7 @@ async fn devices_page(
                    FROM poller_items GROUP BY device_id \
                  ) \
                  SELECT d.id, d.description, d.hostname, d.status, d.disabled, \
-                        COALESCE(t.name,'') AS tpl, \
+                        COALESCE(t.name,'') AS tpl, COALESCE(d.detected_vendor,'') AS detected_vendor, COALESCE(d.detected_model,'') AS detected_model, \
                         coalesce(g.c,0) AS graphs, \
                         coalesce(ds.c,0) AS sources, \
                         coalesce(pi.items_ok,0) AS items_ok, \
@@ -893,7 +893,7 @@ async fn devices_page(
             body.push_str(
                 "<table class=\"data\"><tr><th>Description **</th><th>ID</th>\
                  <th>Graphs</th><th>Data Sources</th><th>Status</th><th>Hostname</th>\
-                 <th>Template</th><th>Availability (item ok)</th><th>Advanced Ping</th><th>Backup</th><th>Actions</th><th></th></tr>",
+                 <th>Template</th><th>Detected vendor</th><th>Availability (item ok)</th><th>Advanced Ping</th><th>Backup</th><th>Actions</th><th></th></tr>",
             );
             for r in &rows {
                 let status = status_label(r.get("status"), r.get("disabled"));
@@ -924,7 +924,7 @@ async fn devices_page(
                     "<tr><td><a href=\"/graphs?device_id={id}\">{}</a></td><td>{id}</td>\
                      <td>{}</td><td>{}</td>\
                      <td class=\"status-{status}\">{status}</td><td>{}</td><td>{}</td>\
-                     <td>{avail}</td><td>{ping_cell}</td>\
+                     <td>{}</td><td>{avail}</td><td>{ping_cell}</td>\
                      <td><a href=\"/admin/devices/{id}/backup\">backup</a></td>\
                      <td><a href=\"/admin/devices/{id}/edit\">edit</a> <a href=\"/admin/devices/{id}/create-graphs\">create graphs</a></td>\
                      <td><input type=\"checkbox\" name=\"device\" value=\"{id}\"></td></tr>",
@@ -932,7 +932,19 @@ async fn devices_page(
                     r.get::<i64, _>("graphs"),
                     r.get::<i64, _>("sources"),
                     esc(&r.get::<String, _>("hostname")),
-                    esc(&r.get::<String, _>("tpl"))
+                    esc(&r.get::<String, _>("tpl")),
+                    esc(&{
+                        let v: String = r.get("detected_vendor");
+                        if v.is_empty() {
+                            "not detected yet".to_owned()
+                        } else {
+                            format!(
+                                "{} {}",
+                                backup::vendor_label(&v),
+                                r.get::<String, _>("detected_model")
+                            )
+                        }
+                    })
                 );
             }
             body.push_str("</table>");
@@ -1618,7 +1630,11 @@ fn pagination_html(
         (total + per_page - 1) / per_page
     };
     let page = page.min(pages).max(1);
-    let from = if total == 0 { 0 } else { (page - 1) * per_page + 1 };
+    let from = if total == 0 {
+        0
+    } else {
+        (page - 1) * per_page + 1
+    };
     let to = (page * per_page).min(total);
     let link = |p: i64, label: &str| -> String {
         let mut qs: Vec<String> = keep
@@ -1818,9 +1834,8 @@ async fn graphs_page(
             let pages = ((total + PER_PAGE - 1) / PER_PAGE).max(1);
             let page_no = page_no.min(pages);
             let recs = if device_ok {
-                sqlx::query(sqlx::AssertSqlSafe(
-                    format!(
-                        "SELECT g.id, g.title, COALESCE(d.description,'') AS dev, \
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT g.id, g.title, COALESCE(d.description,'') AS dev, \
                          {PORT_DESC_SQL} AS pdesc \
                      FROM graphs g LEFT JOIN devices d ON d.id=g.device_id \
                      WHERE ($1::bigint[] IS NULL OR g.device_id=ANY($1)) \
@@ -1829,8 +1844,7 @@ async fn graphs_page(
                        AND ($4::bigint[] IS NULL OR g.id=ANY($4) \
                             OR g.device_id=ANY($5)) \
                      ORDER BY g.id LIMIT $6 OFFSET $7"
-                    )),
-                )
+                )))
                 .bind(&acl)
                 .bind(device_id)
                 .bind(&pattern)
@@ -1871,10 +1885,7 @@ async fn graphs_page(
             for r in &recs {
                 let gid: i64 = r.get("id");
                 let title = r.get::<String, _>("title");
-                let desc = graph_desc_html(
-                    &title,
-                    r.get::<Option<String>, _>("pdesc").as_deref(),
-                );
+                let desc = graph_desc_html(&title, r.get::<Option<String>, _>("pdesc").as_deref());
                 let _ = write!(
                     body,
                     "<tr><td>{gid}</td><td><a href=\"/graphs/{gid}\">{}</a>{desc}</td><td>{}</td>\
@@ -1892,7 +1903,10 @@ async fn graphs_page(
                         "device_id",
                         device_id.map(|d| d.to_string()).unwrap_or_default(),
                     ),
-                    ("tree_id", tree_id.map(|t| t.to_string()).unwrap_or_default()),
+                    (
+                        "tree_id",
+                        tree_id.map(|t| t.to_string()).unwrap_or_default(),
+                    ),
                 ],
                 page_no,
                 PER_PAGE,
@@ -2356,9 +2370,9 @@ async fn table_page(
             match query.fetch_all(db).await {
                 Ok(recs) => {
                     let spec = bulk_entity.and_then(bulk::spec);
-                    let can_delete = spec.as_ref().is_some_and(|sp| {
-                        user.as_ref().is_some_and(|u| u.can(sp.permission))
-                    });
+                    let can_delete = spec
+                        .as_ref()
+                        .is_some_and(|sp| user.as_ref().is_some_and(|u| u.can(sp.permission)));
                     if let Some(sp) = &spec {
                         let _ = write!(
                             body,
@@ -2523,7 +2537,11 @@ async fn graph_management_page(
             .await
             .unwrap_or_default();
             body.push_str("<form method=\"post\" action=\"/admin/graphs/bulk\">");
-            let _ = write!(body, "<input type=\"hidden\" name=\"q\" value=\"{}\">", esc(&q));
+            let _ = write!(
+                body,
+                "<input type=\"hidden\" name=\"q\" value=\"{}\">",
+                esc(&q)
+            );
             body.push_str(
                 "<table class=\"data\"><tr><th>Graph Title **</th><th>ID **</th>\
                  <th>Template Name **</th><th>Host Description **</th>\
@@ -2619,10 +2637,9 @@ fn parse_graph_bulk(body: &str) -> (String, String, bool, Vec<i64>) {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let Ok(n) = u8::from_str_radix(
-                    std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
-                    16,
-                ) {
+                if let Ok(n) =
+                    u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+                {
                     out.push(n);
                     i += 3;
                     continue;
@@ -2685,10 +2702,7 @@ async fn delete_graphs(
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    let deleted: Vec<(i64, String)> = rows
-        .iter()
-        .map(|r| (r.get("id"), r.get("title")))
-        .collect();
+    let deleted: Vec<(i64, String)> = rows.iter().map(|r| (r.get("id"), r.get("title"))).collect();
     if deleted.is_empty() {
         return Ok((deleted, 0, 0));
     }
@@ -2853,15 +2867,17 @@ async fn graph_bulk_submit(
             "<input type=\"submit\" value=\"Delete graphs\"> \
              <a href=\"/admin/graphs\">Cancel</a></form>",
         );
-        return page("Graph Management (Delete)", "console", user_of(&user), &body_html)
-            .into_response();
+        return page(
+            "Graph Management (Delete)",
+            "console",
+            user_of(&user),
+            &body_html,
+        )
+        .into_response();
     }
     match delete_graphs(db, &ids, &acl).await {
         Ok((deleted, series_deleted, ds_deleted)) => {
-            let titles: Vec<String> = deleted
-                .iter()
-                .map(|(id, t)| format!("{id}:{t}"))
-                .collect();
+            let titles: Vec<String> = deleted.iter().map(|(id, t)| format!("{id}:{t}")).collect();
             auth::audit(
                 db,
                 user.as_ref(),
@@ -2946,16 +2962,32 @@ async fn cleanup_page(
     .await
 }
 
-async fn spike_settings_section(state: &AppState, user: &Option<CurrentUser>, saved: bool) -> String {
+async fn spike_settings_section(
+    state: &AppState,
+    user: &Option<CurrentUser>,
+    saved: bool,
+) -> String {
     let (mut enabled, mut max_gbps, mut mult) = (true, 400.0f64, 1.5f64);
     if let Some(db) = &state.db {
-        if let Ok(rows) = sqlx::query("SELECT name, value FROM settings WHERE name LIKE 'spike_killer_%'").fetch_all(db).await {
+        if let Ok(rows) =
+            sqlx::query("SELECT name, value FROM settings WHERE name LIKE 'spike_killer_%'")
+                .fetch_all(db)
+                .await
+        {
             for r in rows {
                 let (n, v): (String, String) = (r.get("name"), r.get("value"));
                 match n.as_str() {
                     "spike_killer_enabled" => enabled = v != "0",
-                    "spike_killer_max_bps" => if let Ok(x) = v.parse::<f64>() { max_gbps = x / 1e9; },
-                    "spike_killer_speed_multiplier" => if let Ok(x) = v.parse::<f64>() { mult = x; },
+                    "spike_killer_max_bps" => {
+                        if let Ok(x) = v.parse::<f64>() {
+                            max_gbps = x / 1e9;
+                        }
+                    }
+                    "spike_killer_speed_multiplier" => {
+                        if let Ok(x) = v.parse::<f64>() {
+                            mult = x;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2977,11 +3009,30 @@ async fn spike_settings_save(
     if !user.as_ref().is_some_and(|u| u.can("settings.edit")) {
         return (StatusCode::FORBIDDEN, "settings.edit required").into_response();
     }
-    let Some(db) = &state.db else { return (StatusCode::SERVICE_UNAVAILABLE, "no db").into_response(); };
-    let enabled = if form.contains_key("enabled") { "1" } else { "0" };
-    let max_bps = form.get("max_gbps").and_then(|v| v.parse::<f64>().ok()).filter(|x| *x >= 1.0).unwrap_or(400.0) * 1e9;
-    let mult = form.get("multiplier").and_then(|v| v.parse::<f64>().ok()).filter(|x| *x >= 1.0).unwrap_or(1.5);
-    for (n, v) in [("spike_killer_enabled", enabled.to_string()), ("spike_killer_max_bps", max_bps.to_string()), ("spike_killer_speed_multiplier", mult.to_string())] {
+    let Some(db) = &state.db else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no db").into_response();
+    };
+    let enabled = if form.contains_key("enabled") {
+        "1"
+    } else {
+        "0"
+    };
+    let max_bps = form
+        .get("max_gbps")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|x| *x >= 1.0)
+        .unwrap_or(400.0)
+        * 1e9;
+    let mult = form
+        .get("multiplier")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|x| *x >= 1.0)
+        .unwrap_or(1.5);
+    for (n, v) in [
+        ("spike_killer_enabled", enabled.to_string()),
+        ("spike_killer_max_bps", max_bps.to_string()),
+        ("spike_killer_speed_multiplier", mult.to_string()),
+    ] {
         let _ = sqlx::query("INSERT INTO settings(name,value) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET value=EXCLUDED.value").bind(n).bind(&v).execute(db).await;
     }
     let _ = sqlx::query("INSERT INTO audit_log(user_id,username,action,detail) VALUES($1,$2,'spike_killer_settings',$3)")
@@ -3009,7 +3060,8 @@ async fn settings_page(
         user.as_ref().is_some_and(|u| u.can("settings.edit")),
         params.contains_key("alarm_saved"),
     );
-    let spike_section = spike_settings_section(&state, &user, params.contains_key("spike_saved")).await;
+    let spike_section =
+        spike_settings_section(&state, &user, params.contains_key("spike_saved")).await;
     let mut html = table_page(
         &state,
         &user,
@@ -3028,7 +3080,9 @@ async fn settings_page(
     .await;
     html.0 = html.0.replace(
         "<h1>Settings</h1>",
-        &format!("<h1>Settings</h1>{tabs}{spike_section}{alarm_section}<h2>Imported Cacti Settings</h2>"),
+        &format!(
+            "<h1>Settings</h1>{tabs}{spike_section}{alarm_section}<h2>Imported Cacti Settings</h2>"
+        ),
     );
     html
 }
@@ -3266,14 +3320,17 @@ pub(crate) async fn save_backup_config(
     form: &HashMap<String, String>,
 ) {
     let enabled = form.contains_key("backup_enabled");
-    let device_type = form
-        .get("backup_type")
-        .cloned()
-        .unwrap_or_else(|| "auto".into());
-    let method = form
-        .get("backup_method")
-        .cloned()
-        .unwrap_or_else(|| "ssh".into());
+    let device_type = match form.get("backup_type").map(String::as_str) {
+        Some(
+            t @ ("auto" | "mikrotik" | "juniper" | "cisco-nexus" | "zte" | "huawei" | "tp-link"
+            | "bsdrp" | "linux" | "freebsd"),
+        ) => t.to_owned(),
+        _ => "auto".to_owned(),
+    };
+    let method = match form.get("backup_method").map(String::as_str) {
+        Some(m @ ("ssh" | "api")) => m.to_owned(),
+        _ => "ssh".to_owned(),
+    };
     let port: i32 = form
         .get("backup_port")
         .and_then(|v| v.parse().ok())
@@ -3333,7 +3390,7 @@ pub(crate) async fn save_backup_config(
     .await;
 }
 
-fn backup_form_html(device_id: i64, cfg: Option<&backup::BackupConfig>) -> String {
+fn backup_form_html(device_id: i64, cfg: Option<&backup::BackupConfig>, detected: &str) -> String {
     let (enabled, dtype, method, port, username, schedule, kind, rd, rw, rm, secret_state) =
         match cfg {
             Some(c) => (
@@ -3369,12 +3426,19 @@ fn backup_form_html(device_id: i64, cfg: Option<&backup::BackupConfig>) -> Strin
          <h2>Backup (Router Backup native)</h2>\
          <div class=\"row\"><label>Enable backup</label>\
          <input type=\"checkbox\" name=\"backup_enabled\" value=\"1\"{}></div>\
+         <p>Detected vendor: <b>{detected}</b> - type auto-detect follows it; \
+         choose a type manually to override.</p>\
          <div class=\"row\"><label>Type</label><select name=\"backup_type\">\
-         <option value=\"auto\"{}>auto-detect</option>\
-         <option value=\"mikrotik\"{}>mikrotik (.rsc export)</option>\
-         <option value=\"bsdrp\"{}>bsdrp (rc.conf/bird.conf/cfg/checkpoint)</option>\
-         <option value=\"linux\"{}>linux</option>\
-         <option value=\"freebsd\"{}>freebsd</option></select></div>\
+         <option value=\"auto\"{}>auto-detect (follow detected vendor)</option>\
+         <option value=\"mikrotik\"{}>MikroTik RouterOS (.rsc export)</option>\
+         <option value=\"juniper\"{}>Juniper Junos (show configuration | display set)</option>\
+         <option value=\"cisco-nexus\"{}>Cisco Nexus NX-OS (show running-config)</option>\
+         <option value=\"zte\"{}>ZTE ZXROS (show running-config)</option>\
+         <option value=\"huawei\"{}>Huawei VRP (display current-configuration)</option>\
+         <option value=\"tp-link\"{}>TP-Link OLT (method not verified yet)</option>\
+         <option value=\"bsdrp\"{}>BSDRP (rc.conf/bird.conf/cfg/checkpoint)</option>\
+         <option value=\"linux\"{}>Linux</option>\
+         <option value=\"freebsd\"{}>FreeBSD</option></select></div>\
          <div class=\"row\"><label>Method</label><select name=\"backup_method\">\
          <option value=\"ssh\"{}>SSH</option><option value=\"api\"{}>API</option></select></div>\
          <div class=\"row\"><label>Port</label>\
@@ -3399,6 +3463,11 @@ fn backup_form_html(device_id: i64, cfg: Option<&backup::BackupConfig>) -> Strin
         if enabled { " checked" } else { "" },
         sel(dtype, "auto"),
         sel(dtype, "mikrotik"),
+        sel(dtype, "juniper"),
+        sel(dtype, "cisco-nexus"),
+        sel(dtype, "zte"),
+        sel(dtype, "huawei"),
+        sel(dtype, "tp-link"),
         sel(dtype, "bsdrp"),
         sel(dtype, "linux"),
         sel(dtype, "freebsd"),
@@ -3407,7 +3476,8 @@ fn backup_form_html(device_id: i64, cfg: Option<&backup::BackupConfig>) -> Strin
         esc(username),
         sel(kind, "password"),
         sel(kind, "key"),
-        esc(schedule)
+        esc(schedule),
+        detected = detected
     )
 }
 
@@ -3441,13 +3511,19 @@ async fn device_backup_page(
         )
             .into_response();
     }
-    let dev =
-        sqlx::query("SELECT description, hostname, status, disabled FROM devices WHERE id=$1")
-            .bind(device_id)
-            .fetch_optional(db)
-            .await
-            .ok()
-            .flatten();
+    let dev = sqlx::query(
+        "SELECT description, hostname, status, disabled, \
+                    COALESCE(detected_vendor,'') AS detected_vendor, \
+                    COALESCE(detected_model,'') AS detected_model, \
+                    COALESCE(detection_source,'') AS detection_source, \
+                    COALESCE(sys_object_id,'') AS sys_object_id \
+             FROM devices WHERE id=$1",
+    )
+    .bind(device_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
     let Some(dev) = dev else {
         return (StatusCode::NOT_FOUND, "device not found").into_response();
     };
@@ -3464,8 +3540,36 @@ async fn device_backup_page(
         esc(&dev.get::<String, _>("hostname")),
         status_label(dev.get("status"), dev.get("disabled"))
     );
+    let detected_vendor: String = dev.get("detected_vendor");
+    let detected_label = if detected_vendor.is_empty() {
+        "not detected yet".to_owned()
+    } else {
+        let model: String = dev.get("detected_model");
+        let source: String = dev.get("detection_source");
+        format!(
+            "{} {model} (via {source})",
+            backup::vendor_label(&detected_vendor)
+        )
+    };
+    let _ = write!(
+        body,
+        "<p>Detected vendor: <b>{}</b> · sysObjectID {}</p>",
+        esc(&detected_label),
+        esc(&dev.get::<String, _>("sys_object_id"))
+    );
     if user.as_ref().is_some_and(|u| u.can("router_backups.edit")) {
-        body.push_str(&backup_form_html(device_id, cfg.as_ref()));
+        let _ = write!(
+            body,
+            "<form method=\"post\" action=\"/admin/backups/{device_id}/detect\" \
+             style=\"display:inline\"><input type=\"submit\" value=\"Detect vendor now\"></form> \
+             <form method=\"post\" action=\"/admin/backups/{device_id}/test\" \
+             style=\"display:inline\"><input type=\"submit\" value=\"Test connection\"></form>"
+        );
+        body.push_str(&backup_form_html(
+            device_id,
+            cfg.as_ref(),
+            &esc(&detected_label),
+        ));
     } else {
         body.push_str(
             "<p>Backup config can only be changed by roles with the router_backups.edit permission.</p>",
@@ -3578,10 +3682,12 @@ async fn backups_page(
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
     let mut body = String::from(
-        "<p>Native Router Backups feature (formerly the routerconfigs plugin, mt-backup model): \
-         MikroTik .rsc, BSDRP file directory, Linux/FreeBSD .txt per section. \
-         Default schedule 08:00 &amp; 18:00 WIB, daily/weekly/monthly retention. \
-         Restore is not in v1. Configure per device via Devices → backup.</p>",
+        "<p>Router Backups: vendor is auto-detected per device (host template, then \
+         SNMP sysObjectID/sysDescr) and the backup method follows it — MikroTik .rsc \
+         export, Juniper <i>show configuration | display set</i>, Cisco Nexus / ZTE \
+         <i>show running-config</i>, Huawei <i>display current-configuration</i>, \
+         BSDRP file directory, Linux/FreeBSD .txt. Default schedule 08:00 &amp; 18:00 WIB, \
+         daily/weekly/monthly retention. Fill SSH credentials per device, then Back Up Now.</p>",
     );
     if let Some(msg) = params.get("msg") {
         let _ = write!(body, "<div class=\"notice\">{}</div>", esc(msg));
@@ -3589,17 +3695,35 @@ async fn backups_page(
     match &state.db {
         None => body.push_str("<p><b>Database not connected.</b></p>"),
         Some(db) => {
+            backup::ensure_backup_configs(db).await;
+            if user.as_ref().is_some_and(|u| u.can("router_backups.edit")) {
+                body.push_str(
+                    "<p><form method=\"post\" action=\"/admin/backups/detect-all\" \
+                     style=\"display:inline\"><input type=\"submit\" \
+                     value=\"Detect vendor for all devices\"></form></p>",
+                );
+            }
+            if user.as_ref().is_some_and(|u| u.can("router_backups.run")) {
+                body.push_str(
+                    "<p><form method=\"post\" action=\"/admin/backups/run-all\" \
+                     style=\"display:inline\"><input type=\"submit\" \
+                     value=\"Back up all devices with credentials\"></form></p>",
+                );
+            }
             let acl = acl_of(&user);
             let rows = sqlx::query(
-                "SELECT d.id, d.description, d.hostname, bc.enabled, bc.device_type, \
-                        bc.schedule, \
+                "SELECT d.id, d.description, d.hostname, d.status, \
+                        COALESCE(d.detected_vendor,'') AS detected_vendor, \
+                        COALESCE(d.detected_model,'') AS detected_model, \
+                        bc.enabled, bc.device_type, bc.schedule, bc.username, \
+                        (bc.secret_encrypted IS NOT NULL) AS has_secret, \
                         (SELECT br.status || ' ' || to_char(br.started_at AT TIME ZONE \
                                 'Asia/Jakarta','YYYY-MM-DD HH24:MI') \
                          FROM backup_runs br WHERE br.device_id=d.id \
                          ORDER BY br.id DESC LIMIT 1) AS last_run, \
                         (SELECT count(*) FROM backup_runs br \
                          WHERE br.device_id=d.id AND br.status='ok') AS ok_count \
-                 FROM backup_configs bc JOIN devices d ON d.id=bc.device_id \
+                 FROM devices d LEFT JOIN backup_configs bc ON bc.device_id=d.id \
                  WHERE ($1::bigint[] IS NULL OR d.id=ANY($1)) \
                  ORDER BY d.description LIMIT 500",
             )
@@ -3607,16 +3731,32 @@ async fn backups_page(
             .fetch_all(db)
             .await
             .unwrap_or_default();
-            if rows.is_empty() {
-                body.push_str("<p>No backup config yet. Open <a href=\"/admin/devices\">Devices</a> → backup on the device you want to back up.</p>");
-            }
             body.push_str(
                 "<table class=\"data\"><tr><th>Device</th><th>Hostname</th>\
-                           <th>Enabled</th><th>Type</th><th>Schedule (WIB)</th>\
+                           <th>Detected vendor</th><th>Credentials</th><th>Enabled</th>\
+                           <th>Type</th><th>Schedule (WIB)</th>\
                            <th>Last run</th><th>Successes</th><th></th></tr>",
             );
             for r in &rows {
                 let id: i64 = r.get("id");
+                let detected: String = r.get("detected_vendor");
+                let model: String = r.get("detected_model");
+                let vendor_cell = if detected.is_empty() {
+                    "not detected yet".to_owned()
+                } else {
+                    format!("{} {model}", backup::vendor_label(&detected))
+                };
+                let username: Option<String> = r.get("username");
+                let has_secret: Option<bool> = r.get("has_secret");
+                let ready = username.as_deref().is_some_and(|u| !u.trim().is_empty())
+                    && has_secret.unwrap_or(false);
+                let cred_cell = if ready {
+                    "ready"
+                } else if detected == "unknown" {
+                    "waiting for credentials (vendor unknown)"
+                } else {
+                    "waiting for credentials"
+                };
                 let run_btn = if user.as_ref().is_some_and(|u| u.can("router_backups.run")) {
                     format!(
                         "<form method=\"post\" action=\"/admin/backups/{id}/run\" \
@@ -3629,18 +3769,29 @@ async fn backups_page(
                 let _ = write!(
                     body,
                     "<tr><td><a href=\"/admin/devices/{id}/backup\">{}</a></td><td>{}</td>\
-                     <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{run_btn}</td></tr>",
+                     <td>{}</td><td>{cred_cell}</td><td>{}</td><td>{}</td><td>{}</td>\
+                     <td>{}</td><td>{}</td><td>{run_btn}</td></tr>",
                     esc(&r.get::<String, _>("description")),
                     esc(&r.get::<String, _>("hostname")),
-                    if r.get::<bool, _>("enabled") { "yes" } else { "no" },
-                    esc(&r.get::<String, _>("device_type")),
-                    esc(&r.get::<String, _>("schedule")),
-                    esc(&r.get::<Option<String>, _>("last_run").unwrap_or_else(|| "never".into())),
+                    esc(&vendor_cell),
+                    if r.get::<Option<bool>, _>("enabled").unwrap_or(false) {
+                        "yes"
+                    } else {
+                        "no"
+                    },
+                    esc(&r
+                        .get::<Option<String>, _>("device_type")
+                        .unwrap_or_else(|| "auto".into())),
+                    esc(&r
+                        .get::<Option<String>, _>("schedule")
+                        .unwrap_or_else(|| "08:00,18:00".into())),
+                    esc(&r
+                        .get::<Option<String>, _>("last_run")
+                        .unwrap_or_else(|| "never".into())),
                     r.get::<i64, _>("ok_count")
                 );
             }
             body.push_str("</table>");
-            // Diff antar dua run.
             body.push_str(
                 "<h2>Diff two backups</h2><form method=\"get\" action=\"/admin/backups/diff\">\
                  <label>Run A <input name=\"a\" size=\"6\"></label> \
@@ -3650,6 +3801,169 @@ async fn backups_page(
         }
     }
     page("Router Backups", "console", user_of(&user), &body)
+}
+
+async fn backup_detect_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(device_id): Path<i64>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/backups").into_response();
+    };
+    if !user
+        .as_ref()
+        .is_some_and(|u| u.device_visible(Some(device_id)))
+    {
+        return (StatusCode::FORBIDDEN, "device out of scope").into_response();
+    }
+    let msg = match backup::detect_device(db, device_id).await {
+        Ok(d) => format!(
+            "Detected: {} {} (via {})",
+            backup::vendor_label(&d.vendor),
+            d.model,
+            d.source
+        ),
+        Err(e) => format!("Detect failed: {e}"),
+    };
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "backup_detect_vendor",
+        &format!("device_id={device_id} {msg}"),
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to(&format!(
+        "/admin/devices/{device_id}/backup?msg={}",
+        urlencode(&msg)
+    ))
+    .into_response()
+}
+
+async fn backup_detect_all_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/backups").into_response();
+    };
+    let db2 = db.clone();
+    let username = user
+        .as_ref()
+        .map(|u| u.username.clone())
+        .unwrap_or_default();
+    let user_id = user.as_ref().map(|u| u.id);
+    let ip = client_ip(&headers);
+    tokio::spawn(async move {
+        let summary = backup::detect_all(&db2).await;
+        let detail = summary
+            .iter()
+            .map(|(v, c)| format!("{v}={c}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = sqlx::query(
+            "INSERT INTO audit_log (user_id, username, action, detail, ip) \
+             VALUES ($1,$2,'backup_detect_all',$3,$4)",
+        )
+        .bind(user_id)
+        .bind(&username)
+        .bind(detail)
+        .bind(&ip)
+        .execute(&db2)
+        .await;
+    });
+    Redirect::to("/admin/backups?msg=Vendor+detection+started%3B+refresh+in+a+minute")
+        .into_response()
+}
+
+async fn backup_test_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+    Path(device_id): Path<i64>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/backups").into_response();
+    };
+    if !user
+        .as_ref()
+        .is_some_and(|u| u.device_visible(Some(device_id)))
+    {
+        return (StatusCode::FORBIDDEN, "device out of scope").into_response();
+    }
+    let msg = match backup::test_connection(db, device_id).await {
+        Ok(m) => format!("Test connection: {m}"),
+        Err(e) => format!("Test connection failed: {e}"),
+    };
+    auth::audit(
+        db,
+        user.as_ref(),
+        "",
+        "backup_test_connection",
+        &format!("device_id={device_id} {msg}"),
+        &client_ip(&headers),
+    )
+    .await;
+    Redirect::to(&format!(
+        "/admin/devices/{device_id}/backup?msg={}",
+        urlencode(&msg)
+    ))
+    .into_response()
+}
+
+async fn backup_run_all_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(user): Extension<Option<CurrentUser>>,
+) -> Response {
+    let Some(db) = &state.db else {
+        return Redirect::to("/admin/backups").into_response();
+    };
+    let acl = acl_of(&user);
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT bc.device_id FROM backup_configs bc \
+         WHERE bc.username<>'' AND bc.secret_encrypted IS NOT NULL \
+           AND ($1::bigint[] IS NULL OR bc.device_id=ANY($1)) \
+         ORDER BY bc.device_id",
+    )
+    .bind(&acl)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    let db2 = db.clone();
+    let username = user
+        .as_ref()
+        .map(|u| u.username.clone())
+        .unwrap_or_default();
+    let user_id = user.as_ref().map(|u| u.id);
+    let ip = client_ip(&headers);
+    let count = ids.len();
+    tokio::spawn(async move {
+        for id in ids {
+            let _ = backup::run_backup(&db2, id, "manual").await;
+        }
+        let _ = sqlx::query(
+            "INSERT INTO audit_log (user_id, username, action, detail, ip) \
+             VALUES ($1,$2,'backup_run_all',$3,$4)",
+        )
+        .bind(user_id)
+        .bind(&username)
+        .bind(format!("devices={count}"))
+        .bind(&ip)
+        .execute(&db2)
+        .await;
+    });
+    Redirect::to(&format!(
+        "/admin/backups?msg={}",
+        urlencode(&format!(
+            "Backup started for {count} device(s) with credentials; refresh for results"
+        ))
+    ))
+    .into_response()
 }
 
 async fn backup_run_submit(
@@ -4711,7 +5025,6 @@ list_page!(
      ORDER BY id LIMIT 300",
     true,
     Some("data-sources")
-
 );
 list_page!(
     retention_page,
@@ -4726,7 +5039,6 @@ list_page!(
      FROM timescaledb_information.continuous_aggregates ORDER BY view_name",
     false,
     None
-
 );
 list_page!(
     data_queries_page,
@@ -4737,7 +5049,6 @@ list_page!(
     "SELECT name, id, xml_path FROM data_queries ORDER BY name LIMIT 300",
     false,
     Some("data-queries")
-
 );
 list_page!(
     data_inputs_page,
@@ -4760,7 +5071,6 @@ list_page!(
     "SELECT name, id FROM graph_templates ORDER BY name LIMIT 300",
     false,
     Some("graph-templates")
-
 );
 list_page!(
     host_templates_page,
@@ -4771,7 +5081,6 @@ list_page!(
     "SELECT name, id FROM host_templates ORDER BY name LIMIT 300",
     false,
     Some("host-templates")
-
 );
 list_page!(
     data_templates_page,
@@ -4782,9 +5091,7 @@ list_page!(
     "SELECT name, id FROM data_templates ORDER BY name LIMIT 300",
     false,
     Some("data-templates")
-
 );
-
 
 // ---------- Aset & router ----------
 
@@ -4989,7 +5296,10 @@ pub fn router_with_state(state: AppState) -> Router {
             axum::routing::post(trees::tree_item_move),
         )
         .route("/admin/data-sources", get(data_sources_page))
-        .route("/admin/{entity}/bulk", axum::routing::post(bulk::bulk_submit))
+        .route(
+            "/admin/{entity}/bulk",
+            axum::routing::post(bulk::bulk_submit),
+        )
         .route("/admin/retention", get(retention_page))
         .route("/admin/devices", get(devices_page))
         .route(
@@ -5058,7 +5368,10 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/admin/host-templates", get(host_templates_page))
         .route("/admin/data-templates", get(data_templates_page))
         .route("/admin/settings", get(settings_page))
-        .route("/admin/settings/spike", axum::routing::post(spike_settings_save))
+        .route(
+            "/admin/settings/spike",
+            axum::routing::post(spike_settings_save),
+        )
         .route(
             "/admin/settings/alarm",
             axum::routing::post(alarm::alarm_settings_save),
@@ -5107,6 +5420,22 @@ pub fn router_with_state(state: AppState) -> Router {
         )
         .route("/admin/backups", get(backups_page))
         .route("/admin/backups/diff", get(backup_diff_page))
+        .route(
+            "/admin/backups/detect-all",
+            axum::routing::post(backup_detect_all_submit),
+        )
+        .route(
+            "/admin/backups/run-all",
+            axum::routing::post(backup_run_all_submit),
+        )
+        .route(
+            "/admin/backups/{device_id}/detect",
+            axum::routing::post(backup_detect_submit),
+        )
+        .route(
+            "/admin/backups/{device_id}/test",
+            axum::routing::post(backup_test_submit),
+        )
         .route(
             "/admin/backups/{device_id}/run",
             axum::routing::post(backup_run_submit),
@@ -5210,12 +5539,18 @@ mod tests {
             60,
             119,
         );
-        assert!(html.contains("Page 2 of 2 — showing 61-119 of 119"), "{html}");
+        assert!(
+            html.contains("Page 2 of 2 — showing 61-119 of 119"),
+            "{html}"
+        );
         assert!(html.contains("/graphs?device_id=40&amp;page=1"), "{html}");
         assert!(!html.contains("page=3"), "{html}");
         // Page di luar rentang di-clamp ke halaman terakhir.
         let html = pagination_html("/admin/graphs", &[], 99, 200, 475);
-        assert!(html.contains("Page 3 of 3 — showing 401-475 of 475"), "{html}");
+        assert!(
+            html.contains("Page 3 of 3 — showing 401-475 of 475"),
+            "{html}"
+        );
         let mut p = HashMap::new();
         assert_eq!(page_param(&p), 1);
         p.insert("page".to_owned(), "0".to_owned());
@@ -5265,8 +5600,9 @@ mod tests {
 
     #[test]
     fn graph_bulk_parse_ids_action_q() {
-        let (action, q, confirmed, ids) =
-            parse_graph_bulk("action=delete&q=SUGIANTO+10.90.1.3&graph=51&graph=199&graph=51&graph=x");
+        let (action, q, confirmed, ids) = parse_graph_bulk(
+            "action=delete&q=SUGIANTO+10.90.1.3&graph=51&graph=199&graph=51&graph=x",
+        );
         assert_eq!(action, "delete");
         assert_eq!(q, "SUGIANTO 10.90.1.3");
         assert!(!confirmed);
@@ -5274,7 +5610,6 @@ mod tests {
         let (_, _, confirmed, _) = parse_graph_bulk("confirmed=1&graph=1");
         assert!(confirmed);
     }
-
 
     /// Integration: bulk delete membersihkan orphan, mempertahankan shared.
     /// Jalan manual: DATABASE_URL=... cargo test graph_bulk_delete_orphan -- --ignored
@@ -5319,13 +5654,11 @@ mod tests {
         let mk_graph = |title: String| {
             let db = db.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(
-                    "INSERT INTO graphs (title) VALUES ($1) RETURNING id",
-                )
-                .bind(title)
-                .fetch_one(&db)
-                .await
-                .unwrap()
+                sqlx::query_scalar::<_, i64>("INSERT INTO graphs (title) VALUES ($1) RETURNING id")
+                    .bind(title)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap()
             }
         };
         let ga = mk_graph(format!("{tag}-A")).await;
@@ -5346,8 +5679,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (deleted, series_deleted, ds_deleted) =
-            delete_graphs(&db, &[ga], &None).await.unwrap();
+        let (deleted, series_deleted, ds_deleted) = delete_graphs(&db, &[ga], &None).await.unwrap();
         assert_eq!(deleted.len(), 1);
         assert_eq!(series_deleted, 1, "only orphan series cleaned");
         assert_eq!(ds_deleted, 0, "shared data source kept");
@@ -5361,12 +5693,28 @@ mod tests {
                     .unwrap()
             }
         };
-        assert_eq!(count("SELECT count(*) FROM graphs WHERE id=$1", ga).await, 0);
-        assert_eq!(count("SELECT count(*) FROM graphs WHERE id=$1", gb).await, 1);
-        assert_eq!(count("SELECT count(*) FROM series WHERE id=$1", orphan).await, 0);
-        assert_eq!(count("SELECT count(*) FROM series WHERE id=$1", shared).await, 1);
         assert_eq!(
-            count("SELECT count(*) FROM metric_samples WHERE series_id=$1", orphan).await,
+            count("SELECT count(*) FROM graphs WHERE id=$1", ga).await,
+            0
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM graphs WHERE id=$1", gb).await,
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM series WHERE id=$1", orphan).await,
+            0
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM series WHERE id=$1", shared).await,
+            1
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM metric_samples WHERE series_id=$1",
+                orphan
+            )
+            .await,
             0
         );
         assert_eq!(
@@ -5374,17 +5722,24 @@ mod tests {
             1
         );
         assert_eq!(
-            count("SELECT count(*) FROM poller_items WHERE data_source_id=$1", ds).await,
+            count(
+                "SELECT count(*) FROM poller_items WHERE data_source_id=$1",
+                ds
+            )
+            .await,
             1
         );
         // Cleanup fixture B + shared.
-        let (deleted, series_deleted, ds_deleted) =
-            delete_graphs(&db, &[gb], &None).await.unwrap();
+        let (deleted, series_deleted, ds_deleted) = delete_graphs(&db, &[gb], &None).await.unwrap();
         assert_eq!(deleted.len(), 1);
         assert_eq!(series_deleted, 1);
         assert_eq!(ds_deleted, 1, "now-orphan data source cleaned");
         assert_eq!(
-            count("SELECT count(*) FROM poller_items WHERE data_source_id=$1", ds).await,
+            count(
+                "SELECT count(*) FROM poller_items WHERE data_source_id=$1",
+                ds
+            )
+            .await,
             0
         );
     }
@@ -5413,7 +5768,15 @@ mod tests {
         ] {
             assert!(html.contains(item), "missing {item}");
         }
-        for gone in ["Mikrotik Users", "SuperLinks Pages", "Map Templates", "Plugin Management", "Import Templates", "Export Templates", "New Graphs"] {
+        for gone in [
+            "Mikrotik Users",
+            "SuperLinks Pages",
+            "Map Templates",
+            "Plugin Management",
+            "Import Templates",
+            "Export Templates",
+            "New Graphs",
+        ] {
             assert!(!html.contains(gone), "legacy menu still present: {gone}");
         }
     }
@@ -5448,7 +5811,7 @@ mod tests {
         let Json(h) = health().await;
         assert_eq!(h.status, "ok");
         assert_eq!(h.timezone, "Asia/Jakarta");
-        assert_eq!(h.migrations, 28);
+        assert_eq!(h.migrations, 30);
     }
 
     #[test]

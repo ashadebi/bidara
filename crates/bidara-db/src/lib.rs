@@ -155,6 +155,14 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0028_port_description",
         include_str!("../migrations/0028_port_description.sql"),
     ),
+    (
+        "0029_vendor_detection_backup",
+        include_str!("../migrations/0029_vendor_detection_backup.sql"),
+    ),
+    (
+        "0030_tplink_olt_switch_templates",
+        include_str!("../migrations/0030_tplink_olt_switch_templates.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -163,7 +171,7 @@ mod tests {
 
     #[test]
     fn migrations_present_and_ordered() {
-        assert_eq!(MIGRATIONS.len(), 28);
+        assert_eq!(MIGRATIONS.len(), 30);
         assert!(MIGRATIONS[26].1.contains("Cisco Nexus"));
         assert!(MIGRATIONS[24].1.contains("Juniper Junos"));
         assert!(MIGRATIONS[24].1.contains("ZTE ZXROS"));
