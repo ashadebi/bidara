@@ -6212,7 +6212,13 @@ async fn create_one_graph(
         vlan_id: sp.vlan_id,
         vlan_name: sp.vlan_name.clone(),
     };
-    let title_template = crate::titles::derive_template(&sp.title, &title_meta);
+    let mut title_template = crate::titles::derive_template(&sp.title, &title_meta);
+    // Graph VLAN yang dibuat saat nama VLAN belum dijawab device
+    // tetap membawa placeholder-nya: nama muncul belakangan ->
+    // refresh metadata mengisi dan judul ikut menampilkannya.
+    if sp.vlan_id.is_some() && !title_template.contains("{vlan_name}") {
+        title_template.push_str(" ({vlan_name})");
+    }
     let graph_id: i64 = match existing_graph {
         Some(gid) => {
             // Repair/rediscovery: metadata + pola diperbarui, judul
