@@ -1605,6 +1605,12 @@ fn default_true() -> bool {
     true
 }
 
+/// Palet 8 warna graph CPU gabungan: satu warna per core, urutan
+/// konsisten mengikuti nomor core dalam graph (maks 8 core/graph).
+const CPU_CORE_COLORS: [&str; 8] = [
+    "00CF00", "002A97", "FF8000", "F51D30", "7C3AED", "0E7490", "DB2777", "65A30D",
+];
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct GraphSpec {
     key: String,
@@ -1723,6 +1729,54 @@ fn attach_port_descriptions(
             }
         }
     }
+}
+
+/// Graph CPU gabungan: maksimal 8 core per graph, tiap core satu
+/// series warna berbeda (CPU_CORE_COLORS) + legend nama core.
+/// Judul "{device} - CPU Cores 1-8", berikutnya 9-16, dst.
+fn cpu_core_specs(
+    desc: &str,
+    cpu_idxs: &[i64],
+    cpus: &HashMap<i64, SnmpValue>,
+) -> Vec<GraphSpec> {
+    let mut out = Vec::new();
+    for (chunk_no, chunk) in cpu_idxs.chunks(8).enumerate() {
+        let first = chunk_no * 8 + 1;
+        let last = first + chunk.len() - 1;
+        let series: Vec<SeriesSpec> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, idx)| {
+                let core = first + i;
+                let mut s = ss(
+                    &format!("cpu_{core}"),
+                    "gauge",
+                    format!(".1.3.6.1.2.1.25.3.3.1.2.{idx}"),
+                    None,
+                    &format!("CPU {core} %"),
+                );
+                s.color = Some(CPU_CORE_COLORS[i].to_string());
+                s
+            })
+            .collect();
+        let now: Vec<String> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, idx)| {
+                let cur = cpus.get(idx).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                format!("CPU {} {cur:.0}%", first + i)
+            })
+            .collect();
+        out.push(spec(
+            format!("cpu_cores:{}-{}", chunk[0], chunk[chunk.len() - 1]),
+            "System \u{2014} CPU / Memory / Storage (Host MIB + UCD-SNMP)",
+            format!("{desc} - CPU Cores {first}-{last}"),
+            format!("hrProcessorLoad per core, now {}", now.join(", ")),
+            "Host MIB - CPU Utilization",
+            series,
+        ));
+    }
+    out
 }
 
 fn ss(name: &str, ds_type: &str, oid: String, multiplier: Option<f64>, label: &str) -> SeriesSpec {
@@ -4707,23 +4761,7 @@ async fn discover(
     }
     let mut cpu_idxs: Vec<i64> = cpus.keys().copied().collect();
     cpu_idxs.sort_unstable();
-    for (n, idx) in cpu_idxs.iter().enumerate() {
-        let cur = cpus.get(idx).and_then(|v| v.as_f64()).unwrap_or(0.0);
-        specs.push(spec(
-            format!("cpu_hr:{idx}"),
-            "System — CPU / Memory / Storage (Host MIB + UCD-SNMP)",
-            format!("{desc} - CPU Utilization - CPU {}", n + 1),
-            format!("hrProcessorLoad.{idx}, now {cur:.0}%"),
-            "Host MIB - CPU Utilization",
-            vec![ss(
-                "cpu",
-                "gauge",
-                format!(".1.3.6.1.2.1.25.3.3.1.2.{idx}"),
-                None,
-                "CPU %",
-            )],
-        ));
-    }
+    specs.extend(cpu_core_specs(&desc, &cpu_idxs, &cpus));
 
     // --- Storage + RAM: hrStorageTable ---
     let st_descr = text_map(
@@ -5844,7 +5882,7 @@ impl DiscoveryCache {
 /// Nexus SFP DOM/health + QFX health) supaya cache
 /// lama terinvalidasi dan Create Graphs menawarkan item baru tanpa
 /// user harus Refresh manual.
-const DISCOVERY_VERSION: &str = "6";
+const DISCOVERY_VERSION: &str = "7";
 
 fn fingerprint_from_parts(parts: &[String]) -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -6600,33 +6638,44 @@ async fn create_one_graph(
 
     let mut series_ids: Vec<(i64, &SeriesSpec)> = Vec::new();
     for s in &sp.series {
-        let sid: i64 = match sqlx::query_scalar::<_, i64>(
-            "SELECT id FROM series WHERE data_source_id=$1 AND name=$2 ORDER BY id LIMIT 1",
+        // Series yang sama (OID persis sama di device yang sama)
+        // dipakai ulang walau data source-nya beda: graph CPU
+        // gabungan memakai series per-core lama sehingga history
+        // tetap tampil dan poller tidak dobel. Poller item
+        // dipastikan pada data source series asal.
+        let existing_series: Option<(i64, i64, String)> = sqlx::query_as(
+            "SELECT id, data_source_id, name FROM series \
+             WHERE device_id=$1 AND poll_arg1=$2 \
+             ORDER BY (data_source_id=$3) DESC, id LIMIT 1",
         )
+        .bind(dev.id)
+        .bind(&s.oid)
         .bind(ds_id)
-        .bind(&s.name)
         .fetch_optional(db)
         .await
-        .map_err(|e| e.to_string())?
-        {
-            Some(id) => id,
-            None => sqlx::query_scalar(
-                "INSERT INTO series (device_id, data_input_method_id, name, ds_type, \
-                 heartbeat_secs, min_value, max_value, active, data_source_id, \
-                 legacy_data_source_id, poll_arg1) \
-                 VALUES ($1,$2,$3,$4,120,$7,$8,true,$5,-$5,$6) RETURNING id",
-            )
-            .bind(dev.id)
-            .bind(input_method_id)
-            .bind(&s.name)
-            .bind(&s.ds_type)
-            .bind(ds_id)
-            .bind(&s.oid)
-            .bind(s.min)
-            .bind(s.max)
-            .fetch_one(db)
-            .await
-            .map_err(|e| e.to_string())?,
+        .map_err(|e| e.to_string())?;
+        let (sid, series_ds_id, series_name) = match existing_series {
+            Some((id, sds, name)) => (id, sds, name),
+            None => {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO series (device_id, data_input_method_id, name, ds_type, \
+                     heartbeat_secs, min_value, max_value, active, data_source_id, \
+                     legacy_data_source_id, poll_arg1) \
+                     VALUES ($1,$2,$3,$4,120,$7,$8,true,$5,-$5,$6) RETURNING id",
+                )
+                .bind(dev.id)
+                .bind(input_method_id)
+                .bind(&s.name)
+                .bind(&s.ds_type)
+                .bind(ds_id)
+                .bind(&s.oid)
+                .bind(s.min)
+                .bind(s.max)
+                .fetch_one(db)
+                .await
+                .map_err(|e| e.to_string())?;
+                (id, ds_id, s.name.clone())
+            }
         };
         // Series lama (repair/re-create): batas raw spec diterapkan
         // tanpa menimpa sisi yang tidak diset spec.
@@ -6666,8 +6715,8 @@ async fn create_one_graph(
             "UPDATE poller_items SET arg1=$3, hostname=$4, device_id=$5, action=$6 \
              WHERE data_source_id=$1 AND rrd_name=$2",
         )
-        .bind(ds_id)
-        .bind(&s.name)
+        .bind(series_ds_id)
+        .bind(&series_name)
         .bind(&poll_arg)
         .bind(&dev.hostname)
         .bind(dev.id)
@@ -6683,10 +6732,10 @@ async fn create_one_graph(
                  DO UPDATE SET arg1=EXCLUDED.arg1, hostname=EXCLUDED.hostname, \
                  device_id=EXCLUDED.device_id, data_source_id=EXCLUDED.data_source_id",
             )
-            .bind(ds_id)
+            .bind(series_ds_id)
             .bind(dev.id)
             .bind(&dev.hostname)
-            .bind(&s.name)
+            .bind(&series_name)
             .bind(&poll_arg)
             .bind(poll_action)
             .execute(db)
@@ -7067,6 +7116,31 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("Blocked (CDB)")));
         assert!(notes.iter().any(|n| n.contains("NXDOMAIN")));
         assert!(notes.iter().any(|n| n.contains("Query Types")));
+    }
+
+
+    #[test]
+    fn cpu_cores_grouped_max_eight_per_graph() {
+        let idxs: Vec<i64> = (1..=20).collect();
+        let cpus: std::collections::HashMap<i64, SnmpValue> = idxs
+            .iter()
+            .map(|i| (*i, SnmpValue::Gauge32(10)))
+            .collect();
+        let specs = crate::devices::cpu_core_specs("MX204", &idxs, &cpus);
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].title, "MX204 - CPU Cores 1-8");
+        assert_eq!(specs[1].title, "MX204 - CPU Cores 9-16");
+        assert_eq!(specs[2].title, "MX204 - CPU Cores 17-20");
+        assert_eq!(specs[0].series.len(), 8);
+        assert_eq!(specs[2].series.len(), 4);
+        let colors: std::collections::HashSet<_> = specs[0]
+            .series
+            .iter()
+            .map(|s| s.color.clone().unwrap())
+            .collect();
+        assert_eq!(colors.len(), 8);
+        assert_eq!(specs[0].series[0].label, "CPU 1 %");
+        assert_eq!(specs[1].series[0].label, "CPU 9 %");
     }
 
     #[test]
